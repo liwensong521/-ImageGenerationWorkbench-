@@ -1,0 +1,88 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { isPublicAddress, validateBaseUrl, createPublicRequester } = require('../core/network.cjs');
+
+test('blocks loopback, private, metadata, multicast and IPv6 transition addresses', () => {
+  const blocked = ['0.0.0.0', '10.0.0.1', '127.0.0.1', '100.64.0.1', '169.254.169.254', '168.63.129.16', '172.16.0.1', '192.168.1.1', '192.0.2.1', '198.18.0.1', '198.51.100.1', '203.0.113.1', '224.0.0.1', '255.255.255.255', '::', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1', '64:ff9b::a00:1', 'fc00::1', 'fe80::1', '2001:db8::1', '2002:7f00:1::', '3fff::1'];
+  for (const address of blocked) assert.equal(isPublicAddress(address), false, address);
+  for (const address of ['8.8.8.8', '1.1.1.1', '104.18.1.1', '2001:4860:4860::8888', '2606:4700:4700::1111']) assert.equal(isPublicAddress(address), true, address);
+});
+
+test('base URL rejects unsafe schemes, embedded credentials and obfuscated loopback', () => {
+  for (const url of ['http://api.example.com/v1', 'https://user:pass@api.example.com/v1', 'https://api.example.com/v1?key=secret', 'https://api.example.com/v1#key', 'https://localhost/v1', 'https://127.0.0.1/v1', 'https://2130706433/v1', 'https://[::1]/v1', 'https://myhost.local/v1', 'file:///tmp/key']) {
+    assert.throws(() => validateBaseUrl(url), undefined, url);
+  }
+  assert.equal(validateBaseUrl(' https://api.example.com/v1/ '), 'https://api.example.com/v1');
+});
+
+test('DNS validation rejects mixed public/private answers before opening a socket', async () => {
+  let opened = false;
+  const request = createPublicRequester({
+    lookup: async () => [{ address: '8.8.8.8', family: 4 }, { address: '10.0.0.1', family: 4 }],
+    httpsRequest: () => { opened = true; },
+  });
+  await assert.rejects(request({ url: 'https://api.example.com/v1' }), error => error.code === 'PRIVATE_ADDRESS' && error.uncertain === false);
+  assert.equal(opened, false);
+});
+
+function fakeHttps({ statusCode = 200, data = 'ok', headers = {}, inspect, hanging = false } = {}) {
+  return (url, options, onResponse) => {
+    inspect?.(url, options);
+    const req = new EventEmitter();
+    req.destroy = () => {};
+    req.end = () => {
+      if (hanging) return;
+      queueMicrotask(() => {
+        const response = new EventEmitter();
+        response.statusCode = statusCode;
+        response.headers = headers;
+        response.destroy = () => {};
+        onResponse(response);
+        response.emit('data', Buffer.from(data));
+        response.emit('end');
+      });
+    };
+    return req;
+  };
+}
+
+test('checked DNS answer is pinned to the actual TLS request lookup', async () => {
+  let lookupCalls = 0;
+  let pinned;
+  const request = createPublicRequester({
+    lookup: async () => { lookupCalls++; return [{ address: '8.8.8.8', family: 4 }]; },
+    httpsRequest: fakeHttps({ inspect: (_url, options) => {
+      assert.equal(options.agent, false);
+      options.lookup('api.example.com', { all: true }, (error, result) => { assert.equal(error, null); pinned = result; });
+    } }),
+  });
+  assert.equal((await request({ url: 'https://api.example.com/v1' })).body.toString(), 'ok');
+  assert.equal(lookupCalls, 1);
+  assert.deepEqual(pinned, [{ address: '8.8.8.8', family: 4 }]);
+});
+
+test('redirects are rejected and never followed', async () => {
+  let calls = 0;
+  const request = createPublicRequester({
+    lookup: async () => [{ address: '8.8.8.8', family: 4 }],
+    httpsRequest: fakeHttps({ statusCode: 302, headers: { location: 'http://169.254.169.254' }, inspect: () => calls++ }),
+  });
+  await assert.rejects(request({ url: 'https://api.example.com/v1', method: 'POST' }), error => error.code === 'REDIRECT_BLOCKED' && error.uncertain);
+  assert.equal(calls, 1);
+});
+
+test('response body limit and timeout produce safe uncertain errors for POST', async () => {
+  const lookup = async () => [{ address: '8.8.8.8', family: 4 }];
+  const request = createPublicRequester({ lookup, httpsRequest: fakeHttps({ data: 'too large' }) });
+  await assert.rejects(request({ url: 'https://api.example.com/v1', method: 'POST', maxBytes: 2 }), error => error.code === 'RESPONSE_TOO_LARGE' && error.uncertain);
+  const slowRequest = createPublicRequester({ lookup, httpsRequest: fakeHttps({ hanging: true }) });
+  await assert.rejects(slowRequest({ url: 'https://api.example.com/v1', method: 'POST', timeoutMs: 10 }), error => error.code === 'REQUEST_TIMEOUT' && error.uncertain && error.safe);
+});
+
+test('raw DNS errors never include untrusted upstream diagnostics', async () => {
+  const request = createPublicRequester({ lookup: async () => { throw new Error('sensitive-value'); } });
+  await assert.rejects(request({ url: 'https://api.example.com/v1' }), error => error.code === 'DNS_ERROR' && !error.message.includes('sensitive-value') && !error.uncertain);
+});

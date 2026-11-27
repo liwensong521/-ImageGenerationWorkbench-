@@ -1,0 +1,16 @@
+node_modules/
+dist/
+release/
+test-results/
+tmp/
+.env
+.env.*
+!.env.example
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.enc
+coverage/
+.npm-cache/
+.electron-cache/

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: asset:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>绘境 · 个人 AI 创作工作台</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="renderer.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar" aria-label="主导航">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">✦</span><div><strong>绘境</strong><small>IMAGINE STUDIO</small></div></div>
+    <button type="button" class="button primary new-button" data-action="new-conversation">＋ 新建对话</button>
+    <nav class="nav">
+      <button type="button" class="nav-item active" data-view="studio"><span aria-hidden="true">◈</span>创作工作台</button>
+      <button type="button" class="nav-item" data-view="history"><span aria-hidden="true">◷</span>全部历史</button>
+      <button type="button" class="nav-item" data-view="gallery"><span aria-hidden="true">▧</span>我的图片</button>
+      <button type="button" class="nav-item" data-view="favorites"><span aria-hidden="true">♡</span>我的收藏</button>
+      <button type="button" class="nav-item" data-view="providers"><span aria-hidden="true">⚙</span>模型与供应商</button>
+    </nav>
+    <div class="history-label">最近对话</div>
+    <div id="recent-conversations" class="recent-conversations"></div>
+    <div class="sidebar-bottom"><div class="local-note"><span class="status-dot"></span>本地创作空间<p>对话、图片与创作记录保存在本机</p></div><button type="button" class="nav-item" data-view="settings"><span aria-hidden="true">☷</span>通用设置</button></div>
+  </aside>
+  <div class="app-shell">
+    <header class="topbar"><div class="breadcrumb">个人空间 <span>/</span> <b id="page-title">创作工作台</b></div><div class="topbar-right"><span class="local-badge"><span class="status-dot"></span>本地优先</span><button type="button" class="button small" data-view="providers">配置 API</button></div></header>
+    <main id="main-content">
+      <section id="studio-view" class="workspace">
+        <div class="conversation-bar"><span id="conversation-title">新的灵感，从这里开始</span><button type="button" class="text-button danger" id="delete-conversation" data-action="delete-conversation" hidden>删除对话</button></div>
+        <div id="message-scroll" class="message-scroll">
+          <div id="welcome" class="welcome"><div class="welcome-symbol" aria-hidden="true">✦</div><div class="eyebrow">YOUR IDEAS, BROUGHT TO LIFE</div><h1>让灵感，<span>有了画面。</span></h1><p>连接你的模型，在一个空间里对话、创作与收藏。</p><div class="inspirations"><button type="button" data-prompt="帮我把一个想法整理成清晰的创作方案。" data-kind="chat"><span class="inspiration-icon blue" aria-hidden="true">✎</span><b>一起打磨想法</b><small>从对话开始，探索更多可能</small></button><button type="button" data-prompt="一瓶浅蓝色香水置于白色圆形展台，清晨自然光，通透玻璃质感，极简商业摄影。" data-kind="image"><span class="inspiration-icon peach" aria-hidden="true">▧</span><b>描绘脑海中的画面</b><small>把文字变成你的下一幅作品</small></button><button type="button" data-action="open-providers"><span class="inspiration-icon violet" aria-hidden="true">◇</span><b>连接喜欢的模型</b><small>添加自己的供应商和 API</small></button></div></div>
+          <div id="messages" class="messages" aria-live="polite" aria-relevant="additions text"></div>
+        </div>
+        <form id="composer-form" class="composer-wrap">
+          <div id="configuration-notice" class="notice" hidden>先添加一个供应商和可用模型，即可开始创作。<button type="button" class="text-button" data-view="providers">前往配置 →</button></div>
+          <div class="composer">
+            <div class="mode-tabs" role="group" aria-label="创作类型"><button type="button" data-mode="chat" class="active">文字对话</button><button type="button" data-mode="image">图片生成</button></div>
+            <textarea id="prompt" rows="3" maxlength="32000" placeholder="写下你的问题，或描述想要创作的画面…" aria-label="消息或图片提示词"></textarea>
+            <div id="reference-row" class="reference-row" hidden><button type="button" id="reference-import-button" class="reference-button" data-action="import-reference">＋ 添加参考图</button><span id="reference-hint" class="muted">PNG、JPG、WebP · 最多 4 张</span><div id="reference-previews" class="reference-previews"></div></div>
+            <div class="composer-controls"><div class="control-left"><label class="model-picker"><span class="sr-only">供应商与模型</span><select id="model-select" aria-label="供应商与模型"></select></label><label class="parameter" id="size-control" hidden><span>尺寸</span><select id="image-size" aria-label="图片尺寸"></select></label><label class="parameter" id="count-control" hidden><span>张数</span><select id="image-count" aria-label="图片张数"></select></label></div><button type="submit" id="send-button" class="button primary"><span id="send-label">发送消息</span><span aria-hidden="true">↑</span></button></div>
+          </div><div class="composer-footnote" id="composer-footnote">Enter 发送 · Shift + Enter 换行 · 请求由你配置的供应商处理，可能产生费用</div>
+        </form>
+      </section>
+      <section id="providers-view" class="page" hidden><div class="eyebrow">YOUR KEYS. YOUR CREATIVE FREEDOM.</div><div class="page-heading"><h1>模型与供应商</h1><button type="button" class="button primary" data-action="add-provider">＋ 添加供应商</button></div><p class="page-description">把不同渠道的模型，连接到同一个创作空间。</p><div id="provider-stats" class="stats"></div><div id="provider-list" class="provider-grid"></div><div class="info-note"><b>连接测试与生成请求分开</b><p>测试连接只检查模型列表接口的连接与鉴权，不代表某个模型已支持对话或生图。手动填写模型 ID 后即可尝试真实请求。</p></div></section>
+      <section id="history-view" class="page" hidden><div class="eyebrow">EVERY IDEA HAS A STORY</div><div class="page-heading"><h1>全部历史</h1><button type="button" class="button primary" data-action="new-conversation">＋ 新建对话</button></div><p class="page-description">回到上一次对话，继续你的创作。</p><label class="search-field"><span class="sr-only">搜索对话</span><input id="history-search" type="search" placeholder="搜索对话标题…"></label><div id="history-list"></div></section>
+      <section id="gallery-view" class="page" hidden><div class="eyebrow">A COLLECTION OF YOUR IMAGINATION</div><div class="page-heading"><h1 id="gallery-title">我的图片</h1><button type="button" class="button primary" data-action="new-image">＋ 图片创作</button></div><p class="page-description">生成的图片与创作参数，一起留存在本机。</p><div id="gallery-content" class="gallery-grid"></div></section>
+      <section id="settings-view" class="page" hidden><div class="eyebrow">YOUR LOCAL WORKSPACE</div><div class="page-heading"><h1>通用设置</h1></div><p class="page-description">管理个人创作空间和本地文件。</p><div class="settings-card"><h2>本地数据</h2><p>对话、请求快照、图片和参考图保存在应用数据目录中。</p><code id="data-directory">正在读取…</code><button type="button" class="button" data-action="open-data-directory">打开数据目录</button></div><div class="settings-card"><h2>密钥保护</h2><p>API 密钥由系统安全存储加密，界面只显示是否已保存。备份数据时，请妥善保管整个目录。</p><p id="encryption-status" class="muted"></p></div><div class="settings-card"><h2>调用与历史</h2><p>应用不会自动重发生成请求。遇到超时或中断，任务可能已经在供应商处执行；请先检查供应商记录。重新生成会创建新的任务，并可能再次计费。</p></div></section>
+    </main>
+  </div>
+  <dialog id="editor-dialog" class="modal"><div class="modal-header"><h2 id="editor-title"></h2><button type="button" class="icon-button" data-action="close-editor" aria-label="关闭编辑窗口">×</button></div><div id="editor-content"></div></dialog>
+  <dialog id="confirm-dialog" class="modal compact"><div class="modal-header"><h2 id="confirm-title">请确认</h2></div><p id="confirm-message" class="confirm-message"></p><div class="modal-footer"><button type="button" class="button" id="confirm-cancel">取消</button><button type="button" class="button primary" id="confirm-ok">确认</button></div></dialog>
+  <dialog id="image-dialog" class="image-dialog"><div class="image-dialog-toolbar"><span id="image-dialog-title"></span><button type="button" class="button" data-action="close-image">关闭</button></div><img id="image-dialog-preview" alt="图片预览"></dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="fatal-error" class="fatal-error" hidden><h1>无法连接桌面服务</h1><p id="fatal-error-message"></p><button type="button" class="button primary" data-action="reload">重新加载</button></div>
+</body>
+</html>

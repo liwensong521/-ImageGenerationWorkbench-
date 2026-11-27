@@ -1,0 +1,162 @@
+const { app, BrowserWindow, ipcMain, protocol, dialog, shell, safeStorage, nativeImage, session } = require('electron');
+const fs = require('node:fs');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { createStore } = require('../core/store.cjs');
+const { createVault } = require('../core/vault.cjs');
+const { createOpenAIAdapter } = require('../core/openai.cjs');
+const { createService } = require('../core/service.cjs');
+
+const smoke = process.argv.includes('--smoke-test');
+if (smoke) app.disableHardwareAcceleration();
+const smokeDirectory = process.env.WORKBENCH_SMOKE_DIR || path.join(__dirname, '..', 'test-results');
+if (smoke && !path.isAbsolute(smokeDirectory)) throw new Error('WORKBENCH_SMOKE_DIR must be an absolute path.');
+const rendererFile = path.join(__dirname, 'renderer', 'index.html');
+const rendererUrl = pathToFileURL(rendererFile).href;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const safeError = message => Object.assign(new Error(message), { safe: true });
+protocol.registerSchemesAsPrivileged([{ scheme: 'asset', privileges: { standard: true, secure: true, supportFetchAPI: true } }]);
+if (smoke) app.setPath('userData', path.join(smokeDirectory, 'smoke-data'));
+let window;
+let store;
+let service;
+let closing = false;
+
+function resolveAsset(assetId) {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(assetId)) throw safeError('素材 ID 无效。');
+  const asset = store.get('assets', assetId);
+  if (!asset || !/^[a-zA-Z0-9_-]+\.(png|jpg|webp)$/.test(asset.fileName)) throw safeError('素材不存在。');
+  const target = path.resolve(store.assetsDirectory, asset.fileName);
+  if (path.dirname(target) !== path.resolve(store.assetsDirectory)) throw safeError('素材路径无效。');
+  return { asset, target };
+}
+
+function createNative() {
+  return {
+    async validateImage(bytes) {
+      try {
+        if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') {
+          if (!window || window.isDestroyed()) return false;
+          // Chromium supports WebP while nativeImage only guarantees PNG/JPEG.
+          // Only a base64 literal is passed to our isolated local renderer.
+          const encoded = bytes.toString('base64');
+          return await window.webContents.executeJavaScript(`(async () => {
+            const bytes = Uint8Array.from(atob('${encoded}'), c => c.charCodeAt(0));
+            const bitmap = await createImageBitmap(new Blob([bytes], {type: 'image/webp'}));
+            const valid = bitmap.width > 0 && bitmap.height > 0 && bitmap.width * bitmap.height <= 40000000;
+            bitmap.close(); return valid;
+          })()`);
+        }
+        const image = nativeImage.createFromBuffer(bytes);
+        if (image.isEmpty()) return false;
+        const size = image.getSize();
+        return size.width > 0 && size.height > 0 && size.width * size.height <= 40000000;
+      } catch { return false; }
+    },
+    async importImages() {
+      const result = await dialog.showOpenDialog(window, { title: '选择参考图片（最多 4 张）', properties: ['openFile', 'multiSelections'], filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] });
+      if (result.canceled) return [];
+      if (result.filePaths.length > 4) throw safeError('一次最多添加 4 张参考图片。');
+      const images = [];
+      for (const file of result.filePaths) {
+        const handle = await fs.promises.open(file, 'r');
+        try {
+          const stat = await handle.stat();
+          if (!stat.isFile() || stat.size === 0 || stat.size > MAX_IMAGE_BYTES) throw safeError('每张参考图片必须是有效文件且不超过 20 MB。');
+          const bytes = Buffer.alloc(stat.size + 1);
+          const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+          if (bytesRead > MAX_IMAGE_BYTES || bytesRead !== stat.size) throw safeError('图片在读取时发生变化，请重新选择。');
+          images.push({ name: path.basename(file), bytes: bytes.subarray(0, bytesRead) });
+        } finally { await handle.close(); }
+      }
+      return images;
+    },
+    async exportAsset(assetId) {
+      const { asset, target } = resolveAsset(assetId);
+      const extension = path.extname(asset.fileName).slice(1);
+      const result = await dialog.showSaveDialog(window, { title: '导出图片', defaultPath: asset.fileName, filters: [{ name: '图片', extensions: [extension] }] });
+      if (result.canceled || !result.filePath) return { saved: false, canceled: true };
+      if (path.resolve(result.filePath) !== target) await fs.promises.copyFile(target, result.filePath);
+      return { saved: true, canceled: false };
+    },
+    async openDataDirectory() {
+      const error = await shell.openPath(store.directory);
+      if (error) throw safeError('无法打开数据目录。');
+    },
+  };
+}
+
+async function start() {
+  store = createStore({ directory: app.getPath('userData') });
+  const vault = createVault({ safeStorage, directory: store.directory });
+  service = createService({ store, vault, adapter: createOpenAIAdapter(), native: createNative(), emit: update => {
+    if (!closing && window && !window.isDestroyed()) window.webContents.send('workbench:update', update);
+  } });
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+    callback(contents === window?.webContents && permission === 'clipboard-sanitized-write' && details.isMainFrame === true && details.requestingUrl === rendererUrl);
+  });
+  session.defaultSession.setPermissionCheckHandler((contents, permission, _origin, details) =>
+    contents === window?.webContents && permission === 'clipboard-sanitized-write' && details.isMainFrame === true && details.requestingUrl === rendererUrl);
+  protocol.handle('asset', async request => {
+    try {
+      const url = new URL(request.url);
+      if (url.hostname !== 'local' || url.search || url.hash || request.method !== 'GET') return new Response(null, { status: 400 });
+      const { asset, target } = resolveAsset(url.pathname.slice(1));
+      if (!['image/png', 'image/jpeg', 'image/webp'].includes(asset.mimeType)) return new Response(null, { status: 415 });
+      const handle = await fs.promises.open(target, 'r');
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size > MAX_IMAGE_BYTES) return new Response(null, { status: 413 });
+        const bytes = Buffer.alloc(stat.size + 1);
+        const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+        if (bytesRead !== stat.size || bytesRead > MAX_IMAGE_BYTES) return new Response(null, { status: 409 });
+        return new Response(bytes.subarray(0, bytesRead), { headers: { 'Content-Type': asset.mimeType, 'Content-Security-Policy': "default-src 'none'", 'X-Content-Type-Options': 'nosniff' } });
+      } finally { await handle.close(); }
+    } catch { return new Response(null, { status: 404 }); }
+  });
+  ipcMain.handle('workbench:invoke', async (event, method, payload) => {
+    if (closing || event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame || event.senderFrame.url !== rendererUrl) return { ok: false, error: '请求来源无效。' };
+    try { return { ok: true, data: await service.invoke(method, payload) }; }
+    catch (error) { return { ok: false, error: error.safe === true ? error.message : '操作未完成，请重试或检查本地数据目录。' }; }
+  });
+  window = new BrowserWindow({ width: 1360, height: 900, minWidth: 900, minHeight: 680, show: !smoke, backgroundColor: '#f7f9fd', autoHideMenuBar: true, title: '绘境 · 个人 AI 创作工作台', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, offscreen: smoke, backgroundThrottling: !smoke } });
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', event => event.preventDefault());
+  window.webContents.on('will-attach-webview', event => event.preventDefault());
+  await window.loadFile(rendererFile);
+  if (smoke) {
+    const webpFixture = Buffer.from('UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA', 'base64');
+    const imageDecoding = { webp: await createNative().validateImage(webpFixture) };
+    if (!imageDecoding.webp) throw new Error('WebP decoding check failed');
+    const result = await window.webContents.executeJavaScript(`(async () => { const state = await window.workbench.invoke('state.get'); if (!Array.isArray(state.providers) || !document.querySelector('.sidebar')) throw new Error('IPC or renderer unavailable'); return { providerCount: state.providers.length, title: document.title, secureBridge: typeof window.require === 'undefined', bodyText: document.body.innerText.slice(0,300) }; })()`);
+    if (!result.secureBridge) throw new Error('Node integration isolation failed');
+    const rendererChecksFile = path.join(__dirname, '..', 'scripts', 'renderer-smoke.cjs');
+    const interactions = fs.existsSync(rendererChecksFile) ? await require(rendererChecksFile).runRendererSmoke(window) : { skipped: 'UI harness not yet available' };
+    const directory = smokeDirectory;
+    fs.mkdirSync(directory, { recursive: true });
+    await new Promise(resolve => setTimeout(resolve, 250));
+    fs.writeFileSync(path.join(directory, 'desktop.png'), (await window.webContents.capturePage(undefined, { stayHidden: true })).toPNG());
+    fs.writeFileSync(path.join(directory, 'desktop-smoke.json'), JSON.stringify({ passed: true, ...result, imageDecoding, interactions }, null, 2));
+    console.log('Desktop smoke PASS: isolated preload, IPC, SQLite and renderer.');
+    app.quit();
+  }
+}
+
+app.on('window-all-closed', () => app.quit());
+app.on('before-quit', () => {
+  closing = true;
+  service?.close?.();
+  try { store?.close(); } catch { /* Already closed. */ }
+});
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on('second-instance', () => { if (window) { if (window.isMinimized()) window.restore(); window.focus(); } });
+  app.whenReady().then(start).catch(error => {
+    if (smoke) {
+      console.error('Desktop smoke failed:', error.name, error.code || '', String(error.message).replace(/(?:Bearer\s+|sk-)[^\s]+/g, '[redacted]'));
+      console.error(String(error.stack || '').split('\n').slice(1).join('\n'));
+    }
+    else dialog.showErrorBox('绘境启动失败', '无法启动桌面工作台，请检查应用安装和本地数据目录访问权限。');
+    app.exit(1);
+  });
+}

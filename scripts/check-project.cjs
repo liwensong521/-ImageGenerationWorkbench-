@@ -25,7 +25,18 @@ const manifestPath=path.join(root,'migration-manifest.json');
 if(fs.existsSync(manifestPath)){
  const manifest=JSON.parse(fs.readFileSync(manifestPath,'utf8'));
  const approved=new Map((manifest.approvedChanges||[]).map(change=>[change.relativePath,change.sha256]));
- const verifyHash=(relativePath,expected)=>{const target=path.resolve(root,relativePath);assert(target.startsWith(root+path.sep),'清单路径越界：'+relativePath);assert(fs.existsSync(target),'清单文件不存在：'+relativePath);const actual=crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex').toUpperCase();assert(actual===expected.toUpperCase(),'校验值不符：'+relativePath);verified++;};
+ const verifyHash=(relativePath,expected)=>{
+  const target=path.resolve(root,relativePath);
+  assert(target.startsWith(root+path.sep),'清单路径越界：'+relativePath);
+  assert(fs.existsSync(target),'清单文件不存在：'+relativePath);
+  const bytes=fs.readFileSync(target);
+  const hash=value=>crypto.createHash('sha256').update(value).digest('hex').toUpperCase();
+  const matches=hash(bytes)===expected.toUpperCase();
+  // Git on Windows may check text files out with CRLF. Accept only that exact
+  // normalization; binary assets still require their original byte hash.
+  const normalized=/\.(html|md|json|cjs|ps1)$/.test(relativePath)&&hash(bytes.toString('utf8').replace(/\r\n/g,'\n'))===expected.toUpperCase();
+  assert(matches||normalized,'校验值不符：'+relativePath);verified++;
+ };
  for(const file of manifest.files)verifyHash(file.relativePath,approved.get(file.relativePath)||file.sha256);
  for(const change of manifest.approvedChanges||[])if(!manifest.files.some(file=>file.relativePath===change.relativePath))verifyHash(change.relativePath,change.sha256);
 }

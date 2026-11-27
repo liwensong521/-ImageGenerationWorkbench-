@@ -1,80 +1,140 @@
 {
-    "version":  1,
-    "project":  "ImageGenerationWorkbench",
-    "migratedAt":  "2026-11-27T13:02:50.3547802+08:00",
-    "source":  "E:\\lws\\unity\\TrainingTest\\designs\\image-studio",
-    "destination":  "E:\\lws\\online\\-ImageGenerationWorkbench-",
-    "originalReadmeSha256":  "D8369A604828A78C6D5ECA4E75A7A5C7498AFCFE123316FDC2E914DF0A07AA7B",
-    "preserved":  [
-                      ".git",
-                      ".agents",
-                      ".claude",
-                      ".codebuddy",
-                      ".codex"
-                  ],
-    "files":  [
-                  {
-                      "relativePath":  "index.html",
-                      "sha256":  "453EB44FE8B983201171E931B8A594196D9759BA75CE64DE7952C14C57ABC720",
-                      "source":  "Generated project documentation"
-                  },
-                  {
-                      "relativePath":  "README.md",
-                      "sha256":  "D9D7A309EA6B271F24B952C76D69288762D20FF2989F7F0365572A046EA7B5C6",
-                      "source":  "Generated project documentation"
-                  },
-                  {
-                      "relativePath":  "docs/long-term-plan.json",
-                      "sha256":  "36CC6AAEAAD867F1E28D07FF6C903BB9ABE42B09922B7621D81F7D37C108D312",
-                      "source":  "Generated project documentation"
-                  },
-                  {
-                      "relativePath":  "scripts/build-plan.cjs",
-                      "sha256":  "89E85FD9CD054CB4E6572D9A9AA8D78C1BBDB07F2320F1AAAE5BB94AFC6199C6",
-                      "source":  "Generated project documentation"
-                  },
-                  {
-                      "relativePath":  "scripts/check-project.cjs",
-                      "sha256":  "F636487E353EFE9156BCE3407DD6B309443C91AB88868FC61D215BBC55627715",
-                      "source":  "Generated project documentation"
-                  },
-                  {
-                      "relativePath":  "scripts/migrate-project.ps1",
-                      "sha256":  "E22A72B386F9782C47703065E18CEC1A4FB45ADC1B3752D4F6BF30D104E0FBEA",
-                      "source":  "Generated project documentation"
-                  },
-                  {
-                      "relativePath":  "prototype/prototype-20261127.html",
-                      "sha256":  "4CC429366E54E9FAD27C1E66E9C4F8D73F65C227B2DE5C01812C90A15C398B12",
-                      "source":  "E:\\lws\\unity\\TrainingTest\\designs\\image-studio\\prototype-20261127.html"
-                  },
-                  {
-                      "relativePath":  "prototype/verify-prototype.cjs",
-                      "sha256":  "B88A80C46A36330A0A9DD772C3220F1595735E50942F4B50320B7090992E28FB",
-                      "source":  "E:\\lws\\unity\\TrainingTest\\designs\\image-studio\\verify-prototype.cjs"
-                  },
-                  {
-                      "relativePath":  "prototype/verification-20261127.html",
-                      "sha256":  "5DB946969863F99DA8096FF3B1909F97975F07FE47609076557FA19114AD0F77",
-                      "source":  "E:\\lws\\unity\\TrainingTest\\designs\\image-studio\\verification-20261127.html"
-                  },
-                  {
-                      "relativePath":  "prototype/workbench-preview.png",
-                      "sha256":  "6D83C75896FC5DB8CE9709B2842386302AB1E6B8E9464559DB89731BB540974B",
-                      "source":  "E:\\lws\\unity\\TrainingTest\\designs\\image-studio\\workbench-preview.png"
-                  },
-                  {
-                      "relativePath":  "prototype/api-preview.png",
-                      "sha256":  "C4903CADAF112889403322F2E6CEFA8E2210D684C08E5C328EEE6F668451E834",
-                      "source":  "E:\\lws\\unity\\TrainingTest\\designs\\image-studio\\api-preview.png"
-                  }
-              ],
-    "approvedChanges": [
-        {"relativePath":"index.html","sha256":"0B9A779E09815A7955B7CBEAD3C853175CEBB68AE71F735085B97E8A39BDBE92","updatedAt":"2026-11-27","reason":"重新生成长期计划网页以反映桌面工具优先方向。"},
-        {"relativePath":"README.md","sha256":"6613068F47F5C55C6F3B984B193DF56C5AE2E8F0F0500E9ADC3CB5C6AAE4F9E0","updatedAt":"2026-11-27","reason":"更新项目入口与首版产品定位。"},
-        {"relativePath":"docs/long-term-plan.json","sha256":"D888908D893B16209F5CCB0839A1D5B89E84BB27E87687B1F8167136A710A711","updatedAt":"2026-11-27","reason":"记录桌面工具优先、网页暂缓与用户确认的默认方案。"},
-        {"relativePath":"scripts/build-plan.cjs","sha256":"5755C294BDC526DC7742863C6A529DBB84E4B31E014EB0F831040FC7F91C097F","updatedAt":"2026-11-27","reason":"更新长期计划页面文案并链接到桌面工具设计文档。"},
-        {"relativePath":"scripts/check-project.cjs","sha256":"13A457E1C293F498ED60068AF294A5E5C49E7764276BBB193C0AD88CB5631713","updatedAt":"2026-11-27","reason":"验证扩展后的决策记录和批准的文件更新哈希，同时保留原始迁移哈希。"},
-        {"relativePath":"docs/superpowers/specs/2026-11-27-personal-ai-workbench-design.md","sha256":"2633680611B47487B0BDFFB306B1CF4E786111EFB2650201BC46259E67A20DBF","updatedAt":"2026-11-27","reason":"新增用户确认的桌面工具首版设计文档。"}
-    ]
+  "version": 1,
+  "project": "ImageGenerationWorkbench",
+  "migratedAt": "2026-11-27T13:02:50.3547802+08:00",
+  "source": "E:\\lws\\unity\\TrainingTest\\designs\\image-studio",
+  "destination": "E:\\lws\\online\\-ImageGenerationWorkbench-",
+  "originalReadmeSha256": "D8369A604828A78C6D5ECA4E75A7A5C7498AFCFE123316FDC2E914DF0A07AA7B",
+  "preserved": [
+    ".git",
+    ".agents",
+    ".claude",
+    ".codebuddy",
+    ".codex"
+  ],
+  "files": [
+    {
+      "relativePath": "index.html",
+      "sha256": "453EB44FE8B983201171E931B8A594196D9759BA75CE64DE7952C14C57ABC720",
+      "source": "Generated project documentation"
+    },
+    {
+      "relativePath": "README.md",
+      "sha256": "D9D7A309EA6B271F24B952C76D69288762D20FF2989F7F0365572A046EA7B5C6",
+      "source": "Generated project documentation"
+    },
+    {
+      "relativePath": "docs/long-term-plan.json",
+      "sha256": "36CC6AAEAAD867F1E28D07FF6C903BB9ABE42B09922B7621D81F7D37C108D312",
+      "source": "Generated project documentation"
+    },
+    {
+      "relativePath": "scripts/build-plan.cjs",
+      "sha256": "89E85FD9CD054CB4E6572D9A9AA8D78C1BBDB07F2320F1AAAE5BB94AFC6199C6",
+      "source": "Generated project documentation"
+    },
+    {
+      "relativePath": "scripts/check-project.cjs",
+      "sha256": "F636487E353EFE9156BCE3407DD6B309443C91AB88868FC61D215BBC55627715",
+      "source": "Generated project documentation"
+    },
+    {
+      "relativePath": "scripts/migrate-project.ps1",
+      "sha256": "E22A72B386F9782C47703065E18CEC1A4FB45ADC1B3752D4F6BF30D104E0FBEA",
+      "source": "Generated project documentation"
+    },
+    {
+      "relativePath": "prototype/prototype-20261127.html",
+      "sha256": "4CC429366E54E9FAD27C1E66E9C4F8D73F65C227B2DE5C01812C90A15C398B12",
+      "source": "E:\\lws\\unity\\TrainingTest\\designs\\image-studio\\prototype-20261127.html"
+    },
+    {
+      "relativePath": "prototype/verify-prototype.cjs",
+      "sha256": "B88A80C46A36330A0A9DD772C3220F1595735E50942F4B50320B7090992E28FB",
+      "source": "E:\\lws\\unity\\TrainingTest\\designs\\image-studio\\verify-prototype.cjs"
+    },
+    {
+      "relativePath": "prototype/verification-20261127.html",
+      "sha256": "5DB946969863F99DA8096FF3B1909F97975F07FE47609076557FA19114AD0F77",
+      "source": "E:\\lws\\unity\\TrainingTest\\designs\\image-studio\\verification-20261127.html"
+    },
+    {
+      "relativePath": "prototype/workbench-preview.png",
+      "sha256": "6D83C75896FC5DB8CE9709B2842386302AB1E6B8E9464559DB89731BB540974B",
+      "source": "E:\\lws\\unity\\TrainingTest\\designs\\image-studio\\workbench-preview.png"
+    },
+    {
+      "relativePath": "prototype/api-preview.png",
+      "sha256": "C4903CADAF112889403322F2E6CEFA8E2210D684C08E5C328EEE6F668451E834",
+      "source": "E:\\lws\\unity\\TrainingTest\\designs\\image-studio\\api-preview.png"
+    }
+  ],
+  "approvedChanges": [
+    {
+      "relativePath": "index.html",
+      "sha256": "0B9A779E09815A7955B7CBEAD3C853175CEBB68AE71F735085B97E8A39BDBE92",
+      "updatedAt": "2026-11-27",
+      "reason": "重新生成长期计划网页以反映桌面工具优先方向。"
+    },
+    {
+      "relativePath": "README.md",
+      "sha256": "6613068F47F5C55C6F3B984B193DF56C5AE2E8F0F0500E9ADC3CB5C6AAE4F9E0",
+      "updatedAt": "2026-11-27",
+      "reason": "更新项目入口与首版产品定位。"
+    },
+    {
+      "relativePath": "docs/long-term-plan.json",
+      "sha256": "D888908D893B16209F5CCB0839A1D5B89E84BB27E87687B1F8167136A710A711",
+      "updatedAt": "2026-11-27",
+      "reason": "记录桌面工具优先、网页暂缓与用户确认的默认方案。"
+    },
+    {
+      "relativePath": "scripts/build-plan.cjs",
+      "sha256": "5755C294BDC526DC7742863C6A529DBB84E4B31E014EB0F831040FC7F91C097F",
+      "updatedAt": "2026-11-27",
+      "reason": "更新长期计划页面文案并链接到桌面工具设计文档。"
+    },
+    {
+      "relativePath": "scripts/check-project.cjs",
+      "sha256": "13A457E1C293F498ED60068AF294A5E5C49E7764276BBB193C0AD88CB5631713",
+      "updatedAt": "2026-11-27",
+      "reason": "验证扩展后的决策记录和批准的文件更新哈希，同时保留原始迁移哈希。"
+    },
+    {
+      "relativePath": "docs/superpowers/specs/2026-11-27-personal-ai-workbench-design.md",
+      "sha256": "2633680611B47487B0BDFFB306B1CF4E786111EFB2650201BC46259E67A20DBF",
+      "updatedAt": "2026-11-27",
+      "reason": "新增用户确认的桌面工具首版设计文档。"
+    },
+    {
+      "relativePath": "README.md",
+      "sha256": "6EC8D61D95EB73ED4BF79C878603A77202002C0876634771040FD09308527519",
+      "updatedAt": "2026-11-27",
+      "reason": "增加实际桌面启动、接口能力、本地数据与验收说明。"
+    },
+    {
+      "relativePath": "docs/long-term-plan.json",
+      "sha256": "B5AD2CA19B9FF7F92AF451F223F70F1EC0965680FB988E4821A56F7758C867C3",
+      "updatedAt": "2026-11-27",
+      "reason": "记录用户本轮开发授权及OpenAI兼容接口确认，更新桌面实现状态。"
+    },
+    {
+      "relativePath": "scripts/build-plan.cjs",
+      "sha256": "28E33BF83B4495A11A9FF4FA0E72A01148128E87608AC35C303AB4328D49DB35",
+      "updatedAt": "2026-11-27",
+      "reason": "更新桌面实现状态卡片，保留网页长期路线。"
+    },
+    {
+      "relativePath": "scripts/check-project.cjs",
+      "sha256": "2FA45EDEC98F428EF84379529D5D77143768505CA069DF7289B5CF468EB61FF9",
+      "updatedAt": "2026-11-27",
+      "reason": "接受Git Windows文本CRLF检出差异，二进制仍严格核验。"
+    },
+    {
+      "relativePath": "index.html",
+      "sha256": "6BF9FDDD548B39B07602A18B86E13B42793379FED2C5A4548C800F6E3585C356",
+      "updatedAt": "2026-11-27",
+      "reason": "根据本轮计划内容源重新生成离线网页。"
+    }
+  ]
 }
