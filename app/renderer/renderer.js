@@ -518,7 +518,9 @@ $('image-count').addEventListener('change', () => { ui.requestId = null; });
 $('confirm-ok').addEventListener('click', () => finishConfirm(true));
 $('confirm-cancel').addEventListener('click', () => finishConfirm(false));
 $('confirm-dialog').addEventListener('cancel', (event) => { event.preventDefault(); finishConfirm(false); });
-$('editor-dialog').addEventListener('close', () => { $('editor-content').replaceChildren(); });
+$('editor-dialog').addEventListener('close', () => {
+  if (!$('editor-dialog').open) $('editor-content').replaceChildren();
+});
 
 (async () => {
   try {

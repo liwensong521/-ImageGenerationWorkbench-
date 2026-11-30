@@ -4,7 +4,9 @@ Windows 优先、本地优先的个人 AI 对话与生图桌面工具。管理�
 
 ## 启动
 
-本轮已生成 Windows 可执行程序：`release/ImagineWorkbench-win32-x64/ImagineWorkbench.exe`。双击即可启动；请保留同目录的运行时文件。
+Windows 便携版位于 `ImagineWorkbench-builds/ImagineWorkbench-win32-x64/ImagineWorkbench.exe`。双击即可启动；请保留同目录的全部运行时文件。GitHub Release 下载的是完整 ZIP 包，请先全部解压再启动 EXE。
+
+重新生成便携版运行 `npm run package`。打包先在项目旁的同盘临时目录生成文件，再移入上述发布目录，避免受限工作区的文件安全标签导致 Electron 启动失败；已有发布目录不会被覆盖。
 
 开发环境需要 Node.js 24 或更新的兼容版本。首次安装会下载 Electron：
 

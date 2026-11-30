@@ -2,7 +2,17 @@
 
 日期：2026-11-27（Asia/Shanghai）。实现规格见 `docs/superpowers/specs/2026-11-27-desktop-implementation.md`。
 
-## 验证范围
+## 2026-11-30 发布修复复验
+
+- 发布位置改为 `ImagineWorkbench-builds/ImagineWorkbench-win32-x64/ImagineWorkbench.exe`。在项目旁的同盘临时目录生成完整文件，再整体移动到发布目录，避免继承工作区的 Low 完整性标签与受限目录权限；不修改工作区权限。
+- 原包在此目录中启动时退出 `0x80000003`，仅替换 EXE 后仍无法读取界面文件；按新流程生成完整包后可正常启动。
+- `npm test`：39 项通过、0 失败。打包 EXE 的 `--smoke-test`：退出码 0，42 项界面交互检查通过，包含关闭后立即重新打开编辑框的回归检查。
+- 正常启动可见窗口、进程响应、正常关闭退出码 0；该次运行没有新增 ImagineWorkbench 的 Application 1000 崩溃事件。
+- 最新本机证据位于 `ImagineWorkbench-builds/diagnostics/final-smoke-1796008412231/`；已查看 `desktop.png`，主要界面正常显示。检查使用隔离数据及假凭证，未发送真实计费请求。
+- 完整 ZIP 在普通临时目录解压后运行 `--smoke-test`：退出码 0，42 项界面检查通过；证据位于 `ImagineWorkbench-builds/diagnostics/zip-smoke-1796008866890/`。
+- Electron 同步 safeStorage 的弃用提示仍存在；真实供应商验收仍待完成。
+
+## 验证范围（2026-11-27 原始记录）
 
 本轮建立 Electron 桌面应用及本地数据闭环。供应商适配器面向真实 HTTPS API；自动化验证通过注入明确的固定响应测试协议与状态，不会调用计费接口。
 
@@ -30,7 +40,7 @@ npm run smoke
 npm run package
 ```
 
-`npm run smoke` 使用隐藏的实际 Electron 窗口及独立的 `test-results/smoke-data`，不会读取正常应用的数据。`npm run package` 生成 `release/ImagineWorkbench-win32-x64/ImagineWorkbench.exe`，保留同目录运行时文件；不要只复制 exe。重复打包前将上一次发布目录移动归档。
+`npm run smoke` 使用隐藏的实际 Electron 窗口及独立的 `test-results/smoke-data`，不会读取正常应用的数据。`npm run package` 生成 `ImagineWorkbench-builds/ImagineWorkbench-win32-x64/ImagineWorkbench.exe`，保留同目录运行时文件；不要只复制 exe。重复打包前将上一次发布目录移动归档。
 
 打包后的检查可在 PowerShell 中设置 `$env:WORKBENCH_SMOKE_DIR` 为本项目 `test-results/packaged` 的绝对路径，再使用 `--smoke-test` 参数启动可执行程序。测试目录与发布目录分开，发布产物不携带测试记录或测试密钥。
 

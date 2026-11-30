@@ -61,6 +61,13 @@ async function runRendererSmoke(window) {
   await click('[data-view="providers"]');
   await click('[data-action="add-provider"]');
   await waitFor("document.getElementById('provider-form') !== null", 'provider form opens');
+  await evaluate(`new Promise(resolve => {
+    const dialog = document.getElementById('editor-dialog');
+    dialog.addEventListener('close', () => resolve(true), { once: true });
+    dialog.close();
+    document.querySelector('[data-action="add-provider"]').click();
+  })`);
+  await assert("document.getElementById('editor-dialog').open && Boolean(document.getElementById('provider-form'))", 'delayed close event preserves a reopened editor');
   await setFields('#provider-form', { name: 'Smoke 渠道 A', baseUrl: 'https://api.openai.com/v1', apiKey: fakeKey, enabled: true });
   await waitFor("!document.getElementById('editor-dialog').open", 'provider form saves');
   let snapshot = await state();

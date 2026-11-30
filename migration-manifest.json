@@ -135,6 +135,12 @@
       "sha256": "6BF9FDDD548B39B07602A18B86E13B42793379FED2C5A4548C800F6E3585C356",
       "updatedAt": "2026-11-27",
       "reason": "根据本轮计划内容源重新生成离线网页。"
+    },
+    {
+      "relativePath": "README.md",
+      "sha256": "C1EA3F74672EBF903082C03764BC3FF3140B49DAD03E4D788BADED64E5D6D7EC",
+      "updatedAt": "2026-11-30",
+      "reason": "更新用户指定的 ImagineWorkbench-builds 发布路径，说明完整 ZIP 与同盘暂存打包修复。"
     }
   ]
 }
