@@ -141,6 +141,30 @@
       "sha256": "C1EA3F74672EBF903082C03764BC3FF3140B49DAD03E4D788BADED64E5D6D7EC",
       "updatedAt": "2026-11-30",
       "reason": "更新用户指定的 ImagineWorkbench-builds 发布路径，说明完整 ZIP 与同盘暂存打包修复。"
+    },
+    {
+      "relativePath": "README.md",
+      "sha256": "E1F198D2C7026846D1B7F32EF1E8E6D35706D0C91D7EB1A8BB7C761356E3C507",
+      "updatedAt": "2026-11-30",
+      "reason": "记录本轮桌面功能、备份安全语义、使用者 API 可用反馈和新版便携 ZIP。"
+    },
+    {
+      "relativePath": "docs/long-term-plan.json",
+      "sha256": "392BEC26FC2A12C6F3A6594D392B0593038C4FC41C32BC29CB2330D0145627C5",
+      "updatedAt": "2026-11-30",
+      "reason": "按用户授权记录 D11，更新实际桌面能力、工程位置与验收边界，保留网站后置路线。"
+    },
+    {
+      "relativePath": "scripts/build-plan.cjs",
+      "sha256": "60A66CE003E98E615804ABC03A49C10C6CC4746BF1686023D5A581CD723BB6EC",
+      "updatedAt": "2026-11-30",
+      "reason": "移除已过时的统一真实验收待完成标签，改为按模型核验与当前桌面实现状态。"
+    },
+    {
+      "relativePath": "index.html",
+      "sha256": "81F1CABF37A68B25742EF5041118FDA31F4F28B64B3CB28EC4D445045BACBC1B",
+      "updatedAt": "2026-11-30",
+      "reason": "从本轮更新的唯一计划内容源生成离线网页，保留原型及长期路线。"
     }
   ]
 }

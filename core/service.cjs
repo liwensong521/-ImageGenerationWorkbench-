@@ -2,6 +2,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { validateBaseUrl } = require('./network.cjs');
+const { usageNumbers } = require('./openai.cjs');
+const QUALITIES = ['auto', 'low', 'medium', 'high', 'standard', 'hd'];
 
 const ACTIVE = new Set(['queued', 'running']);
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -28,6 +30,18 @@ function imageType(bytes) {
 function createService({ store, vault, adapter, native = {}, emit = () => {} }) {
   let closed = false;
   let queue = Promise.resolve();
+  const running = new Map();
+  const pendingOperations = new Set();
+  let maintenance = null;
+  async function maintain(mode, operation) {
+    if (maintenance || pendingOperations.size) fail('还有其他操作进行中，请完成后再进行备份或恢复。');
+    if (running.size || store.list('tasks').some(task => ACTIVE.has(task.status))) fail('请先等待或取消所有任务，再进行备份或恢复。');
+    maintenance = mode;
+    changed();
+    try { return await operation(); }
+    finally { maintenance = null; changed(); }
+  }
+  const cancellation = () => Object.assign(new Error('已停止本地等待。供应商可能仍在执行或计费，请先核对上游记录。'), { safe: true, uncertain: true });
   const changed = () => { if (!closed) emit({ type: 'state.changed' }); };
   const get = (table, value) => {
     const record = store.get(table, id(value));
@@ -59,24 +73,30 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     try { store.put('assets', asset); } catch (error) { fs.rmSync(target, { force: true }); throw error; }
     return asset;
   }
-  // A restart is not evidence that an upstream billable request failed.
-  store.transaction(() => {
-    for (const task of store.list('tasks').filter(task => ACTIVE.has(task.status))) {
-      const wasRunning = task.status === 'running';
-      task.status = wasRunning ? 'uncertain' : 'failed';
-      task.error = wasRunning ? '应用在请求期间退出。上游可能已处理或计费，请先核对供应商记录。' : '应用在发送前退出，此任务未发送。';
-      task.updatedAt = now();
-      store.put('tasks', task);
-      const message = store.get('messages', task.assistantMessageId);
-      if (message) store.put('messages', { ...message, status: task.status });
-    }
-  });
+  // A restart or restored snapshot is not evidence that an upstream request failed.
+  function recoverInterruptedTasks() {
+    store.transaction(() => {
+      for (const task of store.list('tasks').filter(task => ACTIVE.has(task.status))) {
+        const wasRunning = task.status === 'running';
+        task.status = wasRunning ? 'uncertain' : 'failed';
+        task.error = wasRunning ? '应用在请求期间退出。上游可能已处理或计费，请先核对供应商记录。' : '应用在发送前退出，此任务未发送。';
+        task.updatedAt = now();
+        store.put('tasks', task);
+        // Corrupt or legacy orphan records must not prevent the workspace from opening.
+        if (typeof task.assistantMessageId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(task.assistantMessageId)) {
+          const message = store.get('messages', task.assistantMessageId);
+          if (message) store.put('messages', { ...message, status: task.status });
+        }
+      }
+    });
+  }
+  recoverInterruptedTasks();
 
   function state() {
     return { providers: store.list('providers').map(safeProvider), models: store.list('models'),
       conversations: store.list('conversations').sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
       messages: store.list('messages'), tasks: store.list('tasks'), assets: store.list('assets').map(safeAsset),
-      settings: { dataDirectory: store.directory, credentialStorageAvailable: vault.available() } };
+      settings: { dataDirectory: store.directory, credentialStorageAvailable: vault.available(), maintenance } };
   }
 
   function saveProvider(input) {
@@ -108,8 +128,11 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     if (input.kind === 'image' && !sizes.length) fail('请至少配置一种图片尺寸。');
     const maxImages = input.kind === 'image' ? (input.maxImages ?? 1) : 1;
     if (!Number.isInteger(maxImages) || maxImages < 1 || maxImages > 10) fail('单次张数上限应为 1 至 10。');
+    const qualities = input.kind === 'image' ? (input.qualities ?? old?.qualities ?? []) : [];
+    if (!Array.isArray(qualities) || qualities.length > QUALITIES.length || qualities.some(q => !QUALITIES.includes(q))) fail('画质列表只能使用 auto、low、medium、high、standard、hd。');
     const model = { id: modelBindingId, providerId: provider.id, name: text(input.name, '模型显示名称', 80),
       modelId: text(input.modelId, '上游模型 ID', 200), kind: input.kind, stream: input.kind === 'chat' && input.stream !== false,
+      streamUsage: input.kind === 'chat' && input.streamUsage === true, qualities: [...new Set(qualities)],
       referenceImages: input.kind === 'image' && input.referenceImages === true, sizes: [...new Set(sizes)], maxImages,
       enabled: input.enabled !== false, createdAt: old?.createdAt || now(), updatedAt: now() };
     store.put('models', model); changed(); return model;
@@ -139,6 +162,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       if (!Number.isInteger(params.n) || params.n < 1 || params.n > model.maxImages) fail('图片张数超出模型配置的范围。');
       if (input.params?.quality) {
         if (!['auto', 'low', 'medium', 'high', 'standard', 'hd'].includes(input.params.quality)) fail('画质参数无效。');
+        if (model.qualities?.length && !model.qualities.includes(input.params.quality)) fail('所选画质不在模型配置的范围中。');
         params.quality = input.params.quality;
       }
     }
@@ -184,7 +208,8 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
 
   async function execute(taskId, request) {
     if (closed) return;
-    let task = get('tasks', taskId);
+    let task = store.get('tasks', taskId);
+    if (!task || task.status !== 'queued') return;
     let reply = get('messages', task.assistantMessageId);
     const currentProvider = store.get('providers', task.snapshot.providerId);
     const currentModel = store.get('models', task.snapshot.modelBindingId);
@@ -200,16 +225,20 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     store.transaction(() => { store.put('tasks', task); store.put('messages', { ...reply, status: 'running' }); });
     changed();
     const savedAssets = [];
+    const controller = new AbortController();
+    running.set(taskId, controller);
+    request = { ...request, signal: controller.signal };
     try {
       let result;
       if (task.snapshot.kind === 'chat') {
         result = await adapter.chat({ ...request, onDelta: value => {
-          if (closed) return;
+          if (closed || controller.signal.aborted) return;
           reply.content = String(value).slice(0, 2_000_000);
           store.put('messages', { ...reply, status: 'running' });
           emit({ type: 'task.delta', taskId, text: reply.content });
         } });
         if (closed) return;
+        if (controller.signal.aborted) throw cancellation();
         reply.content = result.text;
       } else {
         result = await adapter.generate({ ...request, prompt: task.snapshot.prompt, params: task.snapshot.params });
@@ -217,6 +246,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
         if (!Array.isArray(result.images) || !result.images.length || result.images.length > 10) throw Object.assign(new Error('供应商未返回有效图片，请核对上游任务和费用。'), { safe: true, uncertain: true });
         let saveFailed = false;
         for (const image of result.images) {
+          if (controller.signal.aborted) throw cancellation();
           try { savedAssets.push(await saveAsset(image.bytes, { kind: 'generated', taskId, conversationId: task.conversationId, snapshot: task.snapshot })); }
           catch { saveFailed = true; }
         }
@@ -225,9 +255,10 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
         if (savedAssets.length !== task.snapshot.params.n) throw Object.assign(new Error('已保存返回的图片，但数量与请求不同，请核对上游任务和费用。'), { safe: true, uncertain: true });
         reply.content = `已生成 ${savedAssets.length} 张图片`;
       }
+      if (controller.signal.aborted) throw cancellation();
       store.transaction(() => {
         store.put('messages', { ...reply, status: 'succeeded' });
-        store.put('tasks', { ...task, status: 'succeeded', updatedAt: now() });
+        store.put('tasks', { ...task, status: 'succeeded', usage: usageNumbers(result.usage), updatedAt: now() });
         const conversation = get('conversations', task.conversationId);
         store.put('conversations', { ...conversation, updatedAt: now() });
       });
@@ -241,6 +272,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
           catch { /* Keep processing the other returned images. */ }
         }
       }
+      if (controller.signal.aborted) error = cancellation();
       const status = error.uncertain === false ? 'failed' : 'uncertain';
       const errorMessage = error.safe === true && !String(error.message).includes(request.apiKey)
         ? error.message : '请求未完成。请核对供应商任务记录和费用，再决定是否重新提交。';
@@ -248,7 +280,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
         store.put('tasks', { ...task, status, error: errorMessage, updatedAt: now() });
         store.put('messages', { ...reply, assetIds: savedAssets.map(asset => asset.id), status });
       });
-    } finally { changed(); }
+    } finally { running.delete(taskId); changed(); }
   }
 
   const handlers = {
@@ -285,6 +317,17 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       changed(); return { deleted: true };
     },
     'task.submit': submit,
+    'task.cancel': input => {
+      const task = get('tasks', input.id);
+      if (!ACTIVE.has(task.status)) return task;
+      if (task.status === 'running') {
+        running.get(task.id)?.abort();
+        return { ...task, cancelRequested: true };
+      }
+      const cancelled = { ...task, status: 'cancelled', error: '已在排队期间取消，此任务未向供应商发送。', updatedAt: now() };
+      store.transaction(() => { store.put('tasks', cancelled); const reply = store.get('messages', task.assistantMessageId); if (reply) store.put('messages', { ...reply, status: 'cancelled' }); });
+      changed(); return cancelled;
+    },
     'task.reuse': input => {
       const task = get('tasks', input.id);
       const { snapshot } = task;
@@ -292,6 +335,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       const model = store.get('models', snapshot.modelBindingId);
       return { ...snapshot, conversationId: task.conversationId,
         configurationMissing: !provider?.enabled || !model?.enabled || model.providerId !== provider.id,
+        missingReferenceAssetIds: (snapshot.referenceAssetIds || []).filter(id => { const asset = store.get('assets', id); return !asset || !fs.existsSync(assetPath(asset)); }),
         requiresConfirmation: task.status === 'uncertain',
         warning: task.status === 'uncertain' ? '此请求可能已经计费，请先核对供应商记录；再次发送会创建新的计费任务。' : '' };
     },
@@ -304,7 +348,40 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       changed(); return assets.map(safeAsset);
     },
     'asset.export': input => { get('assets', input.id); if (!native.exportAsset) fail('请在桌面应用中导出图片。'); return native.exportAsset(input.id); },
+    'asset.delete': input => {
+      const asset = get('assets', input.id);
+      if (store.list('tasks').some(task => ACTIVE.has(task.status) && (task.id === asset.taskId || task.snapshot?.referenceAssetIds?.includes(asset.id)))) fail('任务正在使用此图片，请等待或取消任务后再删除。');
+      const target = assetPath(asset);
+      const tombstone = path.join(store.assetsDirectory, `.deleted-${uid()}`);
+      let moved = false;
+      try {
+        let stat;
+        try { stat = fs.lstatSync(target); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+        if (stat) {
+          const canonical = fs.realpathSync(target);
+          const expected = path.resolve(target);
+          if (!stat.isFile() || stat.isSymbolicLink() || (process.platform === 'win32' ? canonical.toLowerCase() !== expected.toLowerCase() : canonical !== expected)) fail('本地素材路径无效，无法安全删除。');
+          fs.renameSync(target, tombstone); moved = true;
+        }
+        store.delete('assets', asset.id);
+        if (moved) fs.unlinkSync(tombstone);
+      } catch (error) {
+        if (moved && fs.existsSync(tombstone)) { fs.renameSync(tombstone, target); store.put('assets', asset); }
+        if (error.safe) throw error;
+        fail('图片删除未完成，请检查本地数据目录。');
+      }
+      changed(); return { deleted: true };
+    },
+    'asset.exportMany': input => {
+      if (!Array.isArray(input.ids) || !input.ids.length || input.ids.length > 1000) fail('请选择 1 至 1000 张图片。');
+      const ids = [...new Set(input.ids)];
+      for (const assetId of ids) { const asset = get('assets', assetId); if (!fs.existsSync(assetPath(asset))) fail('所选图片文件已丢失，请先刷新选择。'); }
+      if (!native.exportAssets) fail('请在桌面应用中导出图片。');
+      return native.exportAssets(ids);
+    },
     'asset.favorite': input => { const asset = get('assets', input.id); const updated = { ...asset, favorite: input.favorite === true }; store.put('assets', updated); changed(); return safeAsset(updated); },
+    'settings.backup': () => maintain('backup', () => { if (!native.backupData) fail('请在桌面应用中备份数据。'); return native.backupData(); }),
+    'settings.restore': () => maintain('restore', async () => { if (!native.restoreData) fail('请在桌面应用中恢复数据。'); const result = await native.restoreData(); if (result?.restored) recoverInterruptedTasks(); return result; }),
     'settings.openDataDirectory': () => native.openDataDirectory?.(),
   };
 
@@ -313,10 +390,16 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       if (closed) fail('应用正在关闭。');
       if (!Object.hasOwn(handlers, method)) fail('不支持此操作。');
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) fail('操作参数无效。');
-      return handlers[method](payload);
+      if (maintenance && method !== 'state.get') fail('正在进行备份或恢复数据操作，请稍候。');
+      const result = handlers[method](payload);
+      if (!result || typeof result.then !== 'function') return result;
+      const pending = Promise.resolve(result).finally(() => pendingOperations.delete(pending));
+      pendingOperations.add(pending);
+      return pending;
     },
+    isMaintaining() { return Boolean(maintenance); },
     whenIdle() { return queue; },
-    close() { closed = true; },
+    close() { closed = true; for (const controller of running.values()) controller.abort(); },
   };
 }
 

@@ -15,3 +15,9 @@ tmp/
 coverage/
 .npm-cache/
 .electron-cache/
+.superpowers/
+acl-recovery/
+.agents/
+.claude/
+.codebuddy/
+.codex/

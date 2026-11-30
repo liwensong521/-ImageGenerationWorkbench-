@@ -74,6 +74,26 @@ test('redirects are rejected and never followed', async () => {
   assert.equal(calls, 1);
 });
 
+test('cancellation aborts DNS without opening sockets and destroys an already sent request', async () => {
+  let opened = 0;
+  const early = new AbortController();
+  const duringDNS = createPublicRequester({ lookup: () => new Promise(() => {}), httpsRequest: () => opened++ });
+  const pending = duringDNS({ url: 'https://api.example.com/v1', signal: early.signal, timeoutMs: 100 });
+  early.abort();
+  await assert.rejects(pending, error => error.code === 'REQUEST_CANCELLED' && error.uncertain === false);
+  assert.equal(opened, 0);
+  let sent, destroyed = 0;
+  const began = new Promise(resolve => { sent = resolve; });
+  const late = new AbortController();
+  const duringRequest = createPublicRequester({ lookup: async () => [{ address: '8.8.8.8', family: 4 }], httpsRequest: () => {
+    const req = new EventEmitter(); req.end = () => sent(); req.destroy = () => destroyed++; return req;
+  } });
+  const response = duringRequest({ url: 'https://api.example.com/v1', method: 'POST', signal: late.signal, timeoutMs: 100 });
+  await began; late.abort();
+  await assert.rejects(response, error => error.code === 'REQUEST_CANCELLED' && error.uncertain === true);
+  assert.equal(destroyed, 1);
+});
+
 test('response body limit and timeout produce safe uncertain errors for POST', async () => {
   const lookup = async () => [{ address: '8.8.8.8', family: 4 }];
   const request = createPublicRequester({ lookup, httpsRequest: fakeHttps({ data: 'too large' }) });

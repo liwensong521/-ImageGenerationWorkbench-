@@ -77,7 +77,7 @@ async function runRendererSmoke(window) {
   await assert(`!JSON.stringify(await window.workbench.invoke('state.get')).includes(${JSON.stringify(fakeKey)})`, 'state never returns raw API key');
 
   await click(`[data-add-model="${providerA.id}"]`);
-  await setFields('#model-form', { name: '同名对话模型', modelId: 'smoke-chat-a', kind: 'chat', stream: true, enabled: true });
+  await setFields('#model-form', { name: '同名对话模型', modelId: 'smoke-chat-a', kind: 'chat', stream: true, streamUsage: true, enabled: true });
   await waitFor("!document.getElementById('editor-dialog').open", 'chat model form saves');
   await click(`[data-edit-provider="${providerA.id}"]`);
   await assert("document.querySelector('#provider-form [name=apiKey]').value === ''", 'editing provider never displays saved secret');
@@ -98,6 +98,8 @@ async function runRendererSmoke(window) {
   snapshot = await state();
   const modelA = snapshot.models.find(model => model.providerId === providerA.id && model.kind === 'chat');
   const modelB = snapshot.models.find(model => model.providerId === providerB.id && model.kind === 'chat');
+  if (modelA.streamUsage !== true || modelB.streamUsage !== false) throw new Error('Renderer smoke failed: stream usage capability must be opt-in');
+  checks.push('stream usage capability saves without enabling it for other models');
   await click('[data-view="studio"]');
   await waitFor("document.querySelectorAll('#model-select optgroup').length === 2", 'model selector groups by provider');
   await assert(`document.querySelector('#model-select option[value="${modelA.id}"]').textContent.includes('渠道 A') && document.querySelector('#model-select option[value="${modelB.id}"]').textContent.includes('渠道 B')`, 'same name models show distinct provider names');
@@ -116,15 +118,20 @@ async function runRendererSmoke(window) {
   await waitFor(`Boolean(document.querySelector('#model-select option[value="${modelA.id}"]'))`, 'provider re-enable restores selector entry');
 
   await click(`[data-add-model="${providerB.id}"]`);
-  await setFields('#model-form', { name: 'Smoke 图片模型', modelId: 'smoke-image', kind: 'image', sizes: '1024x1024, 1536x1024', maxImages: 2, referenceImages: true, enabled: true });
+  await setFields('#model-form', { name: 'Smoke 图片模型', modelId: 'smoke-image', kind: 'image', sizes: '1024x1024, 1536x1024', qualities: 'standard, hd', maxImages: 2, referenceImages: true, enabled: true });
   await waitFor("!document.getElementById('editor-dialog').open", 'image capabilities save');
   await click('[data-view="studio"]');
   await click('[data-mode="image"]');
   await assert("!document.getElementById('size-control').hidden && document.getElementById('image-size').options.length === 2 && document.getElementById('image-count').options.length === 2", 'image controls reflect model constraints');
   await assert("!document.getElementById('reference-row').hidden", 'reference-capable image model exposes import');
+  await assert("!document.getElementById('quality-control').hidden && [...document.getElementById('image-quality').options].map(option => option.value).join(',') === ',standard,hd' && document.getElementById('image-quality').value === ''", 'quality control reflects model capabilities and defaults to omitting the parameter');
+  await evaluate("(() => { document.getElementById('image-quality').value = 'hd'; document.getElementById('image-quality').dispatchEvent(new Event('change', {bubbles:true})); })()");
+  await invoke('conversation.create', { title: 'Smoke 参数保留' });
+  await waitFor("document.getElementById('recent-conversations').textContent.includes('Smoke 参数保留')", 'capability draft receives an asynchronous state refresh');
+  await assert("document.getElementById('image-quality').value === 'hd'", 'state refresh preserves a valid selected image quality');
   await assert("document.getElementById('prompt').value === '这是一条不会发送的测试草稿'", 'mode switch preserves draft');
   await click('[data-mode="chat"]');
-  await assert("document.getElementById('size-control').hidden && document.getElementById('reference-row').hidden", 'text mode hides image-only controls');
+  await assert("document.getElementById('size-control').hidden && document.getElementById('reference-row').hidden && document.getElementById('quality-control').hidden", 'text mode hides image-only controls');
 
   await click('[data-view="history"]');
   await assert("document.getElementById('history-list').textContent.includes('Smoke 历史记录')", 'history page lists persisted conversation');
@@ -132,6 +139,7 @@ async function runRendererSmoke(window) {
   await assert("document.querySelectorAll('#history-list .history-card').length === 0", 'history search filters titles');
   await click('[data-view="gallery"]');
   await assert("document.getElementById('gallery-content').textContent.includes('等待你的第一幅作品')", 'gallery has honest empty state');
+  await assert("document.getElementById('gallery-kind').options.length === 3 && document.getElementById('export-selected-button').disabled && document.getElementById('gallery-selection-count').textContent.includes('0')", 'gallery exposes reference cleanup and disables batch export for an empty selection');
   await click('[data-view="favorites"]');
   await assert("document.getElementById('gallery-title').textContent === '我的收藏'", 'favorites navigation renders');
 
@@ -150,6 +158,7 @@ async function runRendererSmoke(window) {
 
   await click('[data-view="settings"]');
   await assert("document.getElementById('data-directory').textContent.length > 5", 'settings exposes real local data directory');
+  await assert("!document.getElementById('backup-button').disabled && !document.getElementById('restore-button').disabled && Boolean(document.getElementById('backup-status')) && document.getElementById('settings-view').textContent.includes('跨机器')", 'backup and restore controls explain complete folders and system-bound credentials');
   await assert("(await window.workbench.invoke('state.get')).tasks.length === 0", 'smoke test never submits a provider task');
   await assert("document.getElementById('fatal-error').hidden", 'no renderer initialization error');
   await evaluate("(() => { document.getElementById('prompt').value = ''; document.getElementById('prompt').dispatchEvent(new Event('input', {bubbles:true})); document.getElementById('history-search').value = ''; })()");

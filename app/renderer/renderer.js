@@ -5,7 +5,7 @@
 const $ = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const data = { providers: [], models: [], conversations: [], messages: [], tasks: [], assets: [], settings: {} };
-const ui = { view: 'studio', mode: 'chat', conversationId: null, modelId: '', requireModelSelection: false, referenceAssetIds: [], submitting: false, requestId: null, streams: new Map(), refreshPending: false };
+const ui = { view: 'studio', mode: 'chat', conversationId: null, modelId: '', requireModelSelection: false, referenceAssetIds: [], submitting: false, requestId: null, requestPayload: null, acceptedTasks: new Map(), submissionNotice: '', selectedAssetIds: new Set(), cancellingTaskIds: new Set(), dataOperation: '', dataOperationStatus: '', dataEpoch: 0, streams: new Map(), refreshPending: false };
 let toastTimer;
 let confirmResolve;
 let refreshing = null;
@@ -63,11 +63,21 @@ async function refresh() {
   refreshing = (async () => {
     do {
       ui.refreshPending = false;
+      const epoch = ui.dataEpoch;
       const next = await api('state.get');
-      for (const key of ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets']) data[key] = Array.isArray(next[key]) ? next[key] : [];
+      if (epoch !== ui.dataEpoch) { ui.refreshPending = true; continue; }
+      for (const key of ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets']) data[key] = Array.isArray(next[key]) ? [...next[key]] : [];
       data.settings = next.settings || {};
-      if (ui.conversationId && !byId('conversations', ui.conversationId)) ui.conversationId = null;
-      for (const task of data.tasks) if (!isActive(task)) ui.streams.delete(task.id);
+      // A state event may have started before task.submit returned. Keep each
+      // accepted task until a snapshot actually contains it, even across failure.
+      for (const [id, task] of ui.acceptedTasks) {
+        if (data.tasks.some((item) => item.id === id)) ui.acceptedTasks.delete(id);
+        else data.tasks.push(task);
+      }
+      if (!ui.acceptedTasks.size) ui.submissionNotice = '';
+      if (ui.conversationId && !ui.submitting && !ui.requestId && !byId('conversations', ui.conversationId) && !data.tasks.some((task) => task.conversationId === ui.conversationId && isActive(task))) ui.conversationId = null;
+      for (const id of ui.selectedAssetIds) if (!byId('assets', id)) ui.selectedAssetIds.delete(id);
+      for (const task of data.tasks) if (!isActive(task)) { ui.streams.delete(task.id); ui.cancellingTaskIds.delete(task.id); }
       renderAll();
     } while (ui.refreshPending);
   })();
@@ -83,6 +93,18 @@ function renderAll() {
   if (['gallery', 'favorites'].includes(ui.view)) renderGallery();
   $('data-directory').textContent = data.settings.dataDirectory || '应用默认数据目录';
   $('encryption-status').textContent = data.settings.credentialStorageAvailable === false ? '系统加密当前不可用，保存 API 密钥前请检查系统安全存储。' : '密钥通过系统安全存储加密后保存。';
+  renderDataOperations();
+}
+
+function renderDataOperations() {
+  const operation = ui.dataOperation || data.settings.maintenance;
+  const busy = Boolean(operation);
+  const blocked = busy || ui.submitting || data.tasks.some(isActive);
+  $('backup-button').disabled = blocked;
+  $('restore-button').disabled = blocked;
+  $('backup-button').textContent = operation === 'backup' ? '正在备份…' : '备份工作空间';
+  $('restore-button').textContent = operation === 'restore' ? '正在恢复…' : '从备份恢复';
+  $('backup-status').textContent = busy ? (operation === 'backup' ? '请选择备份目录，正在等待备份完成。请勿关闭应用。' : '请选择完整备份目录，并在系统窗口确认恢复。请勿关闭应用。') : ui.dataOperationStatus || (data.tasks.some(isActive) ? '请先等待或取消活动任务，再备份或恢复。' : '备份与恢复由系统目录选择窗口完成。');
 }
 
 function renderRecent() {
@@ -99,6 +121,7 @@ function renderComposer() {
   if (!ui.modelId && !ui.requireModelSelection) ui.modelId = models[0]?.id || '';
   const previousSize = $('image-size').value;
   const previousCount = $('image-count').value;
+  const previousQuality = $('image-quality').value;
   $('model-select').innerHTML = data.providers.filter((provider) => provider.enabled).map((provider) => {
     const items = models.filter((model) => model.providerId === provider.id);
     return items.length ? `<optgroup label="${escapeHtml(provider.name)}">${items.map((model) => `<option value="${escapeHtml(model.id)}">${escapeHtml(model.name)} · ${escapeHtml(provider.name)}</option>`).join('')}</optgroup>` : '';
@@ -113,7 +136,9 @@ function renderComposer() {
   const model = selectedModel();
   const provider = model && byId('providers', model.providerId);
   const image = ui.mode === 'image';
-  const busy = ui.submitting || Boolean(activeTask());
+  const busy = ui.submitting || Boolean(ui.dataOperation || data.settings.maintenance) || Boolean(activeTask()) || [...ui.acceptedTasks.values()].some((task) => task.conversationId === ui.conversationId);
+  $('submission-notice').hidden = !ui.submissionNotice;
+  $('submission-notice-message').textContent = ui.submissionNotice;
   document.querySelectorAll('[data-mode]').forEach((button) => button.classList.toggle('active', button.dataset.mode === ui.mode));
   $('configuration-notice').hidden = Boolean(model && provider?.hasKey);
   $('configuration-notice').firstChild.textContent = ui.requireModelSelection ? '原模型配置已不可用，请在输入框中重新选择模型并检查参数。' : model && !provider?.hasKey ? '当前供应商还没有保存 API 密钥，请先完成配置。' : '先添加一个供应商和可用模型，即可开始创作。';
@@ -122,6 +147,10 @@ function renderComposer() {
   $('reference-hint').textContent = ui.referenceAssetIds.length && !model?.referenceImages ? '当前模型不支持这些参考图，请移除或切换支持参考图的模型。' : 'PNG、JPG、WebP · 最多 4 张';
   $('size-control').hidden = !image;
   $('count-control').hidden = !image;
+  const qualities = Array.isArray(model?.qualities) ? model.qualities : [];
+  $('quality-control').hidden = !image || !qualities.length;
+  $('image-quality').innerHTML = '<option value="">默认（不发送）</option>' + qualities.map((quality) => `<option value="${escapeHtml(quality)}">${escapeHtml(quality)}</option>`).join('');
+  if (qualities.includes(previousQuality)) $('image-quality').value = previousQuality;
   const sizes = model?.sizes?.length ? model.sizes : ['auto'];
   $('image-size').innerHTML = sizes.map((size) => `<option value="${escapeHtml(size)}">${size === 'auto' ? '自动' : escapeHtml(size)}</option>`).join('');
   if (sizes.includes(previousSize)) $('image-size').value = previousSize;
@@ -134,12 +163,14 @@ function renderComposer() {
   $('send-label').textContent = busy ? '任务处理中' : image ? '开始生成' : '发送消息';
   $('prompt').placeholder = image ? '描述你想生成的画面，越具体越接近心中的想象…' : '写下你的问题，或一起打磨下一个创作想法…';
   renderReferences();
-  $('prompt').disabled = ui.submitting;
-  $('model-select').disabled = ui.submitting;
-  $('image-size').disabled = ui.submitting;
-  $('image-count').disabled = ui.submitting;
-  for (const button of document.querySelectorAll('[data-mode], [data-remove-reference], [data-action="new-conversation"], [data-action="new-image"], [data-conversation], [data-prompt], [data-reuse-task], [data-open-task]')) button.disabled = ui.submitting;
-  if (ui.submitting) $('reference-import-button').disabled = true;
+  const locked = ui.submitting || Boolean(ui.dataOperation || data.settings.maintenance);
+  $('prompt').disabled = locked;
+  $('model-select').disabled = locked;
+  $('image-size').disabled = locked;
+  $('image-count').disabled = locked;
+  $('image-quality').disabled = locked;
+  for (const button of document.querySelectorAll('[data-mode], [data-remove-reference], [data-action="new-conversation"], [data-action="new-image"], [data-conversation], [data-prompt], [data-reuse-task], [data-open-task]')) button.disabled = locked;
+  if (locked) $('reference-import-button').disabled = true;
 }
 
 function renderReferences() {
@@ -161,9 +192,9 @@ async function selectModel(id) {
     }
     ui.referenceAssetIds = [];
   }
+  if (ui.modelId !== id) ui.requestId = null;
   ui.modelId = id;
   ui.requireModelSelection = false;
-  ui.requestId = null;
   renderComposer();
 }
 
@@ -184,15 +215,16 @@ async function setMode(mode) {
 }
 
 function taskStatus(task) {
-  return ({ queued: ['等待中', ''], running: ['生成中', ''], succeeded: ['已完成', 'success'], failed: ['失败', 'error'], uncertain: ['状态待确认', 'unknown'] })[task.status] || ['状态待确认', 'unknown'];
+  if (isActive(task) && (task.cancelRequested || ui.cancellingTaskIds.has(task.id))) return ['正在取消', 'unknown'];
+  return ({ queued: ['等待中', ''], running: ['生成中', ''], succeeded: ['已完成', 'success'], failed: ['失败', 'error'], cancelled: ['已取消', ''], uncertain: ['状态待确认', 'unknown'] })[task.status] || ['状态待确认', 'unknown'];
 }
 
-function assetCard(asset) {
+function assetCard(asset, selectable = false) {
   const url = safeAssetUrl(asset);
   const task = byId('tasks', asset.taskId);
   const label = task?.snapshot?.prompt || asset.snapshot?.prompt || asset.fileName || '生成图片';
   const savedSnapshot = !task && asset.snapshot ? `<details class="task-details asset-snapshot"><summary>查看创作快照</summary><pre>${escapeHtml(JSON.stringify({ '提示词': asset.snapshot.prompt, '供应商': asset.snapshot.providerName, '模型': asset.snapshot.modelName, '实际模型 ID': asset.snapshot.modelId, '参数': asset.snapshot.params, '参考图 ID': asset.snapshot.referenceAssetIds || [], '创建时间': asset.createdAt }, null, 2))}</pre></details>` : '';
-  return `<article class="asset-card"><button type="button" class="asset-preview" data-preview-asset="${escapeHtml(asset.id)}" ${url ? '' : 'disabled'} aria-label="预览图片">${url ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(label)}" loading="lazy">` : '<span class="missing-image">图片文件不可用</span>'}</button><div class="asset-footer"><span class="asset-label" title="${escapeHtml(label)}">${escapeHtml(label)}</span><button type="button" class="favorite-button ${asset.favorite ? 'active' : ''}" data-favorite="${escapeHtml(asset.id)}" aria-label="${asset.favorite ? '取消收藏' : '收藏图片'}" aria-pressed="${Boolean(asset.favorite)}">${asset.favorite ? '♥' : '♡'}</button><button type="button" class="text-button" data-export-asset="${escapeHtml(asset.id)}" ${asset.missing ? 'disabled' : ''}>导出</button>${task ? `<button type="button" class="text-button" data-open-task="${escapeHtml(task.id)}">记录</button>` : ''}</div>${savedSnapshot}</article>`;
+  return `<article class="asset-card">${selectable ? `<div class="asset-selection"><button type="button" class="text-button" data-select-asset="${escapeHtml(asset.id)}" aria-pressed="${ui.selectedAssetIds.has(asset.id)}" ${asset.missing ? 'disabled' : ''}>${ui.selectedAssetIds.has(asset.id) ? '☑ 已选择' : '☐ 选择'}</button><span class="muted">${asset.kind === 'reference' ? '导入素材' : '生成图片'}</span></div>` : ''}<button type="button" class="asset-preview" data-preview-asset="${escapeHtml(asset.id)}" ${url ? '' : 'disabled'} aria-label="预览图片">${url ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(label)}" loading="lazy">` : '<span class="missing-image">图片文件不可用</span>'}</button><div class="asset-footer"><span class="asset-label" title="${escapeHtml(label)}">${escapeHtml(label)}</span><button type="button" class="favorite-button ${asset.favorite ? 'active' : ''}" data-favorite="${escapeHtml(asset.id)}" aria-label="${asset.favorite ? '取消收藏' : '收藏图片'}" aria-pressed="${Boolean(asset.favorite)}">${asset.favorite ? '♥' : '♡'}</button><button type="button" class="text-button" data-export-asset="${escapeHtml(asset.id)}" ${asset.missing ? 'disabled' : ''}>导出</button>${task ? `<button type="button" class="text-button" data-open-task="${escapeHtml(task.id)}">记录</button>` : ''}</div>${selectable ? `<div class="asset-management"><button type="button" class="text-button danger" data-delete-asset="${escapeHtml(asset.id)}">删除图片</button></div>` : ''}${savedSnapshot}</article>`;
 }
 
 function renderTask(task, message) {
@@ -201,7 +233,7 @@ function renderTask(task, message) {
   const text = ui.streams.has(task.id) ? ui.streams.get(task.id) : message?.content || '';
   const assets = data.assets.filter((asset) => asset.taskId === task.id && asset.kind === 'generated');
   const details = { '供应商': snapshot.providerName, '模型': snapshot.modelName, '实际模型 ID': snapshot.modelId, '类型': snapshot.kind === 'image' ? '图片生成' : '文字对话', '提示词': snapshot.prompt, '参数': snapshot.params, '参考图': snapshot.referenceAssetIds?.length || 0, '创建时间': task.createdAt };
-  return `<div class="task-card" data-task-card="${escapeHtml(task.id)}"><div class="task-meta"><span>${escapeHtml(snapshot.modelName || '模型')}</span><span>·</span><span>${escapeHtml(snapshot.providerName || '供应商')}</span><span class="status ${statusClass}">${isActive(task) ? '<span class="spinner"></span>' : ''}${status}</span></div>${text ? `<div class="task-response" data-task-response="${escapeHtml(task.id)}">${escapeHtml(text)}</div>` : `<div class="task-response" data-task-response="${escapeHtml(task.id)}"></div>`}${isActive(task) && !text ? '<p class="pending-text">请求正在处理中，请稍候。关闭应用不会自动重新提交。</p>' : ''}${assets.length ? `<div class="task-image-grid ${assets.length === 1 ? 'single' : ''}">${assets.map(assetCard).join('')}</div>` : ''}${task.error ? `<div class="task-error">${escapeHtml(task.error)}</div>` : ''}${task.status === 'uncertain' ? '<div class="task-error">请求可能已经在供应商处执行并计费，请先核对供应商记录。应用不会自动重试。</div>' : ''}<div class="task-actions"><button type="button" class="text-button" data-copy-prompt="${escapeHtml(task.id)}">复制提示词</button>${!isActive(task) ? `<button type="button" class="text-button" data-reuse-task="${escapeHtml(task.id)}">${task.status === 'uncertain' ? '查看并复用参数' : '复用参数'}</button>` : ''}${text ? `<button type="button" class="text-button" data-copy-response="${escapeHtml(task.id)}">复制回复</button>` : ''}</div><details class="task-details"><summary>查看请求快照</summary><pre>${escapeHtml(JSON.stringify(details, null, 2))}</pre></details></div>`;
+  return `<div class="task-card" data-task-card="${escapeHtml(task.id)}"><div class="task-meta"><span>${escapeHtml(snapshot.modelName || '模型')}</span><span>·</span><span>${escapeHtml(snapshot.providerName || '供应商')}</span><span class="status ${statusClass}">${isActive(task) ? '<span class="spinner"></span>' : ''}${status}</span></div>${text ? `<div class="task-response" data-task-response="${escapeHtml(task.id)}">${escapeHtml(text)}</div>` : `<div class="task-response" data-task-response="${escapeHtml(task.id)}"></div>`}${isActive(task) && !text ? '<p class="pending-text">请求正在处理中，请稍候。关闭应用不会自动重新提交。</p>' : ''}${assets.length ? `<div class="task-image-grid ${assets.length === 1 ? 'single' : ''}">${assets.map((asset) => assetCard(asset)).join('')}</div>` : ''}${task.error ? `<div class="task-error">${escapeHtml(task.error)}</div>` : ''}${task.status === 'uncertain' ? '<div class="task-error">请求可能已经在供应商处执行并计费，请先核对供应商记录。应用不会自动重试。</div>' : ''}${renderUsage(task.usage)}<div class="task-actions">${isActive(task) ? `<button type="button" class="text-button danger" data-cancel-task="${escapeHtml(task.id)}" ${task.cancelRequested || ui.cancellingTaskIds.has(task.id) ? 'disabled' : ''}>${task.cancelRequested || ui.cancellingTaskIds.has(task.id) ? '正在取消…' : task.status === 'queued' ? '取消排队' : '取消等待'}</button>` : ''}<button type="button" class="text-button" data-copy-prompt="${escapeHtml(task.id)}">复制提示词</button>${!isActive(task) ? `<button type="button" class="text-button" data-reuse-task="${escapeHtml(task.id)}">${task.status === 'uncertain' ? '查看并复用参数' : '复用参数'}</button>` : ''}${text ? `<button type="button" class="text-button" data-copy-response="${escapeHtml(task.id)}">复制回复</button>` : ''}</div><details class="task-details"><summary>查看请求快照</summary><pre>${escapeHtml(JSON.stringify(details, null, 2))}</pre></details></div>`;
 }
 
 function renderMessages(forceBottom = false) {
@@ -234,20 +266,56 @@ function renderProviders() {
   }).join('') || '<div class="empty-state"><h2>连接你的第一个供应商</h2><p>填写 API 地址与密钥，再添加你要使用的模型。</p><button type="button" class="button primary" data-action="add-provider">＋ 添加供应商</button></div>';
 }
 
+const usageKeys = ['prompt_tokens', 'completion_tokens', 'total_tokens', 'input_tokens', 'output_tokens'];
+function usageEntries(usage) {
+  return usageKeys.filter((key) => Number.isFinite(usage?.[key]) && usage[key] >= 0).map((key) => [key, usage[key]]);
+}
+function renderUsage(usage) {
+  const entries = usageEntries(usage);
+  return `<p class="task-usage">用量：${entries.length ? entries.map(([key, value]) => `${key}: ${value}`).join(' · ') : '未提供'}（仅供应商返回的 token 数；不估算费用）</p>`;
+}
+
 function renderHistory() {
   const query = $('history-search').value.trim().toLocaleLowerCase();
-  const conversations = sortRecent(data.conversations).filter((conversation) => (conversation.title || '').toLocaleLowerCase().includes(query));
+  const conversations = sortRecent(data.conversations).filter((conversation) => {
+    if (!query) return true;
+    const messages = data.messages.filter((message) => message.conversationId === conversation.id).map((message) => message.content || '');
+    const snapshots = data.tasks.filter((task) => task.conversationId === conversation.id).flatMap((task) => {
+      const snapshot = task.snapshot || {};
+      return [snapshot.providerName, snapshot.providerId, snapshot.modelName, snapshot.modelId, snapshot.modelBindingId, snapshot.prompt];
+    });
+    return [conversation.title, ...messages, ...snapshots].some((value) => String(value || '').toLocaleLowerCase().includes(query));
+  });
+  const totals = {};
+  let reported = 0;
+  for (const task of data.tasks) {
+    const entries = usageEntries(task.usage);
+    if (entries.length) reported++;
+    for (const [key, value] of entries) totals[key] = (totals[key] || 0) + value;
+  }
+  $('history-usage').innerHTML = renderUsage(totals) + `<span class="muted">${reported} / ${data.tasks.length} 次请求提供用量，缺失项不计入汇总。</span>`;
   $('history-list').innerHTML = conversations.map((conversation) => {
     const tasks = data.tasks.filter((task) => task.conversationId === conversation.id);
     return `<article class="history-card"><button type="button" class="history-card-main" data-conversation="${escapeHtml(conversation.id)}"><h2>${escapeHtml(conversation.title || '新的对话')}</h2><p>${escapeHtml(formatTime(conversation.updatedAt || conversation.createdAt))} · ${tasks.length} 次请求${tasks.some(isActive) ? ' · 任务处理中' : ''}</p></button><button type="button" class="text-button danger" data-delete-conversation="${escapeHtml(conversation.id)}" ${tasks.some(isActive) ? 'disabled' : ''}>删除</button></article>`;
-  }).join('') || '<div class="empty-state"><h2>这里还没有对话</h2><p>从一条消息开始，创作过程会自动保存。</p></div>';
+  }).join('') || (data.conversations.length && query ? '<div class="empty-state"><h2>没有匹配的对话</h2><p>试试标题、正文、回复、模型或供应商关键词。</p></div>' : '<div class="empty-state"><h2>这里还没有对话</h2><p>从一条消息开始，创作过程会自动保存。</p></div>');
+}
+
+function galleryAssets() {
+  const query = $('gallery-search').value.trim().toLocaleLowerCase();
+  const kind = $('gallery-kind').value || 'generated';
+  return sortRecent(data.assets.filter((asset) => (ui.view !== 'favorites' || asset.favorite) && (kind === 'all' || asset.kind === kind) && [asset.fileName, asset.snapshot?.prompt, byId('tasks', asset.taskId)?.snapshot?.prompt].some((value) => String(value || '').toLocaleLowerCase().includes(query))));
 }
 
 function renderGallery() {
   const favorites = ui.view === 'favorites';
   $('gallery-title').textContent = favorites ? '我的收藏' : '我的图片';
-  const assets = sortRecent(data.assets.filter((asset) => asset.kind === 'generated' && (!favorites || asset.favorite)));
-  $('gallery-content').innerHTML = assets.map(assetCard).join('') || `<div class="empty-state"><h2>${favorites ? '收藏值得留住的画面' : '等待你的第一幅作品'}</h2><p>${favorites ? '点击图片下方的爱心，即可添加到这里。' : '完成图片生成后，结果会自动保存在这里。'}</p><button type="button" class="button" data-action="new-image">开始创作</button></div>`;
+  const assets = galleryAssets();
+  $('gallery-selection-count').textContent = `已选 ${ui.selectedAssetIds.size} 张`;
+  $('export-selected-button').disabled = !ui.selectedAssetIds.size || Boolean(ui.dataOperation);
+  const selectable = assets.filter((asset) => !asset.missing);
+  $('select-all-assets').disabled = !selectable.length || Boolean(ui.dataOperation);
+  $('select-all-assets').textContent = selectable.length && selectable.every((asset) => ui.selectedAssetIds.has(asset.id)) ? '取消本页全选' : '全选当前结果';
+  $('gallery-content').innerHTML = assets.map((asset) => assetCard(asset, true)).join('') || `<div class="empty-state"><h2>${$('gallery-search').value.trim() ? '没有匹配的图片' : favorites ? '收藏值得留住的画面' : $('gallery-kind').value === 'reference' ? '暂无导入素材' : '等待你的第一幅作品'}</h2><p>${favorites ? '点击图片下方的爱心，即可添加到这里。' : '可切换生成图片与导入素材，按提示词或文件名搜索。'}</p><button type="button" class="button" data-action="new-image">开始创作</button></div>`;
 }
 
 async function newConversation(mode) {
@@ -271,8 +339,8 @@ async function openConversation(id) {
     $('prompt').value = '';
     ui.referenceAssetIds = [];
   }
+  if (ui.conversationId !== id) ui.requestId = null;
   ui.conversationId = id;
-  ui.requestId = null;
   const latest = sortRecent(data.tasks.filter((task) => task.conversationId === id))[0];
   if (latest?.snapshot) {
     ui.mode = latest.snapshot.kind;
@@ -288,27 +356,48 @@ async function submitTask(event) {
   event.preventDefault();
   const model = selectedModel();
   const prompt = $('prompt').value.trim();
-  if (!model || !prompt || ui.submitting || activeTask()) return;
+  if (!model || !prompt || ui.submitting || ui.dataOperation || data.settings.maintenance || activeTask() || [...ui.acceptedTasks.values()].some((task) => task.conversationId === ui.conversationId)) return;
   if (ui.referenceAssetIds.length && !model.referenceImages) {
     toast('当前模型不支持参考图，请先移除参考图或选择兼容模型。');
     return;
   }
   ui.submitting = true;
   renderComposer();
+  renderDataOperations();
+  let submitted = false;
+  let accepted = false;
   try {
     if (!ui.conversationId) {
       const conversation = await api('conversation.create', { title: prompt.slice(0, 40) });
       ui.conversationId = conversation.id;
+      if (!byId('conversations', conversation.id)) data.conversations.push(conversation);
     }
-    ui.requestId ||= crypto.randomUUID();
-    await api('task.submit', { requestId: ui.requestId, conversationId: ui.conversationId, providerId: model.providerId, modelBindingId: model.id, kind: ui.mode, prompt, params: ui.mode === 'image' ? { size: $('image-size').value, n: Number($('image-count').value) } : {}, referenceAssetIds: [...ui.referenceAssetIds] });
+    const params = ui.mode === 'image' ? { size: $('image-size').value, n: Number($('image-count').value) } : {};
+    const quality = $('image-quality').value;
+    if (ui.mode === 'image' && quality && model.qualities?.includes(quality)) params.quality = quality;
+    const payload = { conversationId: ui.conversationId, providerId: model.providerId, modelBindingId: model.id, kind: ui.mode, prompt, params, referenceAssetIds: [...ui.referenceAssetIds] };
+    const fingerprint = JSON.stringify(payload);
+    if (!ui.requestId || ui.requestPayload !== fingerprint) ui.requestId = crypto.randomUUID();
+    ui.requestPayload = fingerprint;
+    submitted = true;
+    const task = await api('task.submit', { requestId: ui.requestId, ...payload });
+    if (!task?.id) throw new Error('未收到有效任务记录。');
+    accepted = true;
+    ui.acceptedTasks.set(task.id, task);
+    data.tasks = [...data.tasks.filter((item) => item.id !== task.id), task];
+    ui.conversationId = task.conversationId || payload.conversationId;
+    ui.submissionNotice = '任务已受理，可能产生费用，请勿重复发送。可刷新查看任务记录。';
     $('prompt').value = '';
     ui.referenceAssetIds = [];
     ui.requestId = null;
-    await refresh();
-    renderMessages(true);
-  } catch (error) { toast(error.message || '请求提交失败，请检查配置。'); }
-  finally { ui.submitting = false; renderComposer(); }
+    ui.requestPayload = null;
+    renderComposer();
+    try { await refresh(); renderMessages(true); }
+    catch { toast('任务已受理，可能已执行并计费，请勿重发。记录刷新失败，请点击“刷新任务记录”。'); }
+  } catch (error) {
+    if (accepted) toast('任务已受理，可能已执行并计费，请勿重发。请刷新任务记录。');
+    else toast(submitted ? `提交结果未确认：${error.message || '连接中断'}。草稿已保留；未修改内容时重试会使用同一请求标识，请勿另建重复请求。` : error.message || '创建对话失败，请重试。');
+  } finally { ui.submitting = false; renderComposer(); renderDataOperations(); }
 }
 
 function openEditor(title, content) {
@@ -334,11 +423,12 @@ function modelEditor(providerId, id) {
   const model = id ? byId('models', id) : null;
   const provider = byId('providers', providerId || model?.providerId);
   if (!provider) return;
-  openEditor(model ? '编辑模型' : '手动添加模型', `<form id="model-form" class="modal-form"><p class="field-help">供应商：${escapeHtml(provider.name)}。实际模型 ID 请按供应商提供的名称填写。</p><label class="form-field"><span>显示名称</span><input name="name" required maxlength="80" value="${escapeHtml(model?.name || '')}" placeholder="例如：我的创作模型"></label><label class="form-field"><span>实际模型 ID</span><input name="modelId" required maxlength="200" value="${escapeHtml(model?.modelId || '')}" placeholder="填写供应商的 model 参数" autocomplete="off" spellcheck="false"></label><label class="form-field"><span>请求类型</span><select name="kind" id="model-kind"><option value="chat" ${model?.kind !== 'image' ? 'selected' : ''}>文字对话 · Chat Completions</option><option value="image" ${model?.kind === 'image' ? 'selected' : ''}>图片生成 · Images</option></select></label><div id="model-image-options" ${model?.kind === 'image' ? '' : 'hidden'}><label class="form-field"><span>支持的图片尺寸</span><input name="sizes" value="${escapeHtml((model?.sizes?.length ? model.sizes : ['1024x1024', '1536x1024', '1024x1536']).join(', '))}" placeholder="1024x1024, 1536x1024, 1024x1536"><small class="field-help">使用英文逗号分隔；请只填写当前模型支持的尺寸。可填写 auto。</small></label><label class="form-field"><span>单次最多生成张数</span><input name="maxImages" type="number" min="1" max="10" value="${Number(model?.maxImages) || 1}"></label></div><label class="checkbox-field" id="model-stream-option" ${model?.kind === 'image' ? 'hidden' : ''}><input name="stream" type="checkbox" ${model?.stream === false ? '' : 'checked'}>支持流式文字回复</label><div id="model-reference-option" ${model?.kind === 'image' ? '' : 'hidden'}><label class="checkbox-field"><input name="referenceImages" type="checkbox" ${model?.referenceImages ? 'checked' : ''}>支持参考图输入</label><small class="field-help">仅对已确认支持图片编辑接口的模型启用参考图。</small></div><label class="checkbox-field"><input name="enabled" type="checkbox" ${model?.enabled === false ? '' : 'checked'}>启用该模型</label><div id="form-error" class="form-error" hidden></div><div class="modal-footer"><button type="button" class="button" data-action="close-editor">取消</button><button type="submit" class="button primary">保存模型</button></div></form>`);
+  openEditor(model ? '编辑模型' : '手动添加模型', `<form id="model-form" class="modal-form"><p class="field-help">供应商：${escapeHtml(provider.name)}。实际模型 ID 请按供应商提供的名称填写。</p><label class="form-field"><span>显示名称</span><input name="name" required maxlength="80" value="${escapeHtml(model?.name || '')}" placeholder="例如：我的创作模型"></label><label class="form-field"><span>实际模型 ID</span><input name="modelId" required maxlength="200" value="${escapeHtml(model?.modelId || '')}" placeholder="填写供应商的 model 参数" autocomplete="off" spellcheck="false"></label><label class="form-field"><span>请求类型</span><select name="kind" id="model-kind"><option value="chat" ${model?.kind !== 'image' ? 'selected' : ''}>文字对话 · Chat Completions</option><option value="image" ${model?.kind === 'image' ? 'selected' : ''}>图片生成 · Images</option></select></label><div id="model-image-options" ${model?.kind === 'image' ? '' : 'hidden'}><label class="form-field"><span>支持的图片尺寸</span><input name="sizes" value="${escapeHtml((model?.sizes?.length ? model.sizes : ['1024x1024', '1536x1024', '1024x1536']).join(', '))}" placeholder="1024x1024, 1536x1024, 1024x1536"><small class="field-help">使用英文逗号分隔；请只填写当前模型支持的尺寸。可填写 auto。</small></label><label class="form-field"><span>支持的画质（可留空）</span><input name="qualities" value="${escapeHtml((model?.qualities || []).join(', '))}" placeholder="auto, low, medium, high, standard, hd"><small class="field-help">只填写供应商明确支持的值，以英文逗号分隔。留空兼容旧模型，不向上游发送 quality。</small></label><label class="form-field"><span>单次最多生成张数</span><input name="maxImages" type="number" min="1" max="10" value="${Number(model?.maxImages) || 1}"></label></div><label class="checkbox-field" id="model-stream-option" ${model?.kind === 'image' ? 'hidden' : ''}><input name="stream" type="checkbox" ${model?.stream === false ? '' : 'checked'}>支持流式文字回复</label><div id="model-stream-usage-option" ${model?.kind === 'image' ? 'hidden' : ''}><label class="checkbox-field"><input name="streamUsage" type="checkbox" ${model?.streamUsage ? 'checked' : ''}>请求流式 token 用量</label><small class="field-help">仅对支持 stream_options.include_usage 的对话接口开启；未返回的用量显示“未提供”，不估算费用。</small></div><div id="model-reference-option" ${model?.kind === 'image' ? '' : 'hidden'}><label class="checkbox-field"><input name="referenceImages" type="checkbox" ${model?.referenceImages ? 'checked' : ''}>支持参考图输入</label><small class="field-help">仅对已确认支持图片编辑接口的模型启用参考图。</small></div><label class="checkbox-field"><input name="enabled" type="checkbox" ${model?.enabled === false ? '' : 'checked'}>启用该模型</label><div id="form-error" class="form-error" hidden></div><div class="modal-footer"><button type="button" class="button" data-action="close-editor">取消</button><button type="submit" class="button primary">保存模型</button></div></form>`);
   $('model-kind').addEventListener('change', () => {
     const image = $('model-kind').value === 'image';
     $('model-image-options').hidden = !image;
     $('model-stream-option').hidden = image;
+    $('model-stream-usage-option').hidden = image;
     $('model-reference-option').hidden = !image;
   });
   $('model-form').addEventListener('submit', async (event) => {
@@ -346,7 +436,7 @@ function modelEditor(providerId, id) {
     const form = event.currentTarget;
     const values = new FormData(form);
     const kind = values.get('kind');
-    const payload = { ...(model ? { id: model.id } : {}), providerId: provider.id, name: values.get('name').trim(), modelId: values.get('modelId').trim(), kind, stream: kind === 'chat' && values.has('stream'), referenceImages: kind === 'image' && values.has('referenceImages'), sizes: kind === 'image' ? values.get('sizes').split(/[,，\n]/).map((size) => size.trim()).filter(Boolean) : [], maxImages: kind === 'image' ? Number(values.get('maxImages')) : 1, enabled: values.has('enabled') };
+    const payload = { ...(model ? { id: model.id } : {}), providerId: provider.id, name: values.get('name').trim(), modelId: values.get('modelId').trim(), kind, stream: kind === 'chat' && values.has('stream'), streamUsage: kind === 'chat' && values.has('streamUsage'), qualities: kind === 'image' ? values.get('qualities').split(/[,，\n]/).map((quality) => quality.trim()).filter(Boolean) : [], referenceImages: kind === 'image' && values.has('referenceImages'), sizes: kind === 'image' ? values.get('sizes').split(/[,，\n]/).map((size) => size.trim()).filter(Boolean) : [], maxImages: kind === 'image' ? Number(values.get('maxImages')) : 1, enabled: values.has('enabled') };
     await saveForm(form, 'model.save', payload, '模型已保存。');
   });
 }
@@ -387,10 +477,12 @@ async function reuseTask(id) {
   if (task.status === 'uncertain' && !await confirmAction('先检查供应商执行记录', '该任务可能已经执行并计费。请先到供应商处核对状态。继续后只会把参数填入输入框，再次发送会创建新任务并可能再次计费。', '我已了解，填入参数')) return;
   if (($('prompt').value.trim() || ui.referenceAssetIds.length) && !await confirmAction('替换当前草稿？', '复用参数会替换当前输入框中的提示词和参考图。', '替换草稿')) return;
   const draft = await api('task.reuse', { id });
+  const missingReferences = draft.missingReferenceAssetIds || [];
+  if (missingReferences.length && !await confirmAction('原参考图已缺失', `有 ${missingReferences.length} 张参考图已删除或文件缺失。继续会将其移出草稿，历史快照不变；请补充参考图并检查参数后再发送。`, '了解并填入草稿')) return;
   ui.conversationId = draft.conversationId || task.conversationId;
   ui.mode = draft.kind || task.snapshot.kind;
   ui.modelId = draft.modelBindingId || '';
-  ui.referenceAssetIds = [...(draft.referenceAssetIds || [])];
+  ui.referenceAssetIds = (draft.referenceAssetIds || []).filter((id) => !missingReferences.includes(id));
   ui.requestId = null;
   $('prompt').value = draft.prompt || '';
   const requested = byId('models', ui.modelId);
@@ -401,12 +493,94 @@ async function reuseTask(id) {
   renderAll();
   if (draft.params?.size && [...$('image-size').options].some((option) => option.value === draft.params.size)) $('image-size').value = draft.params.size;
   if (draft.params?.n && [...$('image-count').options].some((option) => Number(option.value) === draft.params.n)) $('image-count').value = String(draft.params.n);
+  $('image-quality').value = draft.params?.quality && requested?.qualities?.includes(draft.params.quality) ? draft.params.quality : '';
   if (missing) {
     // Preserve the prompt but require a deliberate model choice after a binding
     // disappeared. Do not silently route a historical request to a new provider.
     toast('原供应商或模型已删除、停用，请重新选择模型并检查参数。');
   } else toast('参数已填入。点击发送会创建新的请求，并可能产生费用。');
   $('prompt').focus();
+}
+
+async function cancelTask(id) {
+  const task = byId('tasks', id);
+  if (!task || !isActive(task) || task.cancelRequested || ui.cancellingTaskIds.has(id)) return;
+  ui.cancellingTaskIds.add(id);
+  renderMessages();
+  try {
+    const result = await api('task.cancel', { id });
+    if (result?.id && (!byId('tasks', id) || isActive(byId('tasks', id)) || !isActive(result))) {
+      data.tasks = data.tasks.map((item) => item.id === id ? result : item);
+      if (ui.acceptedTasks.has(id)) ui.acceptedTasks.set(id, result);
+    }
+    if (!isActive(byId('tasks', id) || result || task)) ui.cancellingTaskIds.delete(id);
+    toast(result?.status === 'cancelled' ? '已取消排队，此任务未向供应商发送。' : '已请求取消本地等待，上游可能继续执行并计费，请核对供应商记录。');
+  } catch (error) {
+    ui.cancellingTaskIds.delete(id);
+    toast(`取消结果未确认：${error.message || '连接中断'}。请刷新检查任务状态，上游可能继续执行并计费。`);
+  }
+  renderAll();
+}
+
+async function deleteAsset(id) {
+  if (!byId('assets', id)) return;
+  if (!await confirmAction('删除这张图片？', '将永久删除本机图片文件和素材记录，无法撤销。历史请求快照保留，但其中的参考图引用可能缺失，复用时需重新导入；活动任务引用的素材不能删除。', '删除图片')) return;
+  await api('asset.delete', { id });
+  data.assets = data.assets.filter((asset) => asset.id !== id);
+  ui.selectedAssetIds.delete(id);
+  if (ui.referenceAssetIds.includes(id)) { ui.referenceAssetIds = ui.referenceAssetIds.filter((assetId) => assetId !== id); ui.requestId = null; }
+  renderAll();
+  try { await refresh(); toast('图片已删除。'); }
+  catch { toast('图片已删除，列表刷新失败，请刷新查看。'); }
+}
+
+async function runDataOperation(operation) {
+  if (ui.dataOperation || data.settings.maintenance || ui.submitting) return;
+  if (data.tasks.some(isActive)) { toast('请先等待或取消活动任务，再备份或恢复。'); return; }
+  ui.dataOperation = operation;
+  ui.dataOperationStatus = '';
+  renderAll();
+  try {
+    const result = await api(`settings.${operation}`);
+    const restored = operation === 'restore' && result?.restored === true;
+    const saved = operation === 'backup' && result?.saved === true;
+    if (restored) {
+      // Invalidate snapshots that were already in flight before restoration.
+      ui.dataEpoch++;
+      for (const key of ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets']) data[key] = [];
+      data.settings = {};
+      ui.conversationId = null;
+      ui.modelId = '';
+      ui.requireModelSelection = true;
+      ui.referenceAssetIds = [];
+      ui.selectedAssetIds.clear();
+      ui.acceptedTasks.clear();
+      ui.cancellingTaskIds.clear();
+      ui.streams.clear();
+      ui.requestId = null;
+      ui.requestPayload = null;
+      ui.submissionNotice = '';
+      $('prompt').value = '';
+      $('image-size').value = '';
+      $('image-count').value = '';
+      $('image-quality').value = '';
+      $('history-search').value = '';
+      $('gallery-search').value = '';
+      $('editor-dialog').close();
+      $('image-dialog').close();
+      $('image-dialog-preview').src = '';
+    }
+    ui.dataOperationStatus = restored ? `恢复完成。${result.recoveryDirectory ? `原数据恢复点：${result.recoveryDirectory}。` : ''}请重新选择模型；跨机器或系统账户的加密密钥可能需要重新填写。` : saved ? `${result.complete === false ? `备份不完整：缺失 ${result.missingAssets?.length || 0} 张原图，仅保存可用数据；缺失图片无法从此备份恢复。` : '已备份。'}${result.directory ? `目录：${result.directory}。` : ''}请保留整个备份目录。` : '已取消，未执行数据操作。';
+    try { await refresh(); }
+    catch { ui.dataOperationStatus += '数据刷新失败，请点击刷新数据；恢复后请勿沿用旧草稿。'; }
+    toast(ui.dataOperationStatus);
+  } catch (error) {
+    ui.dataOperationStatus = `${operation === 'backup' ? '备份' : '恢复'}未完成：${error.message || '操作失败'}。`;
+    toast(ui.dataOperationStatus);
+  } finally {
+    ui.dataOperation = '';
+    renderAll();
+  }
 }
 
 async function copyText(text) {
@@ -419,6 +593,7 @@ async function handleClick(event) {
   if (!button || button.disabled) return;
   const d = button.dataset;
   try {
+    if ((ui.dataOperation || data.settings.maintenance) && !d.view && !['close-editor', 'close-image', 'refresh'].includes(d.action)) return;
     if (ui.submitting && (d.mode || d.conversation || d.prompt || d.removeReference || d.reuseTask || d.openTask || ['new-conversation', 'new-image', 'import-reference'].includes(d.action))) return;
     if (d.view) { showView(d.view); return; }
     if (d.mode) { await setMode(d.mode); return; }
@@ -460,7 +635,14 @@ async function handleClick(event) {
       $('image-dialog').showModal();
       return;
     }
-    if (d.exportAsset) { const result = await api('asset.export', { id: d.exportAsset }); if (result && !result.canceled) toast('图片已导出。'); return; }
+    if (d.selectAsset) {
+      const asset = byId('assets', d.selectAsset);
+      if (asset && !asset.missing) { if (ui.selectedAssetIds.has(asset.id)) ui.selectedAssetIds.delete(asset.id); else ui.selectedAssetIds.add(asset.id); renderGallery(); }
+      return;
+    }
+    if (d.deleteAsset) { await deleteAsset(d.deleteAsset); return; }
+    if (d.cancelTask) { await cancelTask(d.cancelTask); return; }
+    if (d.exportAsset) { const result = await api('asset.export', { id: d.exportAsset }); if (result?.saved === true && !result.canceled) toast('图片已导出。'); return; }
     if (d.favorite) { const asset = byId('assets', d.favorite); await api('asset.favorite', { id: d.favorite, favorite: !asset.favorite }); await refresh(); return; }
     if (d.openTask) { const task = byId('tasks', d.openTask); if (task) await openConversation(task.conversationId); return; }
     if (d.copyPrompt) { await copyText(byId('tasks', d.copyPrompt)?.snapshot?.prompt); return; }
@@ -475,6 +657,25 @@ async function handleClick(event) {
       case 'close-image': $('image-dialog').close(); break;
       case 'delete-conversation': await deleteConversation(ui.conversationId); break;
       case 'open-data-directory': await api('settings.openDataDirectory'); break;
+      case 'refresh': await refresh(); toast(ui.acceptedTasks.size ? '任务已受理，记录尚未同步，请勿重发，请稍后刷新。' : '数据已刷新。'); break;
+      case 'backup': await runDataOperation('backup'); break;
+      case 'restore': await runDataOperation('restore'); break;
+      case 'select-all-assets': {
+        const assets = galleryAssets().filter((asset) => !asset.missing);
+        const all = assets.length && assets.every((asset) => ui.selectedAssetIds.has(asset.id));
+        for (const asset of assets) { if (all) ui.selectedAssetIds.delete(asset.id); else ui.selectedAssetIds.add(asset.id); }
+        renderGallery();
+        break;
+      }
+      case 'clear-asset-selection': ui.selectedAssetIds.clear(); renderGallery(); break;
+      case 'export-selected-assets': {
+        const ids = [...ui.selectedAssetIds].filter((id) => { const asset = byId('assets', id); return asset && !asset.missing; });
+        if (!ids.length) { toast('请先选择可用图片。'); break; }
+        button.disabled = true;
+        try { const result = await api('asset.exportMany', { ids }); if (result?.saved === true && !result.canceled) toast(`已导出 ${result.count ?? ids.length} 张图片到新子目录。`); }
+        finally { renderGallery(); }
+        break;
+      }
       case 'reload': window.location.reload(); break;
       case 'import-reference': {
         if (ui.referenceAssetIds.length >= 4) { toast('每次请求最多支持 4 张参考图，请先移除部分图片。'); break; }
@@ -493,7 +694,7 @@ async function handleClick(event) {
 }
 
 function receiveEvent(event) {
-  if (event.type === 'state.changed') refresh().catch((error) => toast(error.message || '刷新失败。'));
+  if (event.type === 'state.changed') refresh().catch((error) => { if (!ui.submitting && !ui.dataOperation) toast(ui.acceptedTasks.size ? '任务已受理，可能已计费，请勿重发；请刷新任务记录。' : error.message || '刷新失败。'); });
   if (event.type === 'task.delta') {
     ui.streams.set(event.taskId, event.text);
     const response = [...document.querySelectorAll('[data-task-response]')].find((element) => element.dataset.taskResponse === event.taskId);
@@ -510,11 +711,14 @@ function receiveEvent(event) {
 document.addEventListener('click', handleClick);
 $('composer-form').addEventListener('submit', submitTask);
 $('model-select').addEventListener('change', (event) => selectModel(event.target.value).catch((error) => toast(error.message)));
-$('prompt').addEventListener('input', () => { ui.requestId = null; const model = selectedModel(); $('send-button').disabled = !model || !byId('providers', model.providerId)?.hasKey || ui.submitting || Boolean(activeTask()) || !$('prompt').value.trim() || Boolean(ui.referenceAssetIds.length && !model.referenceImages); });
+$('prompt').addEventListener('input', () => { ui.requestId = null; renderComposer(); });
 $('prompt').addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!$('send-button').disabled) $('composer-form').requestSubmit(); } });
 $('history-search').addEventListener('input', renderHistory);
+$('gallery-search').addEventListener('input', renderGallery);
+$('gallery-kind').addEventListener('change', renderGallery);
 $('image-size').addEventListener('change', () => { ui.requestId = null; });
 $('image-count').addEventListener('change', () => { ui.requestId = null; });
+$('image-quality').addEventListener('change', () => { ui.requestId = null; });
 $('confirm-ok').addEventListener('click', () => finishConfirm(true));
 $('confirm-cancel').addEventListener('click', () => finishConfirm(false));
 $('confirm-dialog').addEventListener('cancel', (event) => { event.preventDefault(); finishConfirm(false); });

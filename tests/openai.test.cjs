@@ -31,6 +31,31 @@ test('chat uses selected upstream model ID and prior conversation messages', asy
   assert.deepEqual(result, { text: '你好', usage: { total_tokens: 4 } });
 });
 
+test('stream usage is opt-in and the same abort signal reaches chat generation and result downloads', async () => {
+  const signal = new AbortController().signal;
+  for (const streamUsage of [false, true]) {
+    let sent;
+    const adapter = createOpenAIAdapter({ request: async options => {
+      sent = options;
+      options.onChunk(Buffer.from('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: {"usage":{"total_tokens":0}}\n\ndata: [DONE]\n\n'));
+      return { statusCode: 200, headers: {}, body: Buffer.alloc(0) };
+    } });
+    const result = await adapter.chat({ provider, model: { ...model, stream: true, streamUsage }, apiKey, messages: [], signal });
+    assert.deepEqual(JSON.parse(sent.body).stream_options, streamUsage ? { include_usage: true } : undefined);
+    assert.equal(sent.signal, signal);
+    assert.deepEqual(result.usage, { total_tokens: 0 });
+  }
+  const calls = [];
+  const adapter = createOpenAIAdapter({ request: async options => {
+    calls.push(options);
+    return calls.length === 1 ? json({ data: [{ url: 'https://cdn.example.com/result.png' }] }) : { statusCode: 200, headers: {}, body: png };
+  } });
+  await adapter.generate({ provider, model, apiKey, prompt: 'test', signal });
+  assert.equal(calls[0].signal, signal);
+  assert.equal(calls[1].signal, signal);
+  assert.equal(calls[1].headers.Authorization, undefined);
+});
+
 test('SSE parser handles arbitrary byte and CRLF boundaries with UTF-8 text', async () => {
   const updates = [];
   const source = Buffer.from('data: {"choices":[{"delta":{"content":"你"}}]}\r\n\r\ndata: {"choices":[{"delta":{"content":"好"}}]}\r\n\r\ndata: {"choices":[],"usage":{"total_tokens":7}}\r\n\r\ndata: [DONE]\r\n\r\n');

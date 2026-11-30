@@ -3,13 +3,13 @@
     "project": "ImageGenerationWorkbench",
     "title": "生图工作台 · 长期计划",
     "brand": "绘境（暂定名）",
-    "version": "0.3",
-    "updated": "2026-11-27",
+    "version": "0.4",
+    "updated": "2026-11-30",
     "timezone": "Asia/Shanghai",
-    "stage": "D2 · 桌面首版已实现并通过本地检查（真实供应商验收待完成）",
-    "root": "D:\\work\\unity\\ImageGenerationWorkbench",
+    "stage": "D3 · 桌面日常功能完善",
+    "root": "E:\\lws\\online\\-ImageGenerationWorkbench-",
     "sourceRoot": "E:\\lws\\unity\\TrainingTest\\designs\\image-studio",
-    "scope": "Windows 本地桌面工具首版：供应商和模型管理、文字对话、图片生成、历史和素材保存。已开发 OpenAI 兼容接口；真实生图验收等待用户在应用内配置可用凭证。网页注册服务继续暂缓。"
+    "scope": "个人本地桌面工具。使用者已确认一个供应商 API 可用；本轮补充任务取消、画质配置、用量记录、全文检索、素材管理、备份恢复和提交异常反馈。自动验证使用隔离数据，不新增真实计费调用；不扩展网页账号、云同步或所有供应商原生协议。"
   },
   "vision": "长期建设中文 AI 创作平台；当前优先做一个 Windows 优先、本地优先的个人 AI 对话与生图工具。用户可以配置多个 API 供应商，在统一工作台中选择具体的模型＋供应商进行创作，并保存完整历史记录。",
   "principles": [
@@ -92,26 +92,33 @@
       "status": "用户明确要求",
       "decision": "根据现有计划开发功能；首批按 OpenAI 官方兼容接口开发。",
       "basis": "2026-11-27 用户指令及本轮供应商选项答复；工程技术选择记录在桌面实现规格。"
+    },
+    {
+      "id": "D11",
+      "topic": "补齐桌面日常使用闭环",
+      "status": "用户已授权实施",
+      "decision": "在现有个人桌面工具上完善提交反馈、任务取消、画质与用量、全文搜索、素材清理和批量导出、完整备份恢复；保留现有数据与兼容默认值。",
+      "basis": "2026-11-30 使用者确认已接通一家供应商，并在功能评估后授权完善。"
     }
   ],
   "inventory": [
     {
       "item": "生图工作台",
-      "state": "已有交互原型",
-      "detail": "提示词、灵感示例、模型与供应商选择、比例、张数、更多参数、参考图本地预览。",
-      "evidence": "prototype/prototype-20261127.html"
+      "state": "桌面实现；历史原型保留",
+      "detail": "支持文字聊天、生图、参考图、尺寸与数量、可选画质、队列取消和历史全文检索；只支持已实现的 OpenAI 兼容路径。",
+      "evidence": "app/renderer/index.html；core/service.cjs；历史 prototype/ 仅作设计演示"
     },
     {
       "item": "我的 API",
-      "state": "已有交互原型",
-      "detail": "添加、编辑、启用、停用、删除供应商；手动添加或移除模型；模型总览。",
-      "evidence": "prototype/prototype-20261127.html"
+      "state": "桌面实现",
+      "detail": "供应商和模型可增删改、启停与测试连接；系统加密保存密钥；画质列表及流式用量按模型显式配置。",
+      "evidence": "app/renderer/renderer.js；core/vault.cjs"
     },
     {
       "item": "任务与作品",
-      "state": "仅演示数据",
-      "detail": "模拟生成状态、内置矢量示例、收藏、下载演示 SVG、复用参数和近期记录；刷新即清空。",
-      "evidence": "原型只使用页面内存，不调用真实供应商。"
+      "state": "桌面实现",
+      "detail": "本地图片、参考素材、收藏、多选导出及删除；旧创作快照保留，已删除参考图会提示缺失。",
+      "evidence": "core/service.cjs；core/export.cjs"
     },
     {
       "item": "原型验证",
@@ -127,9 +134,9 @@
     },
     {
       "item": "真实 API 与凭证保存",
-      "state": "桌面接口已实现；网站未开发",
-      "detail": "桌面主进程实现 Chat Completions 与 Images 接口、系统加密凭证；尚未执行真实计费调用。网页原型继续禁止网络。",
-      "evidence": "core/openai.cjs、core/vault.cjs；实际执行结果见 docs/desktop-validation.md"
+      "state": "一家已由使用者确认可用",
+      "detail": "已支持 OpenAI 兼容 Chat Completions 和同步 Images generations/edits；本轮未新增真实收费验证，不代表所有供应商和模型均已兼容。",
+      "evidence": "使用者反馈；core/openai.cjs；docs/desktop-validation.md"
     },
     {
       "item": "持久化、管理后台与上线",
@@ -145,9 +152,9 @@
     },
     {
       "item": "个人 AI 创作桌面工具实现",
-      "state": "已实现并通过本地检查；真实验收待完成",
-      "detail": "Electron、SQLite、系统加密凭证、供应商和模型配置、对话/同步图片接口、任务与素材历史。真实供应商验收仍待完成。",
-      "evidence": "docs/desktop-validation.md；docs/superpowers/specs/2026-11-27-desktop-implementation.md"
+      "state": "已实现并持续完善",
+      "detail": "Electron 与 SQLite 本地应用；任务快照、重启恢复、素材导出、完整文件夹备份和恢复点。运行中取消仅停止本地等待，上游可能继续计费。",
+      "evidence": "app/main.cjs；core/backup.cjs；docs/superpowers/plans/2026-11-30-desktop-completion.md"
     }
   ],
   "pages": [
@@ -486,6 +493,11 @@
       "date": "2026-11-27",
       "event": "桌面首版开发",
       "detail": "按用户要求实现本地桌面工作台，首批采用 OpenAI 官方兼容对话与图片接口；39 项核心测试和41项实际桌面交互检查通过，Windows便携程序打包及启动检查通过。真实供应商计费生成仍待应用内配置凭证后验收。"
+    },
+    {
+      "date": "2026-11-30",
+      "event": "桌面日常能力完善",
+      "detail": "补齐任务控制、历史检索、画质与用量、素材管理和完整备份恢复；增加隔离回归测试及独立审查。真实 API 已可用的反馈与本轮无新增付费验证分别记录。"
     }
   ]
 }

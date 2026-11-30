@@ -74,11 +74,14 @@ function validateBaseUrl(input) {
 }
 
 function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = https.request } = {}) {
-  return async function request({ url: input, method = 'GET', headers = {}, body, timeoutMs = 120000, maxBytes = 32 * 1024 * 1024, onChunk } = {}) {
+  return async function request({ url: input, method = 'GET', headers = {}, body, timeoutMs = 120000, maxBytes = 32 * 1024 * 1024, onChunk, signal } = {}) {
+    const cancelError = uncertain => new ProviderError('已停止本地等待；供应商可能仍在执行，请先核对记录。', 'REQUEST_CANCELLED', uncertain);
+    if (signal?.aborted) throw cancelError(false);
     const url = parsePublicUrl(input);
     const hostname = url.hostname.replace(/^\[|\]$/g, '');
     const started = Date.now();
     let lookupTimer;
+    let abortLookup;
     let addresses;
     try {
       addresses = net.isIP(hostname)
@@ -87,12 +90,16 @@ function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = h
           lookup(hostname, { all: true, verbatim: true }),
           new Promise((_, reject) => {
             lookupTimer = setTimeout(() => reject(new ProviderError('解析供应商地址超时，请检查网络。', 'DNS_TIMEOUT')), Math.min(timeoutMs, 15000));
+            abortLookup = () => reject(cancelError(false));
+            signal?.addEventListener('abort', abortLookup, { once: true });
+            if (signal?.aborted) abortLookup();
           }),
         ]);
     } catch (error) {
       if (error instanceof ProviderError) throw error;
       throw new ProviderError('无法解析供应商地址，请检查 API 地址与网络。', 'DNS_ERROR');
-    } finally { clearTimeout(lookupTimer); }
+    } finally { clearTimeout(lookupTimer); if (abortLookup) signal?.removeEventListener('abort', abortLookup); }
+    if (signal?.aborted) throw cancelError(false);
     if (!Array.isArray(addresses) || addresses.length === 0 || addresses.some(entry => !isPublicAddress(entry.address))) {
       throw new ProviderError('供应商地址解析到受限网络，已阻止请求。', 'PRIVATE_ADDRESS');
     }
@@ -103,10 +110,13 @@ function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = h
       let settled = false;
       let timer;
       let req;
+      let sent = false;
+      const abortRequest = () => { finish(cancelError(sent && method !== 'GET')); req?.destroy(); };
       const finish = (error, result) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abortRequest);
         if (error) reject(error); else resolve(result);
       };
       try {
@@ -160,6 +170,9 @@ function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = h
           finish(new ProviderError('请求超时；供应商可能已处理，请先核对记录再决定是否重试。', 'REQUEST_TIMEOUT', method !== 'GET'));
           req.destroy();
         }, remaining);
+        signal?.addEventListener('abort', abortRequest, { once: true });
+        if (signal?.aborted) { abortRequest(); return; }
+        sent = true;
         req.end(body);
       } catch {
         finish(new ProviderError('无法建立供应商连接，请检查配置。', 'CONNECTION_ERROR', method !== 'GET'));

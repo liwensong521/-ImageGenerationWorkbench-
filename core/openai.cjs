@@ -40,7 +40,7 @@ function usageNumbers(usage) {
   if (!usage || typeof usage !== 'object') return undefined;
   const result = {};
   for (const name of ['prompt_tokens', 'completion_tokens', 'total_tokens', 'input_tokens', 'output_tokens']) {
-    if (Number.isFinite(usage[name]) && usage[name] >= 0) result[name] = usage[name];
+    if (Number.isSafeInteger(usage[name]) && usage[name] >= 0) result[name] = usage[name];
   }
   return Object.keys(result).length ? result : undefined;
 }
@@ -124,14 +124,14 @@ function createOpenAIAdapter({ request = createPublicRequester() } = {}) {
         models: data.data.filter(item => item && typeof item.id === 'string').map(item => scrub(item.id, apiKey)).slice(0, 1000),
       };
     },
-    async chat({ provider, model, messages, apiKey, onDelta }) {
+    async chat({ provider, model, messages, apiKey, onDelta, signal }) {
       const stream = Boolean(model.stream);
       const parser = stream ? createStreamParser({ apiKey, onDelta }) : null;
       const response = await request({
         url: endpoint(provider, 'chat/completions'), method: 'POST',
         headers: { ...auth(apiKey), 'Content-Type': 'application/json', Accept: stream ? 'text/event-stream' : 'application/json' },
-        body: Buffer.from(JSON.stringify({ model: model.modelId, messages, stream })),
-        timeoutMs: 180000, maxBytes: 16 * 1024 * 1024,
+        body: Buffer.from(JSON.stringify({ model: model.modelId, messages, stream, ...(stream && model.streamUsage ? { stream_options: { include_usage: true } } : {}) })),
+        signal, timeoutMs: 180000, maxBytes: 16 * 1024 * 1024,
         onChunk: parser ? chunk => parser.push(chunk) : undefined,
       });
       checkResponse(response);
@@ -141,7 +141,7 @@ function createOpenAIAdapter({ request = createPublicRequester() } = {}) {
       if (typeof text !== 'string' || !text.trim()) throw new ProviderError('供应商没有返回文字回复，请检查模型能力或内容限制。', 'EMPTY_RESPONSE', true);
       return { text: scrub(text, apiKey), usage: usageNumbers(data.usage) };
     },
-    async generate({ provider, model, prompt, params = {}, referenceImages = [], apiKey }) {
+    async generate({ provider, model, prompt, params = {}, referenceImages = [], apiKey, signal }) {
       const fields = { model: model.modelId, prompt, n: params.n ?? 1 };
       if (params.size) fields.size = params.size;
       if (params.quality) fields.quality = params.quality;
@@ -151,13 +151,14 @@ function createOpenAIAdapter({ request = createPublicRequester() } = {}) {
         url: endpoint(provider, referenceImages.length ? 'images/edits' : 'images/generations'), method: 'POST',
         headers: { ...auth(apiKey), 'Content-Type': multipart?.contentType || 'application/json', Accept: 'application/json' },
         body: multipart?.body || Buffer.from(JSON.stringify(fields)),
-        timeoutMs: 300000, maxBytes: 100 * 1024 * 1024,
+        signal, timeoutMs: 300000, maxBytes: 100 * 1024 * 1024,
       });
       const data = parseJson(response);
       if (!Array.isArray(data.data) || data.data.length < 1 || data.data.length > 16) throw new ProviderError('供应商未返回有效图片；请核对接口与供应商记录。', 'INVALID_IMAGE_RESPONSE', true);
       const images = [];
       let imageError;
       for (const item of data.data) {
+        if (signal?.aborted) { imageError = new ProviderError('已停止下载。上游可能已处理或计费。', 'REQUEST_CANCELLED', true); break; }
         try {
           let bytes;
           if (typeof item?.b64_json === 'string' && item.b64_json) {
@@ -168,7 +169,7 @@ function createOpenAIAdapter({ request = createPublicRequester() } = {}) {
           } else if (typeof item?.url === 'string' && item.url) {
             try {
               // Signed result URLs are fetched separately and never receive the API credential.
-              const imageResponse = await request({ url: item.url, headers: { Accept: 'image/png,image/jpeg,image/webp' }, timeoutMs: 60000, maxBytes: MAX_IMAGE_BYTES });
+              const imageResponse = await request({ url: item.url, signal, headers: { Accept: 'image/png,image/jpeg,image/webp' }, timeoutMs: 60000, maxBytes: MAX_IMAGE_BYTES });
               checkResponse(imageResponse);
               bytes = imageResponse.body;
             } catch {
@@ -190,4 +191,4 @@ function createOpenAIAdapter({ request = createPublicRequester() } = {}) {
   };
 }
 
-module.exports = { createOpenAIAdapter, createStreamParser, imageMimeType, validateBaseUrl };
+module.exports = { usageNumbers, createOpenAIAdapter, createStreamParser, imageMimeType, validateBaseUrl };

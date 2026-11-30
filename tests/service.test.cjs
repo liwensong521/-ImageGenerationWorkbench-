@@ -201,3 +201,144 @@ test('asynchronous image decoder rejection prevents invalid asset files from bei
   assert.equal(x.invoke('state.get').assets.length, 0);
   assert.equal(fs.readdirSync(path.join(x.directory, 'assets')).length, 0);
 });
+
+test('cancelled queued tasks never reach upstream even after their conversation is deleted', async t => {
+  let release, started;
+  const began = new Promise(resolve => { started = resolve; });
+  const x = setup(t, { chat: async () => { started(); await new Promise(resolve => { release = resolve; }); return { text: 'done' }; } });
+  const binding = x.configure();
+  x.send(binding, x.conversation()); await began;
+  const c = x.conversation(); const queued = x.send(binding, c);
+  assert.equal(x.invoke('task.cancel', { id: queued.id }).status, 'cancelled');
+  x.invoke('conversation.delete', { id: c.id });
+  release(); await x.idle();
+  assert.equal(x.invoke('state.get').tasks.length, 1);
+  assert.equal(x.invoke('state.get').tasks[0].status, 'succeeded');
+});
+
+test('running cancellation stops local waiting, keeps partial text, and unblocks the queue without auto retry', async t => {
+  let started, calls = 0, signal;
+  const began = new Promise(resolve => { started = resolve; });
+  const x = setup(t, { chat: async input => {
+    if (++calls === 1) { signal = input.signal; input.onDelta('paid partial'); started(); return new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })); }
+    return { text: 'next' };
+  } });
+  const binding = x.configure(); const task = x.send(binding, x.conversation()); await began;
+  const next = x.send(binding, x.conversation());
+  x.invoke('task.cancel', { id: task.id });
+  await x.idle();
+  const state = x.invoke('state.get');
+  assert.equal(signal.aborted, true);
+  assert.equal(state.tasks.find(row => row.id === task.id).status, 'uncertain');
+  assert.match(state.tasks.find(row => row.id === task.id).error, /上游|供应商/);
+  assert.equal(state.messages.find(row => row.id === task.assistantMessageId).content, 'paid partial');
+  assert.equal(state.tasks.find(row => row.id === next.id).status, 'succeeded');
+  assert.equal(calls, 2);
+});
+
+test('usage persists across restart, keeps zero, and discards unsafe or invalid fields', async t => {
+  const x = setup(t, { chat: async () => ({ text: 'reply', usage: { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7, input_tokens: -1, output_tokens: Infinity, raw: 'test-secret-a' } }) });
+  x.send(x.configure(), x.conversation()); await x.idle(); x.reopen();
+  assert.deepEqual(x.invoke('state.get').tasks[0].usage, { prompt_tokens: 7, completion_tokens: 0, total_tokens: 7 });
+});
+
+test('image quality is capability checked and survives in the immutable request snapshot', async t => {
+  const x = setup(t); const binding = x.configure('a', 'image'); const c = x.conversation();
+  binding.model = x.invoke('model.save', { ...binding.model, qualities: ['standard', 'hd'] });
+  assert.deepEqual(binding.model.qualities, ['standard', 'hd']);
+  assert.throws(() => x.send(binding, c, { params: { quality: 'high' } }), /画质/);
+  const task = x.send(binding, c, { params: { quality: 'hd' } }); await x.idle();
+  assert.equal(x.invoke('task.reuse', { id: task.id }).params.quality, 'hd');
+  assert.equal(x.calls[0].params.quality, 'hd');
+});
+
+test('asset deletion protects active references and preserves immutable history with missing-reference warnings', async t => {
+  let release, started;
+  const began = new Promise(resolve => { started = resolve; });
+  const x = setup(t, { generate: async () => { started(); await new Promise(resolve => { release = resolve; }); return { images: [{ bytes: PNG }] }; } });
+  const binding = x.configure('a', 'image');
+  const [ref] = await x.invoke('asset.import');
+  const task = x.send(binding, x.conversation(), { referenceAssetIds: [ref.id] }); await began;
+  assert.throws(() => x.invoke('asset.delete', { id: ref.id }), /任务/);
+  release(); await x.idle();
+  const before = x.invoke('state.get').tasks[0].snapshot;
+  assert.equal(x.invoke('asset.delete', { id: ref.id }).deleted, true);
+  assert.equal(fs.existsSync(path.join(x.directory, 'assets', ref.fileName)), false);
+  assert.deepEqual(x.invoke('state.get').tasks[0].snapshot, before);
+  assert.deepEqual(x.invoke('task.reuse', { id: task.id }).missingReferenceAssetIds, [ref.id]);
+  assert.equal(x.invoke('state.get').assets.length, 1);
+});
+
+test('batch export validates all selected assets before opening native dialog and returns cancellation', async t => {
+  const exported = [];
+  const x = setup(t, {}, { exportAssets: async ids => { exported.push(ids); return { saved: false, canceled: true }; } });
+  const [asset] = await x.invoke('asset.import');
+  assert.throws(() => x.invoke('asset.exportMany', { ids: [asset.id, 'missing'] }));
+  assert.throws(() => x.invoke('asset.exportMany', { ids: [] }));
+  assert.equal(exported.length, 0);
+  assert.deepEqual(await x.invoke('asset.exportMany', { ids: [asset.id, asset.id] }), { saved: false, canceled: true });
+  assert.deepEqual(exported, [[asset.id]]);
+});
+
+test('backup restore maintenance rejects active tasks and blocks concurrent mutations until native operation ends', async t => {
+  let release, began;
+  const started = new Promise(resolve => { began = resolve; });
+  const x = setup(t, {}, { backupData: async () => { began(); return new Promise(resolve => { release = resolve; }); }, restoreData: async () => ({ restored: false, canceled: true }) });
+  const binding = x.configure();
+  const task = x.send(binding, x.conversation());
+  await assert.rejects(Promise.resolve().then(() => x.invoke('settings.backup')), /任务/);
+  await x.idle();
+  const pending = x.invoke('settings.backup'); await started;
+  assert.throws(() => x.invoke('provider.save', { ...binding.provider }), /备份|维护|数据操作/);
+  assert.throws(() => x.invoke('task.cancel', { id: task.id }), /备份|维护|数据操作/);
+  assert.equal(x.invoke('state.get').settings.maintenance, 'backup');
+  release({ saved: false, canceled: true });
+  assert.equal((await pending).saved, false);
+  assert.equal(x.invoke('state.get').settings.maintenance, null);
+  assert.equal((await x.invoke('settings.restore')).restored, false);
+  assert.equal(x.invoke('state.get').tasks.length, 1);
+});
+
+test('a pending file import prevents backup from taking a mixed snapshot', async t => {
+  let release;
+  const x = setup(t, {}, { importImages: () => new Promise(resolve => { release = resolve; }), backupData: async () => ({ saved: true }) });
+  const importing = x.invoke('asset.import');
+  await assert.rejects(Promise.resolve().then(() => x.invoke('settings.backup')), /操作/);
+  release([{ bytes: PNG }]); await importing;
+  assert.equal((await x.invoke('settings.backup')).saved, true);
+});
+
+test('startup safely terminates orphan interrupted tasks without invalid message lookups', async t => {
+  const x = setup(t);
+  for (const [index, assistantMessageId] of [undefined, null, '../bad-message', 17].entries()) {
+    x.store().put('tasks', { id: `orphan-${index}`, status: index % 2 ? 'queued' : 'running', assistantMessageId, snapshot: { kind: 'chat' } });
+  }
+  x.reopen();
+  const tasks = x.invoke('state.get').tasks;
+  assert.deepEqual(tasks.map(task => task.status), ['uncertain', 'failed', 'uncertain', 'failed']);
+  assert.equal(x.calls.length, 0);
+  await x.idle();
+});
+
+test('restored interrupted tasks become terminal without sending any upstream requests', async t => {
+  let x;
+  x = setup(t, {}, { backupData: async () => ({ saved: true }), restoreData: async () => {
+    const store = x.store();
+    store.transaction(() => {
+      for (const [taskId, status] of [['restored-running', 'running'], ['restored-queued', 'queued']]) {
+        store.put('tasks', { id: taskId, assistantMessageId: `reply-${taskId}`, status, updatedAt: '2026-01-01T00:00:00.000Z' });
+        store.put('messages', { id: `reply-${taskId}`, content: 'partial', status });
+      }
+    });
+    return { restored: true, recoveryDirectory: 'recovery-point' };
+  } });
+  assert.equal((await x.invoke('settings.restore')).restored, true);
+  const state = x.invoke('state.get');
+  assert.equal(state.tasks.find(task => task.id === 'restored-running').status, 'uncertain');
+  assert.equal(state.tasks.find(task => task.id === 'restored-queued').status, 'failed');
+  assert.equal(state.messages.find(message => message.id === 'reply-restored-running').content, 'partial');
+  assert.equal(state.messages.find(message => message.id === 'reply-restored-running').status, 'uncertain');
+  await x.idle();
+  assert.equal(x.calls.length, 0);
+  assert.equal((await x.invoke('settings.backup')).saved, true);
+});

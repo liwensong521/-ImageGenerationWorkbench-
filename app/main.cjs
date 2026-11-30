@@ -6,6 +6,10 @@ const { createStore } = require('../core/store.cjs');
 const { createVault } = require('../core/vault.cjs');
 const { createOpenAIAdapter } = require('../core/openai.cjs');
 const { createService } = require('../core/service.cjs');
+const { createBackup, restoreBackup } = require('../core/backup.cjs');
+const { exportAssets } = require('../core/export.cjs');
+const { randomUUID } = require('node:crypto');
+const outputDirectory = (parent, prefix) => path.join(parent, `${prefix}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`);
 
 const smoke = process.argv.includes('--smoke-test');
 if (smoke) app.disableHardwareAcceleration();
@@ -79,6 +83,36 @@ function createNative() {
       if (path.resolve(result.filePath) !== target) await fs.promises.copyFile(target, result.filePath);
       return { saved: true, canceled: false };
     },
+    async exportAssets(ids) {
+      const selected = await dialog.showOpenDialog(window, { title: '选择图片导出位置（将新建独立文件夹）', properties: ['openDirectory', 'createDirectory'] });
+      if (selected.canceled || !selected.filePaths[0]) return { saved: false, canceled: true };
+      const assets = ids.map(assetId => resolveAsset(assetId).asset);
+      return exportAssets({ assets, sourceDirectory: store.assetsDirectory, destination: outputDirectory(selected.filePaths[0], 'ImagineWorkbench-images') });
+    },
+    async backupData() {
+      const selected = await dialog.showOpenDialog(window, { title: '选择完整备份保存位置（请保留整个新建文件夹）', properties: ['openDirectory', 'createDirectory'] });
+      if (selected.canceled || !selected.filePaths[0]) return { saved: false, canceled: true };
+      return createBackup({ store, destination: outputDirectory(selected.filePaths[0], 'ImagineWorkbench-backup') });
+    },
+    async restoreData() {
+      const selected = await dialog.showOpenDialog(window, { title: '选择完整备份文件夹（内含 manifest.json）', properties: ['openDirectory'] });
+      if (selected.canceled || !selected.filePaths[0]) return { restored: false, canceled: true };
+      const confirmation = await dialog.showMessageBox(window, { type: 'warning', buttons: ['取消', '恢复数据'], defaultId: 0, cancelId: 0, noLink: true, message: '用此备份替换当前工作台数据？', detail: '将替换供应商、模型、对话、图片与加密凭证。应用会先校验完整性并保留当前数据的恢复点。跨电脑或系统账户时可能需要重新填写 API 密钥。此操作不会发送供应商请求。' });
+      if (confirmation.response !== 1) return { restored: false, canceled: true };
+      try { return await restoreBackup({ store, source: selected.filePaths[0] }); }
+      catch (error) {
+        if (error.safe) {
+          const locations = [['recoveryDirectory', '自动恢复点'], ['stageDirectory', '暂存目录']].flatMap(([key, label]) => {
+            const value = error[key];
+            if (typeof value !== 'string' || path.dirname(path.resolve(value)).toLowerCase() !== path.resolve(store.directory).toLowerCase()) return [];
+            const allowed = key === 'recoveryDirectory' ? /^recovery-[a-f0-9-]+$/ : /^\.backup-stage-[a-f0-9-]+$/;
+            return allowed.test(path.basename(value)) ? [`${label}：${value}`] : [];
+          });
+          throw Object.assign(new Error([error.message, ...locations].join('\n')), { safe: true });
+        }
+        throw error;
+      }
+    },
     async openDataDirectory() {
       const error = await shell.openPath(store.directory);
       if (error) throw safeError('无法打开数据目录。');
@@ -120,6 +154,7 @@ async function start() {
     catch (error) { return { ok: false, error: error.safe === true ? error.message : '操作未完成，请重试或检查本地数据目录。' }; }
   });
   window = new BrowserWindow({ width: 1360, height: 900, minWidth: 900, minHeight: 680, show: !smoke, backgroundColor: '#f7f9fd', autoHideMenuBar: true, title: '绘境 · 个人 AI 创作工作台', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, offscreen: smoke, backgroundThrottling: !smoke } });
+  window.on('close', event => { if (service?.isMaintaining()) event.preventDefault(); });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
   window.webContents.on('will-attach-webview', event => event.preventDefault());
@@ -143,7 +178,8 @@ async function start() {
 }
 
 app.on('window-all-closed', () => app.quit());
-app.on('before-quit', () => {
+app.on('before-quit', event => {
+  if (service?.isMaintaining()) { event.preventDefault(); return; }
   closing = true;
   service?.close?.();
   try { store?.close(); } catch { /* Already closed. */ }

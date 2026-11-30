@@ -93,6 +93,39 @@ function createStore({ directory }) {
       queries.get('settings').put.run(id, JSON.stringify(value));
       return value;
     },
+    exportData() {
+      return {
+        tables: Object.fromEntries([...TABLES].map(table => [table, queries.get(table).list.all().map(row => JSON.parse(row.data))])),
+        settings: db.prepare('SELECT id,data FROM settings ORDER BY rowid').all().map(row => ({ id: row.id, value: JSON.parse(row.data) })),
+      };
+    },
+    replaceData(snapshot) {
+      if (!snapshot || typeof snapshot !== 'object' || !snapshot.tables || !Array.isArray(snapshot.settings)
+        || Object.keys(snapshot.tables).length !== TABLES.size || Object.keys(snapshot.tables).some(table => !TABLES.has(table))) {
+        throw new Error('备份数据库结构无效。');
+      }
+      const prepared = [];
+      for (const table of [...TABLES, 'settings']) {
+        const rows = table === 'settings' ? snapshot.settings : snapshot.tables[table];
+        if (!Array.isArray(rows)) throw new Error('备份数据表无效。');
+        const seen = new Set();
+        for (const row of rows) {
+          checkId(row?.id);
+          if (seen.has(row.id)) throw new Error('备份含重复记录 ID。');
+          seen.add(row.id);
+          const value = table === 'settings' ? row.value : row;
+          assertNoSecrets(value);
+          const json = JSON.stringify(value);
+          if (json === undefined) throw new Error('备份含无效数据。');
+          prepared.push({ table, id: row.id, json });
+        }
+      }
+      this.transaction(() => {
+        for (const table of [...TABLES, 'settings']) db.exec(`DELETE FROM ${table}`);
+        for (const row of prepared) queries.get(row.table).put.run(row.id, row.json);
+      });
+      return { records: prepared.length };
+    },
     close() { db.close(); },
   };
 }

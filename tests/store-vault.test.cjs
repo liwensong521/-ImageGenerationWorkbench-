@@ -107,3 +107,24 @@ test('vault decryption errors do not expose raw key or backend diagnostics', t =
   vault.set('provider', 'secret');
   assert.throws(() => vault.get('provider'), error => !error.message.includes('sensitive') && /无法解密/.test(error.message));
 });
+
+test('full snapshots preserve settings and reject duplicate or secret-bearing imports without replacing data', t => {
+  const store = createStore({ directory: temporary(t) });
+  try {
+    store.put('conversations', { id: 'c', title: 'original' });
+    store.setSetting('display', { theme: 'system' });
+    const snapshot = store.exportData();
+    store.put('conversations', { id: 'extra', title: 'new' });
+    store.setSetting('display', { theme: 'dark' });
+    store.replaceData(snapshot);
+    assert.deepEqual(store.list('conversations'), [{ id: 'c', title: 'original' }]);
+    assert.deepEqual(store.getSetting('display'), { theme: 'system' });
+    const duplicate = structuredClone(snapshot);
+    duplicate.tables.conversations.push({ id: 'c', title: 'duplicate' });
+    assert.throws(() => store.replaceData(duplicate));
+    const secret = structuredClone(snapshot);
+    secret.tables.tasks.push({ id: 'unsafe', snapshot: { apiKey: 'secret' } });
+    assert.throws(() => store.replaceData(secret), /敏感/);
+    assert.deepEqual(store.exportData(), snapshot);
+  } finally { store.close(); }
+});

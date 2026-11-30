@@ -1,0 +1,526 @@
+'use strict';
+
+const fs = require('node:fs');
+const fsp = fs.promises;
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { TextDecoder } = require('node:util');
+const { validateBaseUrl } = require('./network.cjs');
+
+const FORMAT = 'imagine-workbench-backup';
+const VERSION = 1;
+const TABLES = ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets'];
+const QUALITIES = ['auto', 'low', 'medium', 'high', 'standard', 'hd'];
+const MAX_IMAGE = 20 * 1024 * 1024;
+const MAX_CREDENTIAL = 32 * 1024;
+const MAX_MANIFEST = 8 * 1024 * 1024;
+const MAX_DATA = 64 * 1024 * 1024;
+const MAX_RECORD = 8 * 1024 * 1024;
+const MAX_ENTRIES = 100000;
+const MAX_RECORDS = 200000;
+const ID = /^[a-zA-Z0-9_-]{1,128}$/;
+const HASH = /^[a-f0-9]{64}$/;
+const IMAGE_NAME = /^[a-zA-Z0-9_-]{1,128}\.(png|jpg|webp)$/;
+const CREDENTIAL_NAME = /^[a-zA-Z0-9_-]{1,128}\.enc$/;
+const RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])\./i;
+const SECRET_FIELDS = new Set(['apikey', 'authorization', 'password', 'secretkey', 'clientsecret', 'accesstoken', 'refreshtoken', 'privatekey', 'encryptionkey', 'credentials']);
+const own = (object, key) => Object.hasOwn(object, key);
+
+function fail(message, code = 'INVALID_BACKUP') {
+  throw Object.assign(new Error(message), { safe: true, code });
+}
+function object(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    [Object.prototype, null].includes(Object.getPrototypeOf(value));
+}
+function keys(value, allowed, required = allowed) {
+  if (!object(value) || Object.keys(value).some(key => !allowed.includes(key)) || required.some(key => !own(value, key))) {
+    fail('备份元数据结构无效。');
+  }
+}
+function checkId(value) {
+  if (typeof value !== 'string' || !ID.test(value)) fail('备份记录 ID 无效。');
+}
+function checkName(value, pattern) {
+  if (typeof value !== 'string' || !pattern.test(value) || RESERVED.test(value)) fail('备份文件名或路径无效。');
+  return value;
+}
+function absolute(value) {
+  if (typeof value !== 'string' || !path.isAbsolute(value) || value.includes('\0') ||
+      (process.platform === 'win32' && (value.startsWith('\\\\') || value.slice(2).includes(':')))) {
+    fail('备份目录必须是普通本地绝对路径。');
+  }
+  return path.resolve(value);
+}
+function samePath(first, second) {
+  const normalize = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+  return normalize(first) === normalize(second);
+}
+function inside(parent, child) {
+  const relative = path.relative(parent, child);
+  return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+}
+function disjoint(value, live) {
+  if ([live.assets, live.credentials].some(directory => inside(directory, value) || inside(value, directory))) {
+    fail('备份目录不能与当前图片或凭证目录重叠。');
+  }
+}
+async function statOrNull(file) {
+  try { return await fsp.lstat(file); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+// Check every ancestor: a safe basename alone does not exclude a junction or
+// symlink in a parent directory. No recursive mkdir follows caller input.
+async function directory(directoryPath, optional = false) {
+  const current = await statOrNull(directoryPath);
+  if (!current) {
+    if (!optional) fail('备份所需目录不存在。');
+    await directory(path.dirname(directoryPath));
+    return false;
+  }
+  if (current.isSymbolicLink() || !current.isDirectory() || !samePath(await fsp.realpath(directoryPath), directoryPath)) {
+    fail('备份路径不能包含符号链接、junction 或异常目录。');
+  }
+  const parent = path.dirname(directoryPath);
+  if (parent !== directoryPath) await directory(parent);
+  return true;
+}
+async function livePaths(store, restoring = false) {
+  if (!store || typeof store.exportData !== 'function' || (restoring && typeof store.replaceData !== 'function')) {
+    fail('存储缺少同步备份快照接口。', 'BACKUP_STORE_UNAVAILABLE');
+  }
+  const root = absolute(store.directory);
+  const assets = absolute(store.assetsDirectory);
+  const credentials = path.join(root, 'credentials');
+  if (!inside(root, assets) || assets === root || inside(assets, credentials) || inside(credentials, assets)) {
+    fail('当前存储目录结构无效。');
+  }
+  await directory(root);
+  await directory(assets);
+  const hasCredentials = await directory(credentials, true);
+  return { root, assets, credentials, hasCredentials };
+}
+function checkTree(value) {
+  const pending = [{ value, depth: 0 }];
+  let nodes = 0;
+  while (pending.length) {
+    const { value: item, depth } = pending.pop();
+    if (++nodes > 1000000 || depth > 64) fail('备份记录结构超过安全上限。');
+    if (item === null || typeof item === 'string' || typeof item === 'boolean') continue;
+    if (typeof item === 'number' && Number.isFinite(item)) continue;
+    if (!Array.isArray(item) && !object(item)) fail('备份包含无效 JSON 值。');
+    for (const [key, child] of Object.entries(item)) {
+      if (['__proto__', 'prototype', 'constructor'].includes(key) || SECRET_FIELDS.has(key.replace(/[_-]/g, '').toLowerCase())) {
+        fail('备份数据库不能包含敏感字段。');
+      }
+      if (key === 'baseUrl') {
+        if (typeof child !== 'string' || child.length > 2048) fail('备份供应商地址无效。');
+        try { validateBaseUrl(child); } catch { fail('备份供应商地址必须是公开 HTTPS 基础地址。'); }
+      }
+      pending.push({ value: child, depth: depth + 1 });
+    }
+  }
+}
+function optionalType(record, key, type, max = 2000000) {
+  if (!own(record, key)) return;
+  if (typeof record[key] !== type || (type === 'string' && record[key].length > max)) fail('备份记录字段类型无效。');
+}
+function idArray(value) {
+  if (!Array.isArray(value) || value.length > MAX_ENTRIES) fail('备份记录数组无效。');
+  const seen = new Set();
+  for (const item of value) {
+    checkId(item);
+    if (seen.has(item)) fail('备份包含重复记录引用。');
+    seen.add(item);
+  }
+}
+function checkRecord(record, table) {
+  if (!object(record)) fail('备份记录必须是对象。');
+  checkId(record.id);
+  for (const key of ['providerId', 'modelBindingId', 'conversationId', 'taskId', 'requestId', 'userMessageId', 'assistantMessageId']) {
+    if (own(record, key) && record[key] !== null) checkId(record[key]);
+  }
+  for (const key of ['name', 'title', 'modelId', 'upstreamModel', 'content', 'error', 'prompt', 'protocol', 'status', 'createdAt', 'updatedAt']) optionalType(record, key, 'string');
+  for (const key of ['createdAt', 'updatedAt']) {
+    if (record[key] && !Number.isFinite(Date.parse(record[key]))) fail('备份记录时间无效。');
+  }
+  for (const key of ['enabled', 'favorite', 'stream', 'streamUsage', 'referenceImages']) optionalType(record, key, 'boolean');
+  // These fields existed before the optional model additions and are read without
+  // fallbacks by service.state(), conversation opening, and task reuse.
+  if (table === 'conversations' && (typeof record.updatedAt !== 'string' || !record.updatedAt)) fail('备份会话缺少更新时间。');
+  if (table === 'tasks' && !object(record.snapshot)) fail('备份任务缺少历史快照。');
+  if (table === 'tasks' && ['queued', 'running'].includes(record.status)) checkId(record.assistantMessageId);
+  for (const key of ['assetIds', 'referenceAssetIds']) if (own(record, key)) idArray(record[key]);
+  if (own(record, 'snapshot')) {
+    if (!object(record.snapshot)) fail('历史快照结构无效。');
+    for (const key of ['providerName', 'modelName', 'modelId', 'prompt']) optionalType(record.snapshot, key, 'string');
+    if (own(record.snapshot, 'params') && !object(record.snapshot.params)) fail('历史快照参数无效。');
+    if (own(record.snapshot, 'referenceAssetIds')) idArray(record.snapshot.referenceAssetIds);
+    for (const key of ['providerId', 'modelBindingId']) if (own(record.snapshot, key)) checkId(record.snapshot[key]);
+    if (own(record.snapshot, 'kind') && !['chat', 'image'].includes(record.snapshot.kind)) fail('历史快照类型无效。');
+  }
+  if (table === 'models') {
+    if (own(record, 'kind') && !['chat', 'image'].includes(record.kind)) fail('备份模型类型无效。');
+    if (own(record, 'sizes') && (!Array.isArray(record.sizes) || record.sizes.length > 20 || record.sizes.some(size => typeof size !== 'string' || !/^(auto|[1-9]\d{1,4}x[1-9]\d{1,4})$/.test(size)))) fail('备份模型图片尺寸无效。');
+    if (own(record, 'maxImages') && (!Number.isInteger(record.maxImages) || record.maxImages < 1 || record.maxImages > 10)) fail('备份模型图片数量无效。');
+    if (own(record, 'qualities')) {
+      const qualities = record.qualities;
+      if (!Array.isArray(qualities) || qualities.length > QUALITIES.length ||
+          qualities.some(quality => typeof quality !== 'string' || !QUALITIES.includes(quality)) ||
+          new Set(qualities).size !== qualities.length) fail('备份模型画质列表无效。');
+    }
+  }
+  if (table === 'messages' && own(record, 'role') && !['user', 'assistant', 'system'].includes(record.role)) fail('备份消息角色无效。');
+  if (table === 'assets') {
+    checkName(record.fileName, IMAGE_NAME);
+    const mime = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' }[path.extname(record.fileName).slice(1)];
+    if (own(record, 'mimeType') && record.mimeType !== mime) fail('图片扩展名与元数据不符。');
+    if (own(record, 'bytes') && (!Number.isSafeInteger(record.bytes) || record.bytes < 12 || record.bytes > MAX_IMAGE)) fail('图片大小元数据无效或超过 20 MB。');
+    if (own(record, 'sha256') && (typeof record.sha256 !== 'string' || !HASH.test(record.sha256))) fail('图片校验元数据无效。');
+  }
+  if (Buffer.byteLength(JSON.stringify(record)) > MAX_RECORD) fail('备份单条记录超过 8 MB 上限。');
+}
+function checkSnapshot(snapshot) {
+  keys(snapshot, ['tables', 'settings']);
+  keys(snapshot.tables, TABLES);
+  checkTree(snapshot);
+  let count = 0;
+  const assetNames = new Set();
+  for (const table of TABLES) {
+    const rows = snapshot.tables[table];
+    if (!Array.isArray(rows) || rows.length > MAX_ENTRIES) fail('备份数据表无效或记录过多。');
+    const ids = new Set();
+    for (const row of rows) {
+      checkRecord(row, table);
+      if (ids.has(row.id)) fail('备份包含重复记录 ID。');
+      ids.add(row.id);
+      if (table === 'assets') {
+        const name = row.fileName.toLowerCase();
+        if (assetNames.has(name)) fail('备份包含重复图片文件名。');
+        assetNames.add(name);
+      }
+    }
+    count += rows.length;
+  }
+  if (!Array.isArray(snapshot.settings) || snapshot.settings.length > 10000 || count + snapshot.settings.length > MAX_RECORDS) fail('备份记录总数超过上限。');
+  const settings = new Set();
+  for (const setting of snapshot.settings) {
+    keys(setting, ['id', 'value']);
+    checkId(setting.id);
+    if (SECRET_FIELDS.has(setting.id.replace(/[_-]/g, '').toLowerCase())) fail('备份设置不能包含敏感凭证。');
+    if (settings.has(setting.id)) fail('备份包含重复设置。');
+    settings.add(setting.id);
+    if (Buffer.byteLength(JSON.stringify(setting)) > MAX_RECORD) fail('备份单条设置超过 8 MB 上限。');
+  }
+  if (Buffer.byteLength(JSON.stringify(snapshot)) > MAX_DATA) fail('备份数据库超过 64 MB 上限。');
+}
+// JSON.parse silently accepts duplicate object keys. Check lexical object keys
+// before parsing; JSON.parse remains the authority for the JSON grammar.
+function parseJson(buffer) {
+  let text;
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(buffer); }
+  catch { fail('备份 JSON 不是有效 UTF-8。'); }
+  const stack = [];
+  try {
+    for (let index = 0; index < text.length; index++) {
+      const char = text[index];
+      if (char === '"') {
+        const start = index;
+        let escaped = false;
+        while (++index < text.length) {
+          if (escaped) { escaped = false; continue; }
+          if (text[index] === '\\') { escaped = true; continue; }
+          if (text[index] === '"') break;
+        }
+        const frame = stack[stack.length - 1];
+        if (frame?.keys && frame.expectKey) {
+          const key = JSON.parse(text.slice(start, index + 1));
+          if (frame.keys.has(key)) fail('备份 JSON 包含重复字段。');
+          frame.keys.add(key);
+          frame.expectKey = false;
+        }
+      } else if (char === '{' || char === '[') {
+        stack.push(char === '{' ? { keys: new Set(), expectKey: true } : {});
+        if (stack.length > 64) fail('备份 JSON 嵌套超过上限。');
+      } else if (char === '}' || char === ']') stack.pop();
+      else if (char === ',' && stack[stack.length - 1]?.keys) stack[stack.length - 1].expectKey = true;
+    }
+    return JSON.parse(text);
+  } catch (error) {
+    if (error.safe) throw error;
+    fail('备份 JSON 格式无效。');
+  }
+}
+function regular(stat, max) {
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1 || stat.size < 1 || stat.size > max) {
+    fail('备份文件异常、为空或超过大小上限。');
+  }
+}
+function sameFile(first, second) { return first.dev === second.dev && first.ino === second.ino; }
+function imageHeader(head, fileName) {
+  const extension = path.extname(fileName);
+  const valid = head.length >= 12 && (
+    (extension === '.png' && head.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ||
+    (extension === '.jpg' && head[0] === 255 && head[1] === 216 && head[2] === 255) ||
+    (extension === '.webp' && head.toString('ascii', 0, 4) === 'RIFF' && head.toString('ascii', 8, 12) === 'WEBP')
+  );
+  if (!valid) fail('备份图片格式与扩展名不符。');
+}
+// One 64 KiB chunk per file, with backpressure and partial-write handling.
+// Only bounded JSON uses collect; ciphertext is never decrypted.
+async function streamFile(file, { max, destination, expected, image = false, collect = false }) {
+  await directory(path.dirname(file));
+  const before = await fsp.lstat(file);
+  regular(before, max);
+  if (!samePath(await fsp.realpath(file), file)) fail('备份文件不能是链接或路径别名。');
+  let input;
+  let output;
+  try {
+    input = await fsp.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const opened = await input.stat();
+    regular(opened, max);
+    if (!sameFile(before, opened)) fail('备份输入文件在读取前发生变化。');
+    if (destination) output = await fsp.open(destination, 'wx', 0o600);
+    const hash = crypto.createHash('sha256');
+    const chunks = [];
+    let bytes = 0;
+    let head = Buffer.alloc(0);
+    for await (const chunk of input.createReadStream({ highWaterMark: 64 * 1024, autoClose: false })) {
+      bytes += chunk.length;
+      if (bytes > max) fail('备份文件读取超过大小上限。');
+      if (image && head.length < 12) head = Buffer.concat([head, chunk.subarray(0, 12 - head.length)]);
+      hash.update(chunk);
+      if (collect) chunks.push(chunk);
+      if (output) {
+        let offset = 0;
+        while (offset < chunk.length) {
+          const result = await output.write(chunk, offset, chunk.length - offset);
+          if (!result.bytesWritten) fail('备份文件写入失败。');
+          offset += result.bytesWritten;
+        }
+      }
+    }
+    const after = await input.stat();
+    const current = await fsp.lstat(file);
+    regular(current, max);
+    if (!sameFile(opened, current) || bytes !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs) {
+      fail('备份输入文件在读取期间发生变化。');
+    }
+    const sha256 = hash.digest('hex');
+    if (expected && (expected.bytes !== bytes || expected.sha256 !== sha256)) fail('备份 SHA256 或文件大小校验失败。');
+    if (image) imageHeader(head, path.basename(file));
+    if (output) await output.sync();
+    return { bytes, sha256, ...(collect ? { buffer: Buffer.concat(chunks, bytes) } : {}) };
+  } finally {
+    await input?.close();
+    await output?.close();
+  }
+}
+async function writeJson(file, value, max) {
+  const bytes = Buffer.from(JSON.stringify(value));
+  if (bytes.length > max) fail('备份 JSON 超过大小上限。');
+  const handle = await fsp.open(file, 'wx', 0o600);
+  try { await handle.writeFile(bytes); await handle.sync(); }
+  finally { await handle.close(); }
+  return { fileName: path.basename(file), bytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
+}
+async function entries(directoryPath, pattern, optional = false) {
+  if (!await directory(directoryPath, optional)) return [];
+  const result = [];
+  const seen = new Set();
+  const handle = await fsp.opendir(directoryPath);
+  for await (const entry of handle) {
+    if (result.length >= MAX_ENTRIES) fail('备份目录文件数量超过上限。');
+    checkName(entry.name, pattern);
+    if (!entry.isFile() || entry.isSymbolicLink() || seen.has(entry.name.toLowerCase())) fail('备份包含异常文件或重复文件名。');
+    seen.add(entry.name.toLowerCase());
+    result.push(entry.name);
+  }
+  return result.sort();
+}
+function descriptor(entry, max, missingAllowed = false) {
+  if (missingAllowed && entry?.status === 'missing') {
+    keys(entry, ['fileName', 'status']);
+    return;
+  }
+  keys(entry, missingAllowed ? ['fileName', 'status', 'bytes', 'sha256'] : ['fileName', 'bytes', 'sha256']);
+  if ((missingAllowed && entry.status !== 'present') || !Number.isSafeInteger(entry.bytes) || entry.bytes < 1 || entry.bytes > max || !HASH.test(entry.sha256)) {
+    fail('备份文件清单大小或校验值无效。');
+  }
+}
+function metadataMatches(snapshot, assetEntries) {
+  const byName = new Map(assetEntries.map(entry => [entry.fileName, entry]));
+  for (const asset of snapshot.tables.assets) {
+    const entry = byName.get(asset.fileName);
+    if (!entry) fail('备份未列出记录引用的图片。');
+    if (entry.status === 'present' && ((own(asset, 'bytes') && asset.bytes !== entry.bytes) || (own(asset, 'sha256') && asset.sha256 !== entry.sha256))) {
+      fail('图片清单与资产元数据不一致。');
+    }
+  }
+  const referenced = new Set(snapshot.tables.assets.map(asset => asset.fileName));
+  if (assetEntries.some(entry => entry.status === 'missing' && !referenced.has(entry.fileName))) fail('备份包含无来源的缺失图片记录。');
+}
+async function validateBackup(source) {
+  await directory(source);
+  const rootEntries = await fsp.readdir(source, { withFileTypes: true });
+  const wanted = ['manifest.json', 'data.json', 'assets', 'credentials'];
+  if (rootEntries.length !== wanted.length || rootEntries.some(entry => !wanted.includes(entry.name) || entry.isSymbolicLink() || (['assets', 'credentials'].includes(entry.name) ? !entry.isDirectory() : !entry.isFile()))) {
+    fail('备份根目录包含未声明文件或缺少必要文件。');
+  }
+  const manifestFile = await streamFile(path.join(source, 'manifest.json'), { max: MAX_MANIFEST, collect: true });
+  const manifest = parseJson(manifestFile.buffer);
+  keys(manifest, ['format', 'version', 'createdAt', 'data', 'assets', 'credentials']);
+  if (manifest.format !== FORMAT || manifest.version !== VERSION || typeof manifest.createdAt !== 'string' || manifest.createdAt.length > 64 || !Number.isFinite(Date.parse(manifest.createdAt))) fail('不支持此备份格式或版本。');
+  descriptor(manifest.data, MAX_DATA);
+  if (manifest.data.fileName !== 'data.json') fail('备份数据库文件名无效。');
+  const data = await streamFile(path.join(source, 'data.json'), { max: MAX_DATA, expected: manifest.data, collect: true });
+  const snapshot = parseJson(data.buffer);
+  checkSnapshot(snapshot);
+  for (const [kind, pattern, max] of [['assets', IMAGE_NAME, MAX_IMAGE], ['credentials', CREDENTIAL_NAME, MAX_CREDENTIAL]]) {
+    const list = manifest[kind];
+    if (!Array.isArray(list) || list.length > MAX_ENTRIES) fail('备份文件清单无效或过大。');
+    const seen = new Set();
+    const present = new Set();
+    for (const entry of list) {
+      checkName(entry?.fileName, pattern);
+      descriptor(entry, max, kind === 'assets');
+      const folded = entry.fileName.toLowerCase();
+      if (seen.has(folded)) fail('备份文件清单包含重复项。');
+      seen.add(folded);
+      if (entry.status !== 'missing') present.add(entry.fileName);
+    }
+    const actual = await entries(path.join(source, kind), pattern);
+    if (actual.length !== present.size || actual.some(file => !present.has(file))) fail('备份文件清单与实际文件不一致。');
+    for (const entry of list) {
+      if (entry.status === 'missing') continue;
+      await streamFile(path.join(source, kind, entry.fileName), { max, expected: entry, image: kind === 'assets' });
+    }
+  }
+  metadataMatches(snapshot, manifest.assets);
+  return { snapshot, manifest };
+}
+async function removeOwned(directoryPath, identity) {
+  const current = await statOrNull(directoryPath);
+  if (!current) return;
+  if (current.isSymbolicLink() || !current.isDirectory() || !sameFile(current, identity)) fail('备份临时目录身份发生变化，已停止清理。', 'BACKUP_CLEANUP_FAILED');
+  await fsp.rm(directoryPath, { recursive: true, force: true });
+}
+
+async function createBackup({ store, destination } = {}) {
+  let owned;
+  let target;
+  try {
+    const live = await livePaths(store);
+    target = absolute(destination);
+    disjoint(target, live);
+    await directory(path.dirname(target));
+    // mkdir, not exists+mkdir: even a racing existing directory is never owned.
+    await fsp.mkdir(target, { mode: 0o700 });
+    owned = await fsp.lstat(target);
+    const snapshot = store.exportData();
+    checkSnapshot(snapshot);
+    await fsp.mkdir(path.join(target, 'assets'), { mode: 0o700 });
+    await fsp.mkdir(path.join(target, 'credentials'), { mode: 0o700 });
+    const data = await writeJson(path.join(target, 'data.json'), snapshot, MAX_DATA);
+    const assets = [];
+    const assetFiles = await entries(live.assets, IMAGE_NAME);
+    const fileSet = new Set(assetFiles);
+    const names = new Map(assetFiles.map(file => [file.toLowerCase(), file]));
+    for (const asset of snapshot.tables.assets) {
+      if (names.has(asset.fileName.toLowerCase()) && !fileSet.has(asset.fileName)) fail('资产元数据与磁盘文件名大小写不一致。');
+      if (!fileSet.has(asset.fileName)) assets.push({ fileName: asset.fileName, status: 'missing' });
+    }
+    for (const fileName of assetFiles) {
+      const result = await streamFile(path.join(live.assets, fileName), { max: MAX_IMAGE, destination: path.join(target, 'assets', fileName), image: true });
+      assets.push({ fileName, status: 'present', ...result });
+    }
+    assets.sort((a, b) => a.fileName.localeCompare(b.fileName));
+    metadataMatches(snapshot, assets);
+    const credentials = [];
+    for (const fileName of await entries(live.credentials, CREDENTIAL_NAME, true)) {
+      const result = await streamFile(path.join(live.credentials, fileName), { max: MAX_CREDENTIAL, destination: path.join(target, 'credentials', fileName) });
+      credentials.push({ fileName, ...result });
+    }
+    await writeJson(path.join(target, 'manifest.json'), { format: FORMAT, version: VERSION, createdAt: new Date().toISOString(), data, assets, credentials }, MAX_MANIFEST);
+    const missingAssets = assets.filter(entry => entry.status === 'missing').map(entry => entry.fileName);
+    return { saved: true, directory: target, complete: missingAssets.length === 0, missingAssets };
+  } catch (error) {
+    if (owned) {
+      try { await removeOwned(target, owned); }
+      catch { fail('备份失败，无法清理本次创建的目标目录。', 'BACKUP_CLEANUP_FAILED'); }
+    }
+    if (error.safe) throw error;
+    fail(error.code === 'EEXIST' ? '备份目标已经存在，请选择新的目录。' : '无法创建备份，请检查目录和可用空间。', 'BACKUP_CREATE_FAILED');
+  }
+}
+
+async function restoreBackup({ store, source } = {}) {
+  let stage;
+  let stageIdentity;
+  let recoveryDirectory;
+  const journal = [];
+  let committed = false;
+  try {
+    const live = await livePaths(store, true);
+    const origin = absolute(source);
+    disjoint(origin, live);
+    // Every source file is read and checked before stage/recovery/live writes.
+    const { snapshot, manifest } = await validateBackup(origin);
+    stage = path.join(live.root, `.backup-stage-${crypto.randomUUID()}`);
+    await fsp.mkdir(stage, { mode: 0o700 });
+    stageIdentity = await fsp.lstat(stage);
+    for (const kind of ['assets', 'credentials']) {
+      await fsp.mkdir(path.join(stage, kind), { mode: 0o700 });
+      for (const entry of manifest[kind]) {
+        if (entry.status === 'missing') continue;
+        // Recheck while copying so changed source files cannot bypass validation.
+        await streamFile(path.join(origin, kind, entry.fileName), { max: kind === 'assets' ? MAX_IMAGE : MAX_CREDENTIAL,
+          expected: entry, image: kind === 'assets', destination: path.join(stage, kind, entry.fileName) });
+      }
+    }
+    const recovery = path.join(live.root, `recovery-${crypto.randomUUID()}`);
+    await createBackup({ store, destination: recovery });
+    recoveryDirectory = recovery;
+    for (const [kind, current, exists] of [['assets', live.assets, true], ['credentials', live.credentials, live.hasCredentials]]) {
+      const previous = path.join(stage, `previous-${kind}`);
+      if (exists) {
+        await fsp.rename(current, previous);
+        journal.push({ from: previous, to: current });
+      }
+      const prepared = path.join(stage, kind);
+      await fsp.rename(prepared, current);
+      journal.push({ from: current, to: prepared });
+    }
+    // This is the final fallible state mutation. The store contract guarantees
+    // a synchronous, single-transaction replace, including rollback on error.
+    store.replaceData(snapshot);
+    committed = true;
+  } catch (error) {
+    const failures = [];
+    for (const undo of journal.reverse()) {
+      try { await fsp.rename(undo.from, undo.to); }
+      catch (rollbackError) { failures.push(rollbackError); }
+    }
+    if (stageIdentity && failures.length === 0) {
+      try { await removeOwned(stage, stageIdentity); } catch (cleanupError) { failures.push(cleanupError); }
+    }
+    const result = Object.assign(new Error(failures.length
+      ? '恢复未完成，回滚或清理受阻；请保留自动恢复点和暂存目录后重试。'
+      : '恢复未完成，原有数据已保留。'), {
+      safe: true, code: failures.length ? 'BACKUP_ROLLBACK_FAILED' : 'BACKUP_RESTORE_FAILED',
+      ...(recoveryDirectory ? { recoveryDirectory } : {}),
+      ...(failures.length && stage ? { stageDirectory: stage } : {}),
+    });
+    // Validation errors have useful, safe diagnostics and no live side effects.
+    if (!recoveryDirectory && !failures.length && error.safe) throw error;
+    throw result;
+  }
+  if (committed && stageIdentity) {
+    // A cleanup failure after commit must not report a failed restore: both live
+    // generations already agree. The recovery folder remains independently usable.
+    try { await removeOwned(stage, stageIdentity); } catch { /* Retain stage on disk. */ }
+  }
+  return { restored: true, recoveryDirectory };
+}
+
+module.exports = { createBackup, restoreBackup };
