@@ -20,6 +20,28 @@ function harness(overrides = {}, invoke = async () => { throw Error('Unexpected 
   const batch = context.createBatchUI({ $, data, ui, api: async (method, payload = {}) => { calls.push({ method, payload: JSON.parse(JSON.stringify(payload)) }); return invoke(method, payload, data); }, refresh: async () => { if (controls.refresh) await controls.refresh(data); batch.reconcile(); batch.render(); }, showView: view => { ui.view = view; }, escapeHtml, toast: text => notices.push(text), confirmAction: async (...args) => controls.confirm ? controls.confirm(...args) : true, renderTask: () => 'TECHNICAL_TASK', safeAssetUrl: a => a?.missing ? '' : a?.url || '', formatTime: t => t || '' });
   return { batch, data, ui, calls, notices, $, key: event => listeners.keydown?.(event), action: (action, extra = {}) => batch.click({ batchAction: action, ...extra }), input: (key, value) => batch.input({ dataset: { batchField: key }, value }), markup: () => $('batch-content').innerHTML };
 }
+test('material assistant shows exactly one inline current card and no confirmation gate', async () => {
+  const h = harness({ projects: [project({ materialsConfirmedRevision: null, draftVersionId: 'v1' })], planVersions: [version({ materialsRevision: 1 })], messages: [{ conversationId: 'c1', role: 'assistant', content: '历史回复', planVersionId: 'v1' }] });
+  await h.batch.open('p1');
+  assert.equal((h.markup().match(/class="material-current-card"/g) || []).length, 1);
+  assert.match(h.$('batch-tabs').innerHTML, /素材助手/);
+  assert.doesNotMatch(h.markup(), /confirm-materials|class="chat-results"|with-results/);
+  assert.ok(h.markup().indexOf('历史回复') < h.markup().indexOf('material-current-card'));
+  assert.ok(h.markup().indexOf('material-current-card') < h.markup().indexOf('class="chat-composer"'));
+  assert.match(h.markup(), /统一风格/);
+  assert.doesNotMatch(h.markup(), /data-batch-action="generate"[^>]*disabled/);
+});
+
+test('explicit handoff confirms the selected valid document and enters run without image dispatch', async () => {
+  const h = harness({ projects: [project({ materialsConfirmedRevision: null, draftVersionId: 'v1' })], planVersions: [version({ materialsRevision: 1 })] }, async (method) => { assert.equal(method, 'plan.confirm'); return version({ materialsRevision: 1, confirmedAt: 'now', confirmedModelBindingId: 'image' }); });
+  await h.batch.open('p1'); h.input('imageModel', 'image'); await h.action('confirm');
+  assert.equal(h.batch.state.tab, 'run'); assert.equal(h.batch.current().runVersionId, 'v1');
+  assert.deepEqual(h.calls.map(c => c.method), ['plan.confirm']);
+  h.batch.current().prepared = { items: [{ itemId: 'i1' }] };
+  h.data.planVersions.push(version({ id: 'v2', version: 2 })); h.data.projects[0].draftVersionId = 'v2'; h.batch.render();
+  assert.equal(h.batch.current().runVersionId, 'v1'); assert.equal(h.batch.current().prepared.items[0].itemId, 'i1');
+});
+
 const recoveryData = (extra = {}) => ({
   projects: [project({ candidate: { taskId: 'historical', plan: null, rawReply: 'HIDDEN_RAW_REPLY', errors: [{ field: 'commonRequirements', message: '文本格式错误 <img src=x>' }], questions: ['背景 <script>用什么颜色？'] } })],
   tasks: [{ id: 'historical', projectId: 'p1', conversationId: 'c1', purpose: 'plan', status: 'succeeded', materialsRevision: 1 }],
@@ -27,12 +49,12 @@ const recoveryData = (extra = {}) => ({
 });
 
 // If diagnostics remain hidden behind the empty-state/old-version branch, these regressions fail.
-test('failed candidate diagnostics and recovery are visible in chat and document sidebar even with an older version', async () => {
+test('failed candidate diagnostics and recovery are visible in chat and document details even with an older version', async () => {
   for (const older of [false, true]) {
     const data = recoveryData();
     if (older) { data.projects[0].draftVersionId = 'v1'; data.planVersions = [version()]; }
     const h = harness(data); await h.batch.open('p1'); await h.action('results-tab', { tab: 'document' });
-    const html = h.markup(), chat = html.split('<aside class="chat-results"')[0], sidebar = html.split('<aside class="chat-results"')[1];
+    const html = h.markup(), chat = html.split('<section class="material-document-panel"')[0], sidebar = html.split('<section class="material-document-panel"')[1];
     for (const region of [chat, sidebar]) {
       assert.match(region, /commonRequirements/); assert.match(region, /背景 &lt;script&gt;用什么颜色/);
       assert.match(region, /data-batch-action="recover-plan"/); assert.match(region, /恢复已有回复为草稿/);
@@ -58,8 +80,8 @@ test('recover-plan sends only local apply payload, opens draft and does not clea
   h.input('imageModel', 'image'); await h.action('confirm'); assert.equal(h.calls.length, 1);
 });
 
-test('recover-plan refuses dirty or unconfirmed materials, stale task, archived and active projects before IPC', async () => {
-  for (const condition of ['dirty', 'unconfirmed', 'stale', 'archived', 'active', 'batch', 'failed', 'uncertain', 'cancelled']) {
+test('recover-plan refuses dirty materials, stale task, archived and active projects before IPC', async () => {
+  for (const condition of ['dirty', 'stale', 'archived', 'active', 'batch', 'failed', 'uncertain', 'cancelled']) {
     const data = recoveryData();
     if (condition === 'unconfirmed') data.projects[0].materialsConfirmedRevision = null;
     if (condition === 'archived') data.projects[0].archived = true;
@@ -69,10 +91,10 @@ test('recover-plan refuses dirty or unconfirmed materials, stale task, archived 
     const h = harness(data); await h.batch.open('p1');
     if (condition === 'dirty') h.batch.input({ dataset: { batchMaterial: 'mat1' }, checked: false });
     await h.action('results-tab', { tab: 'document' });
-    if (['dirty', 'unconfirmed', 'archived', 'active', 'batch'].includes(condition)) assert.match(h.markup(), /data-batch-action="recover-plan"[^>]*disabled/);
+    if (['dirty', 'archived', 'active', 'batch'].includes(condition)) assert.match(h.markup(), /data-batch-action="recover-plan"[^>]*disabled/);
     await h.action('recover-plan', { taskId: condition === 'stale' ? 'old-task' : 'historical' });
     assert.equal(h.calls.length, 0, condition);
-    if (condition === 'dirty') assert.match(h.notices.join(' '), /确认.*清单/);
+    if (condition === 'dirty') assert.match(h.notices.join(' '), /保存素材选择/);
   }
 });
 
@@ -170,19 +192,18 @@ test('editing during pending acceptance retains the newer unsent text', async ()
   assert.equal(h.batch.current().chatPrompt, '新的草稿');
 });
 
-test('chat document command cannot use stale confirmed selection while ordinary discussion remains available', async t => {
+test('chat saves dirty selection before submitting a natural mixed request', async t => {
   const { setup, candidate } = require('./helpers/batch.cjs');
   const f = setup(t, { chat: async () => ({ text: JSON.stringify({ reply: '继续讨论。' }) }) });
   const p = f.project();
-  f.store().put('projects', { ...p, materials: candidate().items.map(item => ({ id: item.itemId, name: item.name, description: item.scene, selected: true, sourceAssetIds: [] })), materialsRevision: 1, materialsConfirmedRevision: 1 });
+  f.store().put('projects', { ...p, materials: candidate().items.map(item => ({ id: item.itemId, name: item.name, description: item.scene, selected: true, sourceAssetIds: [] })), materialsRevision: 1, materialsConfirmedRevision: null });
   const h = harness(f.invoke('state.get'), (method, payload) => f.invoke(method, payload));
   await h.batch.open(p.id); h.batch.input({ dataset: { batchMaterial: 'detail' }, checked: false });
-  assert.match(h.markup(), /data-batch-action="generate"[^>]*disabled/);
-  h.input('chatPrompt', '生成图片指令文档'); await h.action('send'); await f.idle();
-  assert.equal(f.invoke('state.get').tasks.length, 0); assert.equal(h.batch.current().chatPrompt, '生成图片指令文档');
-  assert.match(h.notices.join(' '), /确认.*清单|清单.*确认/);
-  h.input('chatPrompt', '先讨论封面的配色'); await h.action('send'); await f.idle();
-  assert.equal(f.invoke('state.get').tasks.length, 1); assert.equal(f.invoke('state.get').tasks[0].purpose, 'planning-chat');
+  assert.doesNotMatch(h.markup(), /data-batch-action="generate"[^>]*disabled/);
+  h.input('chatPrompt', '按钮不要，晶石改紫色，再整理成重绘指令'); await h.action('send'); await f.idle();
+  assert.deepEqual(h.calls.map(c => c.method), ['project.materials.update', 'project.chat']);
+  assert.deepEqual(h.calls[0].payload.selectedIds, ['cover']); assert.equal(h.calls[0].payload.confirm, undefined);
+  assert.equal(f.invoke('state.get').tasks.length, 1); assert.equal(h.batch.current().chatPrompt, '');
 });
 
 test('negative requests and document-icon requests stay ordinary discussion with dirty materials', async () => {
@@ -190,30 +211,31 @@ test('negative requests and document-icon requests stay ordinary discussion with
     const h = harness({}, async (method, payload) => task(payload)); await h.batch.open('p1');
     h.batch.input({ dataset: { batchMaterial: 'mat1' }, checked: false });
     h.input('chatPrompt', prompt); await h.action('send');
-    assert.equal(h.calls[0]?.method, 'project.chat', prompt); assert.equal(h.calls[0].payload.prompt, prompt);
+    assert.equal(h.calls[0]?.method, 'project.materials.update', prompt); assert.equal(h.calls[1]?.method, 'project.chat', prompt); assert.equal(h.calls[1].payload.prompt, prompt);
   }
 });
 
-test('material confirmation sends revision and selected IDs; changing selection blocks generation immediately', async () => {
-  const h = harness({}, async (method, payload) => method === 'project.materials.update' ? project({ materialsConfirmedRevision: payload.confirm ? 1 : null }) : task(payload)); await h.batch.open('p1');
+test('material selection saves revision and selected IDs before generation without confirmation', async () => {
+  const h = harness({}, async (method, payload) => method === 'project.materials.update' ? project({ materialsConfirmedRevision: null }) : task(payload)); await h.batch.open('p1');
   h.batch.input({ dataset: { batchMaterial: 'mat1' }, checked: false }); await h.action('generate'); assert.equal(h.calls.length, 0);
-  h.batch.input({ dataset: { batchMaterial: 'mat1' }, checked: true }); await h.action('confirm-materials');
-  assert.deepEqual(h.calls[0], { method: 'project.materials.update', payload: { projectId: 'p1', revision: 1, selectedIds: ['mat1'], confirm: true } });
-  await h.action('generate'); assert.equal(h.calls[1].method, 'plan.generate'); assert.equal(h.calls[1].payload.autoApply, true);
+  h.batch.input({ dataset: { batchMaterial: 'mat1' }, checked: true }); await h.action('generate');
+  assert.deepEqual(h.calls[0], { method: 'project.materials.update', payload: { projectId: 'p1', revision: 1, selectedIds: ['mat1'] } });
+  assert.equal(h.calls[1].method, 'plan.generate'); assert.equal(h.calls[1].payload.autoApply, true);
 });
 
-test('empty or unconfirmed material lists disable and reject generation even with legacy expectedCount', async () => {
-  for (const p of [project({ materials: [] }), project({ materialsConfirmedRevision: null, expectedCount: 4 })]) {
-    const h = harness({ projects: [p] }); await h.batch.open('p1'); await h.action('generate'); assert.equal(h.calls.length, 0);
-    if (!h.batch.current().sidebarOpen) await h.action('toggle-results');
-    assert.match(h.markup(), /data-batch-action="generate"[^>]*disabled/);
-  }
+test('empty materials block generation but unconfirmed selected materials can generate', async () => {
+  const empty = harness({ projects: [project({ materials: [], expectedCount: 4 })] }); await empty.batch.open('p1'); await empty.action('generate'); assert.equal(empty.calls.length, 0);
+  assert.match(empty.markup(), /data-batch-action="generate"[^>]*disabled/);
+  const selected = harness({ projects: [project({ materialsConfirmedRevision: null })] }, async (_, payload) => task(payload)); await selected.batch.open('p1'); await selected.action('generate');
+  assert.equal(selected.calls[0].method, 'plan.generate');
 });
 
-test('new material revision invalidates local selection, opens materials and prevents stale confirmation', async () => {
-  const h = harness(); await h.batch.open('p1'); await h.action('toggle-results');
-  h.data.projects[0] = project({ materialsRevision: 2, materialsConfirmedRevision: null, materials: [{ id: 'mat2', name: '面板', selected: true }] }); h.batch.render();
-  assert.match(h.markup(), /面板/); assert.match(h.markup(), /重新确认|确认清单/); await h.action('generate'); assert.equal(h.calls.length, 0);
+test('new material revision refreshes the single current card and invalidates an old document', async () => {
+  const h = harness({ projects: [project({ draftVersionId: 'v1' })], planVersions: [version({ materialsRevision: 1 })] }); await h.batch.open('p1');
+  h.data.projects[0] = project({ draftVersionId: 'v1', materialsRevision: 2, materialsConfirmedRevision: null, materials: [{ id: 'mat2', name: '面板', selected: true }] }); h.batch.render();
+  assert.equal((h.markup().match(/class="material-current-card"/g) || []).length, 1);
+  assert.match(h.markup(), /面板/); assert.match(h.markup(), /素材已变化/); assert.deepEqual([...h.batch.current().materialSelected], ['mat2']);
+  h.input('imageModel', 'image'); await h.action('confirm'); assert.equal(h.calls.length, 0);
 });
 
 test('new document opens in sidebar; task refresh preserves manually selected older version', async () => {
@@ -282,9 +304,9 @@ test('interrupted assistant replies expose escaped partial text only as an unfin
   }
 });
 
-test('document confirmation is disabled while its materials await reconfirmation', async () => {
+test('document handoff is blocked by unsaved material selection without a confirmation gate', async () => {
   const h = harness({ projects: [project({ draftVersionId: 'v1', materialsConfirmedRevision: null })], planVersions: [version({ materialsRevision: 1 })] });
-  await h.batch.open('p1'); h.input('imageModel', 'image'); await h.action('confirm');
+  await h.batch.open('p1'); h.input('imageModel', 'image'); h.batch.input({ dataset: { batchMaterial: 'mat1' }, checked: false }); await h.action('confirm');
   assert.equal(h.calls.length, 0); assert.match(h.markup(), /素材清单已变化/);
 });
 
@@ -345,7 +367,7 @@ test('attached documents allow discussion of generation commands despite dirty m
   const h = harness({}, async (method, payload) => task(payload)); await h.batch.open('p1');
   h.batch.input({ dataset: { batchMaterial: 'mat1' }, checked: false }); h.batch.current().documentIds = ['doc1'];
   h.input('chatPrompt', '生成图片指令文档'); await h.action('send');
-  assert.equal(h.calls[0]?.method, 'project.chat'); assert.deepEqual(h.calls[0].payload.documentIds, ['doc1']);
+  assert.equal(h.calls[0]?.method, 'project.materials.update'); assert.equal(h.calls[1]?.method, 'project.chat'); assert.deepEqual(h.calls[1].payload.documentIds, ['doc1']);
 });
 
 test('uncertain document retry keeps identity until attached documents change', async () => {
@@ -408,13 +430,13 @@ test('plan retry preserves unchanged or explicit document intent and transport r
   }
 });
 
-test('dirty materials block both unchanged plan retries and the full document command before IPC', async () => {
+test('dirty material save failure prevents paid retry and retains editable request', async () => {
   for (const prompt of ['按刚才的选择整理成两项', '请根据以上需求生成可审阅的图片指令文档。']) {
-    const h = harness(planRetryHistory(prompt), async (method, payload) => task(payload)); await h.batch.open('p1');
+    const h = harness(planRetryHistory(prompt), async () => { throw Error('素材版本冲突'); }); await h.batch.open('p1');
     h.batch.input({ dataset: { batchMaterial: 'mat1' }, checked: false }); await h.action('retry-chat', { taskId: 'old-plan' }); await h.action('retry-send');
-    assert.equal(h.calls.length, 0, prompt); assert.equal(h.batch.current().retry.prompt, prompt); assert.match(h.notices.join(' '), /确认.*清单/);
-    await h.action('retry-cancel'); h.input('chatPrompt', '请根据以上需求生成可审阅的图片指令文档。'); await h.action('send');
-    assert.equal(h.calls.length, 0); assert.equal(h.batch.current().chatPrompt, '请根据以上需求生成可审阅的图片指令文档。');
+    assert.deepEqual(h.calls.map(c => c.method), ['project.materials.update']); assert.equal(h.batch.current().retry.prompt, prompt); assert.match(h.notices.join(' '), /素材版本冲突/);
+    await h.action('retry-cancel'); h.input('chatPrompt', '整理成重绘指令'); await h.action('send');
+    assert.equal(h.calls.length, 2); assert.equal(h.calls[1].method, 'project.materials.update'); assert.equal(h.batch.current().chatPrompt, '整理成重绘指令');
   }
 });
 
@@ -434,14 +456,14 @@ test('editing a plan retry into discussion or adding attachments preserves chat 
 
 test('real UI full document request and failed plan retry create applied drafts without entering material discussion', async t => {
   const { setup, candidate } = require('./helpers/batch.cjs');
-  let failNext = false;
-  const f = setup(t, { chat: async () => { if (failNext) { failNext = false; throw Object.assign(Error('HTTP 401 Unauthorized'), { status: 401, uncertain: false }); } return { text: JSON.stringify(candidate()) }; } });
+  let failNext = false, chatCount = 0;
+  const f = setup(t, { chat: async () => { chatCount++; if (failNext) { failNext = false; throw Object.assign(Error('HTTP 401 Unauthorized'), { status: 401, uncertain: false }); } return { text: JSON.stringify(chatCount === 1 ? { reply: '图片指令已整理。', plan: candidate() } : candidate()) }; } });
   const p = f.project();
   f.store().put('projects', { ...p, materials: candidate().items.map(item => ({ id: item.itemId, name: item.name, description: item.scene, selected: true, sourceAssetIds: [] })), materialsRevision: 1, materialsConfirmedRevision: 1 });
   const h = harness(f.invoke('state.get'), (method, payload) => f.invoke(method, payload), { refresh: async data => Object.assign(data, f.invoke('state.get')) });
   await h.batch.open(p.id); h.input('chatPrompt', '请根据以上需求生成可审阅的图片指令文档。'); await h.action('send'); await f.idle();
   let state = f.invoke('state.get'), first = state.tasks[0];
-  assert.equal(first.purpose, 'plan'); assert.equal(first.status, 'succeeded'); assert.equal(state.planVersions.length, 1);
+  assert.equal(first.purpose, 'planning-chat'); assert.equal(first.status, 'succeeded'); assert.equal(state.planVersions.length, 1);
   assert.equal(state.messages.find(m => m.taskId === first.id && m.role === 'assistant').planVersionId, state.projects[0].draftVersionId);
   failNext = true; const original = f.generate(p.id, { autoApply: true, prompt: '按刚才的选择整理成两项' }); await f.idle();
   Object.assign(h.data, f.invoke('state.get')); h.batch.render(); h.input('chatPrompt', '尚未发送的主草稿');
@@ -509,10 +531,10 @@ test('retry uses per-attempt ID across unknown transport, double-click, cancelle
   await h.action('retry-chat',{taskId:'old'}); await h.action('retry-send'); assert.equal(h.calls.length,4); assert.notEqual(h.calls[3].payload.requestId,h.calls[2].payload.requestId);
 });
 
-test('retry missing attachments and dirty material document commands are blocked without dropping IDs', async () => {
+test('retry missing attachments and failed material saves are blocked without dropping IDs', async () => {
   const h=harness(retryHistory()); await h.batch.open('p1'); await h.action('retry-chat',{taskId:'old'}); h.data.assets=[]; await h.action('retry-send'); assert.equal(h.calls.length,0); assert.match(h.notices.join(' '),/图片.*缺失/);
   await h.action('retry-remove-attachment',{assetId:'a1'}); h.data.documents=[]; await h.action('retry-send'); assert.equal(h.calls.length,0); assert.match(h.notices.join(' '),/文档.*(缺失|不可用)/);
-  await h.action('retry-remove-document',{documentId:'doc1'}); h.batch.input({dataset:{batchMaterial:'mat1'},checked:false}); retryInput(h,'prompt','生成图片指令文档'); await h.action('retry-send'); assert.equal(h.calls.length,0); assert.match(h.notices.join(' '),/确认.*清单/);
+  await h.action('retry-remove-document',{documentId:'doc1'}); h.batch.input({dataset:{batchMaterial:'mat1'},checked:false}); retryInput(h,'prompt','生成图片指令文档'); await h.action('retry-send'); assert.equal(h.calls.length,1); assert.equal(h.calls[0].method,'project.materials.update'); assert.equal(h.batch.current().retry.prompt,'生成图片指令文档');
 });
 
 test('retry keyboard shortcuts are IME-safe and project-scoped with main composer preserved', async () => {

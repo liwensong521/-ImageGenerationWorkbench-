@@ -300,7 +300,7 @@ test('saving an edited draft leaves the historical version text unchanged when r
   await h.batch.open('pr'); h.batch.state.tab = 'doc'; h.batch.render();
   h.batch.input({ dataset: { batchField: 'commonRequirements' }, value: '新版本专属要求' }); await batchAction(h, 'save-document');
   h.batch.input({ dataset: { batchField: 'versionId' }, value: 'v1' });
-  assert.doesNotMatch(h.get('batch-content').innerHTML, /新版本专属要求/);
+  assert.doesNotMatch(h.get('batch-content').innerHTML.split('<section class="material-document-panel"')[1], /新版本专属要求/);
   assert.match(h.get('batch-content').innerHTML, /统一风格/);
 });
 

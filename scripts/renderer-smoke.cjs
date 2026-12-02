@@ -181,11 +181,11 @@ async function runRendererSmoke(window, store) {
       "data.assets.push({id:'smoke-shot-one',url:'asset://local/smoke-shot-one',fileName:'游戏首页.png'}, {id:'smoke-shot-two',url:'asset://local/smoke-shot-two',fileName:'背包界面.png'});" +
       "p.materials = [{id:'ui-cover',name:'游戏首页背景',description:'保留清晰的操作区，统一蓝紫色调。',group:'场景',sourceAssetIds:['smoke-shot-one'],selected:true}, {id:'ui-button',name:'开始游戏按钮',description:'圆角主按钮，强调可点击状态。',group:'界面',sourceAssetIds:['smoke-shot-one','smoke-shot-two'],selected:true}];" +
       "p.materialsRevision=1; p.materialsConfirmedRevision=null;" +
-      "data.messages.push({id:'smoke-chat-user',conversationId:p.conversationId,role:'user',content:'请分析这两张截图，整理需要制作的游戏素材。',assetIds:['smoke-shot-one','smoke-shot-two']},{id:'smoke-chat-assistant',conversationId:p.conversationId,role:'assistant',content:'我整理了场景背景和主要界面按钮。请在右侧勾选本次需要制作的素材，确认后即可生成图片指令文档。'});" +
+      "data.messages.push({id:'smoke-chat-user',conversationId:p.conversationId,role:'user',content:'请分析这两张截图，整理需要制作的游戏素材。',assetIds:['smoke-shot-one','smoke-shot-two']},{id:'smoke-chat-assistant',conversationId:p.conversationId,role:'assistant',content:'我整理了场景背景和主要界面按钮。可在下方查看当前素材，直接继续修改或生成图片指令。'});" +
       "batchUI.current().attachments=['smoke-shot-one','smoke-shot-two']; batchUI.current().chatPrompt='背景更柔和，按钮保留明亮的重点色。'; batchUI.render(); })()");
     await paintPreviews();
     await assert("document.querySelectorAll('.chat-composer .chat-attachment').length === 2 && document.querySelectorAll('.message.user .chat-attachment').length === 2", 'multiple thumbnails appear in history and unsent composer');
-    await assert("document.querySelectorAll('.material-row').length === 2 && document.querySelector('[data-batch-action=generate]').disabled && document.querySelector('.chat-results')", 'materials sidebar shows unconfirmed selection and blocks generation');
+    await assert("document.querySelectorAll('.material-row').length === 2 && !document.querySelector('[data-batch-action=generate]').disabled && document.querySelectorAll('.material-current-card').length === 1 && !document.querySelector('[data-batch-action=confirm-materials]')", 'single inline card allows generation without material confirmation');
     await screenshot('chat-discussion');
     await screenshot('chat-materials');
     // Match post-acceptance shape: attachments live in message.assetIds once the composer clears.
@@ -195,7 +195,7 @@ async function runRendererSmoke(window, store) {
     await screenshot('chat-accepted-images');
     window.setSize(900,680);
     await waitFor('innerWidth === 900', 'chat narrow desktop viewport applied');
-    await assert("document.querySelector('.chat-results').getBoundingClientRect().top >= document.querySelector('.chat-main').getBoundingClientRect().bottom - 1", 'narrow chat stacks results below discussion');
+    await assert("document.querySelector('#batch-messages .material-current-card') && document.querySelector('.chat-main').getBoundingClientRect().width <= innerWidth", 'narrow chat retains card in conversation without a side panel');
     await screenshot('chat-discussion-900');
     await click('[data-batch-action="toggle-results"]');
     await assert("!document.querySelector('.chat-results')", 'results sidebar collapses');
@@ -326,16 +326,16 @@ async function runRendererSmoke(window, store) {
   try {
     await evaluate('refresh()'); await evaluate('batchUI.open(' + JSON.stringify(recoveryProject.id) + ')');
     await evaluate('batchUI.click({batchAction:"results-tab",tab:"document"})');
-    await assert('Boolean(document.querySelector(".chat-results [data-batch-action=recover-plan]")) && document.querySelector(".chat-results").textContent.includes("公共要求必须是文本")', 'successful unusable reply exposes errors and local recovery without an existing document');
+    await assert('Boolean(document.querySelector(".material-document-panel [data-batch-action=recover-plan]")) && document.querySelector(".material-document-panel").textContent.includes("公共要求必须是文本")', 'successful unusable reply exposes errors and local recovery without an existing document');
     await assert('document.querySelector("#batch-content").textContent.includes("请确认角色衣服颜色") && !document.querySelector("#batch-content script") && !window.smokeRecoveryExecuted', 'candidate questions are visible escaped text');
     await screenshot('chat-recovery-available');
-    await click('.chat-results [data-batch-action="recover-plan"]');
+    await click('.material-document-panel [data-batch-action="recover-plan"]');
     await waitFor('Boolean(document.querySelector("[data-batch-field=versionId]"))', 'recovery button creates and opens a document through real IPC');
     const recoveredState = await state();
     const recovered = recoveredState.planVersions.find(v => v.projectId === recoveryProject.id);
     if (!recovered || recovered.items.length !== 2 || recovered.items[0].number !== 1 || recovered.commonRequirements !== '暖色宣纸\n透明轮廓' || recovered.questions.length !== 2 || recovered.confirmedAt !== null || recoveredState.tasks.length !== 1) throw Error('Renderer smoke failed: recovered content or no-request invariant');
     checks.push('recovery normalizes only representation and preserves questions without another task');
-    await assert('document.querySelector(".chat-results").textContent.includes("请确认角色衣服颜色") && document.querySelector("[data-batch-action=confirm]").disabled && !document.querySelector("[data-batch-action=recover-plan]") && !window.smokeRecoveryExecuted', 'draft shows pending questions and disables confirmation after local recovery');
+    await assert('document.querySelector(".material-document-panel").textContent.includes("请确认角色衣服颜色") && document.querySelector("[data-batch-action=confirm]").disabled && !document.querySelector("[data-batch-action=recover-plan]") && !window.smokeRecoveryExecuted', 'draft shows pending questions and disables confirmation after local recovery');
     const repeated = await invoke('plan.apply', { projectId: recoveryProject.id, recover: true, taskId: recoveryTask.id });
     if (repeated.id !== recovered.id || (await state()).planVersions.filter(v => v.projectId === recoveryProject.id).length !== 1) throw Error('Renderer smoke failed: duplicate recovery created another version');
     checks.push('repeated recovery reuses the same draft');
@@ -366,8 +366,8 @@ async function runRendererSmoke(window, store) {
   await assert("!document.querySelector('#batch-content script') && document.getElementById('batch-content').textContent.includes('<script>不可执行文本</script>')", 'batch document renders model text safely');
   await evaluate(`(() => { const control = document.querySelector('[data-batch-field="versionId"]'); control.value = ${JSON.stringify(v1.id)}; control.dispatchEvent(new Event('change', {bubbles:true})); })()`);
   await assert("document.querySelector('[data-batch-field=commonRequirements]').readOnly && !document.querySelector('[data-batch-action=export]').disabled", 'old confirmed document is read-only and export remains available');
-  await evaluate('(() => { data.messages.push({id:"smoke-document-artifact",conversationId:' + JSON.stringify(project.conversationId) + ',role:"assistant",content:"图片指令文档已整理。你可以在右侧审阅，也可以随时打开这张文档卡。",planVersionId:' + JSON.stringify(v1.id) + '}); batchUI.render(); })()');
-  await assert("document.querySelector('.chat-artifact') && document.querySelector('.chat-results [data-batch-field=versionId]')", 'document artifact and results share the chat screen');
+  await evaluate('(() => { data.messages.push({id:"smoke-document-artifact",conversationId:' + JSON.stringify(project.conversationId) + ',role:"assistant",content:"图片指令文档已整理。你可以在对话中审阅，也可以随时打开这张文档卡。",planVersionId:' + JSON.stringify(v1.id) + '}); batchUI.render(); })()');
+  await assert("document.querySelector('.chat-artifact') && document.querySelector('.material-document-panel [data-batch-field=versionId]')", 'document artifact and results share the chat screen');
   await screenshot('chat-document');
   await screenshot('batch-document');
   await click('[data-batch-action="tab"][data-tab="plan"]');
