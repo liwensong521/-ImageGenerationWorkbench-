@@ -5,6 +5,15 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { isPublicAddress, validateBaseUrl, createPublicRequester } = require('../core/network.cjs');
 
+function settlesWithinTurn(promise) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      setImmediate(() => reject(Object.assign(new Error('request did not settle'), { code: 'NOT_SETTLED' })));
+    }),
+  ]);
+}
+
 test('blocks loopback, private, metadata, multicast and IPv6 transition addresses', () => {
   const blocked = ['0.0.0.0', '10.0.0.1', '127.0.0.1', '100.64.0.1', '169.254.169.254', '168.63.129.16', '172.16.0.1', '192.168.1.1', '192.0.2.1', '198.18.0.1', '198.51.100.1', '203.0.113.1', '224.0.0.1', '255.255.255.255', '::', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1', '64:ff9b::a00:1', 'fc00::1', 'fe80::1', '2001:db8::1', '2002:7f00:1::', '3fff::1'];
   for (const address of blocked) assert.equal(isPublicAddress(address), false, address);
@@ -102,6 +111,142 @@ test('response body limit and timeout produce safe uncertain errors for POST', a
   await assert.rejects(slowRequest({ url: 'https://api.example.com/v1', method: 'POST', timeoutMs: 10 }), error => error.code === 'REQUEST_TIMEOUT' && error.uncertain && error.safe);
 });
 
+test('idle timeout renews on chunks while the total timeout remains absolute', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let response;
+  let destroyed = 0;
+  const request = createPublicRequester({
+    httpsRequest: (_url, _options, onResponse) => {
+      const req = new EventEmitter();
+      req.destroy = () => { destroyed++; };
+      req.end = () => {
+        response = new EventEmitter();
+        response.statusCode = 200;
+        response.headers = {};
+        response.destroy = () => {};
+        onResponse(response);
+      };
+      return req;
+    },
+  });
+  let settled = false;
+  const pending = request({ url: 'https://8.8.8.8/v1', timeoutMs: 400000, idleTimeoutMs: 180000, onChunk: () => {} })
+    .finally(() => { settled = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  response.emit('data', Buffer.from('one'));
+  t.mock.timers.tick(179999);
+  assert.equal(settled, false);
+  response.emit('data', Buffer.from('two'));
+  t.mock.timers.tick(179999);
+  assert.equal(settled, false);
+  response.emit('data', Buffer.from('three'));
+  response.emit('end');
+  assert.equal((await pending).body.toString(), 'onetwothree');
+  assert.equal(destroyed, 0);
+});
+
+test('idle timeout destroys a request after a quiet response interval', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let destroyed = 0;
+  const request = createPublicRequester({
+    httpsRequest: (_url, _options, onResponse) => {
+      const req = new EventEmitter();
+      req.destroy = () => { destroyed++; };
+      req.end = () => {
+        const response = new EventEmitter();
+        response.statusCode = 200;
+        response.headers = {};
+        response.destroy = () => {};
+        onResponse(response);
+        response.emit('data', Buffer.from('first'));
+      };
+      return req;
+    },
+  });
+  const pending = request({ url: 'https://8.8.8.8/v1', method: 'POST', timeoutMs: 400000, idleTimeoutMs: 180000 });
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(180000);
+  await assert.rejects(settlesWithinTurn(pending), error => error.code === 'REQUEST_TIMEOUT' && error.uncertain);
+  assert.equal(destroyed, 1);
+});
+
+test('total timeout is not renewed by continued response data', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let response;
+  let destroyed = 0;
+  const request = createPublicRequester({
+    httpsRequest: (_url, _options, onResponse) => {
+      const req = new EventEmitter();
+      req.destroy = () => { destroyed++; };
+      req.end = () => {
+        response = new EventEmitter();
+        response.statusCode = 200;
+        response.headers = {};
+        response.destroy = () => {};
+        onResponse(response);
+      };
+      return req;
+    },
+  });
+  const pending = request({ url: 'https://8.8.8.8/v1', method: 'POST', timeoutMs: 300000, idleTimeoutMs: 200000, onChunk: () => {} });
+  await new Promise(resolve => setImmediate(resolve));
+  for (let index = 0; index < 3; index++) {
+    t.mock.timers.tick(100000);
+    response.emit('data', Buffer.from('x'));
+  }
+  await assert.rejects(settlesWithinTurn(pending), error => error.code === 'REQUEST_TIMEOUT' && error.uncertain);
+  assert.equal(destroyed, 1);
+});
+
+test('abort clears request timers and destroys the request once', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let destroyed = 0;
+  let response;
+  const controller = new AbortController();
+  const request = createPublicRequester({
+    httpsRequest: (_url, _options, onResponse) => {
+      const req = new EventEmitter();
+      req.destroy = () => { destroyed++; };
+      req.end = () => {
+        response = new EventEmitter();
+        response.statusCode = 200;
+        response.headers = {};
+        response.destroy = () => {};
+        onResponse(response);
+      };
+      return req;
+    },
+  });
+  const pending = request({ url: 'https://8.8.8.8/v1', method: 'POST', timeoutMs: 300000, idleTimeoutMs: 180000, signal: controller.signal });
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  await assert.rejects(pending, error => error.code === 'REQUEST_CANCELLED' && error.uncertain);
+  t.mock.timers.tick(400000);
+  assert.equal(destroyed, 1);
+});
+
+test('application protocol completion resolves without waiting for HTTP end', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let destroyed = 0;
+  const request = createPublicRequester({
+    httpsRequest: (_url, _options, onResponse) => {
+      const req = new EventEmitter();
+      req.destroy = () => { destroyed++; };
+      req.end = () => {
+        const response = new EventEmitter();
+        response.statusCode = 200;
+        response.headers = {};
+        response.destroy = () => {};
+        onResponse(response);
+        response.emit('data', Buffer.from('done'));
+      };
+      return req;
+    },
+  });
+  const result = await settlesWithinTurn(request({ url: 'https://8.8.8.8/v1', onChunk: () => true }));
+  assert.equal(result.body.toString(), 'done');
+  assert.equal(destroyed, 1);
+});
 test('raw DNS errors never include untrusted upstream diagnostics', async () => {
   const request = createPublicRequester({ lookup: async () => { throw new Error('sensitive-value'); } });
   await assert.rejects(request({ url: 'https://api.example.com/v1' }), error => error.code === 'DNS_ERROR' && !error.message.includes('sensitive-value') && !error.uncertain);

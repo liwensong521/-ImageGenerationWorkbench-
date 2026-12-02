@@ -4,13 +4,17 @@
 // stay behind the small preload API; no provider request originates in this page.
 const $ = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
-const data = { providers: [], models: [], conversations: [], messages: [], tasks: [], assets: [], settings: {} };
+const data = { providers: [], models: [], conversations: [], messages: [], tasks: [], assets: [], documents: [], projects: [], planVersions: [], batchRuns: [], batchOutputs: [], settings: {} };
 const ui = { view: 'studio', mode: 'chat', conversationId: null, modelId: '', requireModelSelection: false, referenceAssetIds: [], submitting: false, requestId: null, requestPayload: null, acceptedTasks: new Map(), submissionNotice: '', selectedAssetIds: new Set(), cancellingTaskIds: new Set(), dataOperation: '', dataOperationStatus: '', dataEpoch: 0, streams: new Map(), refreshPending: false };
 let toastTimer;
 let confirmResolve;
 let refreshing = null;
 
-const api = (method, payload = {}) => window.workbench.invoke(method, payload);
+const api = async (method, payload = {}) => {
+  const result = await window.workbench.invoke(method, payload, { envelope: true });
+  if (!result.ok) throw Object.assign(new Error(result.error), result.code === 'PROJECT_CONTEXT_LIMIT' ? { code: result.code } : {});
+  return result.data;
+};
 const byId = (collection, id) => data[collection].find((item) => item.id === id);
 const sortRecent = (collection) => [...collection].sort((a, b) => String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt)));
 const enabledModels = (kind = ui.mode) => data.models.filter((model) => model.kind === kind && model.enabled && byId('providers', model.providerId)?.enabled);
@@ -49,13 +53,15 @@ function finishConfirm(result) {
 
 function showView(view) {
   ui.view = view;
-  const mapping = { studio: 'studio-view', providers: 'providers-view', history: 'history-view', gallery: 'gallery-view', favorites: 'gallery-view', settings: 'settings-view' };
+  const mapping = { studio: 'studio-view', providers: 'providers-view', history: 'history-view', gallery: 'gallery-view', batch: 'batch-view', favorites: 'gallery-view', settings: 'settings-view' };
   Object.values(mapping).forEach((id) => { $(id).hidden = id !== mapping[view]; });
   document.querySelectorAll('.nav-item[data-view]').forEach((button) => button.classList.toggle('active', button.dataset.view === view));
-  $('page-title').textContent = { studio: '创作工作台', providers: '模型与供应商', history: '全部历史', gallery: '我的图片', favorites: '我的收藏', settings: '通用设置' }[view];
+  $('page-title').textContent = { studio: '创作工作台', providers: '模型与供应商', history: '全部历史', gallery: '我的图片', batch: '批量创作', favorites: '我的收藏', settings: '通用设置' }[view];
   if (['gallery', 'favorites'].includes(view)) renderGallery();
   if (view === 'history') renderHistory();
   if (view === 'providers') renderProviders();
+  $('new-work-button').textContent = view === 'batch' ? '＋ 新建创作项目' : '＋ 新建对话';
+  if (view === 'batch') batchUI.render();
 }
 
 async function refresh() {
@@ -66,8 +72,9 @@ async function refresh() {
       const epoch = ui.dataEpoch;
       const next = await api('state.get');
       if (epoch !== ui.dataEpoch) { ui.refreshPending = true; continue; }
-      for (const key of ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets']) data[key] = Array.isArray(next[key]) ? [...next[key]] : [];
+      for (const key of ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets', 'documents', 'projects', 'planVersions', 'batchRuns', 'batchOutputs']) data[key] = Array.isArray(next[key]) ? [...next[key]] : [];
       data.settings = next.settings || {};
+      batchUI.reconcile();
       // A state event may have started before task.submit returned. Keep each
       // accepted task until a snapshot actually contains it, even across failure.
       for (const [id, task] of ui.acceptedTasks) {
@@ -85,6 +92,7 @@ async function refresh() {
 }
 
 function renderAll() {
+  batchUI.render();
   renderRecent();
   renderComposer();
   renderMessages();
@@ -108,7 +116,7 @@ function renderDataOperations() {
 }
 
 function renderRecent() {
-  const conversations = sortRecent(data.conversations).slice(0, 20);
+  const conversations = sortRecent(data.conversations.filter(c => !c.projectId)).slice(0, 20);
   $('recent-conversations').innerHTML = conversations.map((conversation) => `<button type="button" class="recent-item ${conversation.id === ui.conversationId ? 'active' : ''}" data-conversation="${escapeHtml(conversation.id)}" title="${escapeHtml(conversation.title)}">${escapeHtml(conversation.title || '新的对话')}</button>`).join('') || '<p class="sidebar-empty">你的灵感将在这里留存</p>';
 }
 
@@ -228,12 +236,14 @@ function assetCard(asset, selectable = false) {
 }
 
 function renderTask(task, message) {
+  const project = data.projects.find(p => p.id === (task.projectId || task.snapshot?.projectId));
+  const trace = project ? `<p class="task-project"><button type="button" class="text-button" data-batch-project="${escapeHtml(project.id)}">${escapeHtml(project.name)}</button> · 条目 ${escapeHtml(task.itemId || task.snapshot?.itemId || '策划')} · 文档 v${escapeHtml(task.planVersion || task.snapshot?.planVersion || data.planVersions.find(v => v.id === task.planVersionId)?.version || '—')}</p>` : '';
   const snapshot = task.snapshot || {};
   const [status, statusClass] = taskStatus(task);
   const text = ui.streams.has(task.id) ? ui.streams.get(task.id) : message?.content || '';
   const assets = data.assets.filter((asset) => asset.taskId === task.id && asset.kind === 'generated');
   const details = { '供应商': snapshot.providerName, '模型': snapshot.modelName, '实际模型 ID': snapshot.modelId, '类型': snapshot.kind === 'image' ? '图片生成' : '文字对话', '提示词': snapshot.prompt, '参数': snapshot.params, '参考图': snapshot.referenceAssetIds?.length || 0, '创建时间': task.createdAt };
-  return `<div class="task-card" data-task-card="${escapeHtml(task.id)}"><div class="task-meta"><span>${escapeHtml(snapshot.modelName || '模型')}</span><span>·</span><span>${escapeHtml(snapshot.providerName || '供应商')}</span><span class="status ${statusClass}">${isActive(task) ? '<span class="spinner"></span>' : ''}${status}</span></div>${text ? `<div class="task-response" data-task-response="${escapeHtml(task.id)}">${escapeHtml(text)}</div>` : `<div class="task-response" data-task-response="${escapeHtml(task.id)}"></div>`}${isActive(task) && !text ? '<p class="pending-text">请求正在处理中，请稍候。关闭应用不会自动重新提交。</p>' : ''}${assets.length ? `<div class="task-image-grid ${assets.length === 1 ? 'single' : ''}">${assets.map((asset) => assetCard(asset)).join('')}</div>` : ''}${task.error ? `<div class="task-error">${escapeHtml(task.error)}</div>` : ''}${task.status === 'uncertain' ? '<div class="task-error">请求可能已经在供应商处执行并计费，请先核对供应商记录。应用不会自动重试。</div>' : ''}${renderUsage(task.usage)}<div class="task-actions">${isActive(task) ? `<button type="button" class="text-button danger" data-cancel-task="${escapeHtml(task.id)}" ${task.cancelRequested || ui.cancellingTaskIds.has(task.id) ? 'disabled' : ''}>${task.cancelRequested || ui.cancellingTaskIds.has(task.id) ? '正在取消…' : task.status === 'queued' ? '取消排队' : '取消等待'}</button>` : ''}<button type="button" class="text-button" data-copy-prompt="${escapeHtml(task.id)}">复制提示词</button>${!isActive(task) ? `<button type="button" class="text-button" data-reuse-task="${escapeHtml(task.id)}">${task.status === 'uncertain' ? '查看并复用参数' : '复用参数'}</button>` : ''}${text ? `<button type="button" class="text-button" data-copy-response="${escapeHtml(task.id)}">复制回复</button>` : ''}</div><details class="task-details"><summary>查看请求快照</summary><pre>${escapeHtml(JSON.stringify(details, null, 2))}</pre></details></div>`;
+  return `<div class="task-card" data-task-card="${escapeHtml(task.id)}">${trace}<div class="task-meta"><span>${escapeHtml(snapshot.modelName || '模型')}</span><span>·</span><span>${escapeHtml(snapshot.providerName || '供应商')}</span><span class="status ${statusClass}">${isActive(task) ? '<span class="spinner"></span>' : ''}${status}</span></div>${text ? `<div class="task-response" data-task-response="${escapeHtml(task.id)}">${escapeHtml(text)}</div>` : `<div class="task-response" data-task-response="${escapeHtml(task.id)}"></div>`}${isActive(task) && !text ? '<p class="pending-text">请求正在处理中，请稍候。关闭应用不会自动重新提交。</p>' : ''}${assets.length ? `<div class="task-image-grid ${assets.length === 1 ? 'single' : ''}">${assets.map((asset) => assetCard(asset)).join('')}</div>` : ''}${task.error ? `<div class="task-error">${escapeHtml(task.error)}</div>` : ''}${task.status === 'uncertain' ? '<div class="task-error">请求可能已经在供应商处执行并计费，请先核对供应商记录。应用不会自动重试。</div>' : ''}${renderUsage(task.usage)}<div class="task-actions">${isActive(task) ? `<button type="button" class="text-button danger" data-cancel-task="${escapeHtml(task.id)}" ${task.cancelRequested || ui.cancellingTaskIds.has(task.id) ? 'disabled' : ''}>${task.cancelRequested || ui.cancellingTaskIds.has(task.id) ? '正在取消…' : task.status === 'queued' ? '取消排队' : '取消等待'}</button>` : ''}<button type="button" class="text-button" data-copy-prompt="${escapeHtml(task.id)}">复制提示词</button>${!isActive(task) && task.purpose !== 'batch' ? `<button type="button" class="text-button" data-reuse-task="${escapeHtml(task.id)}">${task.status === 'uncertain' ? '查看并复用参数' : '复用参数'}</button>` : ''}${text ? `<button type="button" class="text-button" data-copy-response="${escapeHtml(task.id)}">复制回复</button>` : ''}</div><details class="task-details"><summary>查看请求快照</summary><pre>${escapeHtml(JSON.stringify(details, null, 2))}</pre></details></div>`;
 }
 
 function renderMessages(forceBottom = false) {
@@ -244,7 +254,9 @@ function renderMessages(forceBottom = false) {
   const conversation = byId('conversations', ui.conversationId);
   $('conversation-title').textContent = conversation?.title || '新的灵感，从这里开始';
   $('delete-conversation').hidden = !conversation;
-  $('delete-conversation').disabled = Boolean(activeTask());
+  $('delete-conversation').disabled = Boolean(activeTask()) || Boolean(conversation?.projectId);
+  $('source-project-button').hidden = !conversation || Boolean(conversation.projectId);
+  $('delete-conversation').title = conversation?.projectId ? '项目对话请返回项目，使用“删除项目”' : '';
   const messages = data.messages.filter((message) => message.conversationId === ui.conversationId).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
   $('welcome').hidden = messages.length > 0;
   $('messages').innerHTML = messages.map((message) => {
@@ -296,18 +308,23 @@ function renderHistory() {
   $('history-usage').innerHTML = renderUsage(totals) + `<span class="muted">${reported} / ${data.tasks.length} 次请求提供用量，缺失项不计入汇总。</span>`;
   $('history-list').innerHTML = conversations.map((conversation) => {
     const tasks = data.tasks.filter((task) => task.conversationId === conversation.id);
-    return `<article class="history-card"><button type="button" class="history-card-main" data-conversation="${escapeHtml(conversation.id)}"><h2>${escapeHtml(conversation.title || '新的对话')}</h2><p>${escapeHtml(formatTime(conversation.updatedAt || conversation.createdAt))} · ${tasks.length} 次请求${tasks.some(isActive) ? ' · 任务处理中' : ''}</p></button><button type="button" class="text-button danger" data-delete-conversation="${escapeHtml(conversation.id)}" ${tasks.some(isActive) ? 'disabled' : ''}>删除</button></article>`;
+    const project = data.projects.find(p => p.conversationId === conversation.id);
+    return `<article class="history-card"><button type="button" class="history-card-main" data-conversation="${escapeHtml(conversation.id)}"><h2>${escapeHtml(conversation.title || '新的对话')}</h2><p>${escapeHtml(formatTime(conversation.updatedAt || conversation.createdAt))} · ${tasks.length} 次请求${tasks.some(isActive) ? ' · 任务处理中' : ''}</p></button><button type="button" class="text-button danger" data-delete-conversation="${escapeHtml(conversation.id)}" ${tasks.some(isActive) || project ? 'disabled' : ''}>${project ? '请在项目中删除' : '删除'}</button>${project ? `<button type="button" class="text-button" data-batch-project="${escapeHtml(project.id)}">返回项目</button>` : ''}</article>`;
   }).join('') || (data.conversations.length && query ? '<div class="empty-state"><h2>没有匹配的对话</h2><p>试试标题、正文、回复、模型或供应商关键词。</p></div>' : '<div class="empty-state"><h2>这里还没有对话</h2><p>从一条消息开始，创作过程会自动保存。</p></div>');
 }
 
 function galleryAssets() {
   const query = $('gallery-search').value.trim().toLocaleLowerCase();
   const kind = $('gallery-kind').value || 'generated';
-  return sortRecent(data.assets.filter((asset) => (ui.view !== 'favorites' || asset.favorite) && (kind === 'all' || asset.kind === kind) && [asset.fileName, asset.snapshot?.prompt, byId('tasks', asset.taskId)?.snapshot?.prompt].some((value) => String(value || '').toLocaleLowerCase().includes(query))));
+  return sortRecent(data.assets.filter((asset) => (!ui.galleryProjectId || (asset.projectId || byId('tasks', asset.taskId)?.projectId || asset.snapshot?.projectId) === ui.galleryProjectId) && (ui.view !== 'favorites' || asset.favorite) && (kind === 'all' || asset.kind === kind) && [asset.fileName, asset.snapshot?.prompt, byId('tasks', asset.taskId)?.snapshot?.prompt].some((value) => String(value || '').toLocaleLowerCase().includes(query))));
 }
 
 function renderGallery() {
   const favorites = ui.view === 'favorites';
+  $('gallery-project').innerHTML = '<option value="">全部项目与普通图片</option>' + data.projects.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('');
+  $('gallery-project').value = ui.galleryProjectId || '';
+  $('gallery-project-back').hidden = !ui.galleryProjectId;
+  $('gallery-project-back').dataset.batchProject = ui.galleryProjectId || '';
   $('gallery-title').textContent = favorites ? '我的收藏' : '我的图片';
   const assets = galleryAssets();
   $('gallery-selection-count').textContent = `已选 ${ui.selectedAssetIds.size} 张`;
@@ -334,6 +351,8 @@ async function newConversation(mode) {
 }
 
 async function openConversation(id) {
+  const project = data.projects.find(p => p.conversationId === id);
+  if (project) { await batchUI.open(project.id); return; }
   if (id !== ui.conversationId && ($('prompt').value.trim() || ui.referenceAssetIds.length)) {
     if (!await confirmAction('切换对话？', '当前输入框中还有未发送的内容。切换对话会清空这些草稿。', '切换对话')) return;
     $('prompt').value = '';
@@ -423,10 +442,11 @@ function modelEditor(providerId, id) {
   const model = id ? byId('models', id) : null;
   const provider = byId('providers', providerId || model?.providerId);
   if (!provider) return;
-  openEditor(model ? '编辑模型' : '手动添加模型', `<form id="model-form" class="modal-form"><p class="field-help">供应商：${escapeHtml(provider.name)}。实际模型 ID 请按供应商提供的名称填写。</p><label class="form-field"><span>显示名称</span><input name="name" required maxlength="80" value="${escapeHtml(model?.name || '')}" placeholder="例如：我的创作模型"></label><label class="form-field"><span>实际模型 ID</span><input name="modelId" required maxlength="200" value="${escapeHtml(model?.modelId || '')}" placeholder="填写供应商的 model 参数" autocomplete="off" spellcheck="false"></label><label class="form-field"><span>请求类型</span><select name="kind" id="model-kind"><option value="chat" ${model?.kind !== 'image' ? 'selected' : ''}>文字对话 · Chat Completions</option><option value="image" ${model?.kind === 'image' ? 'selected' : ''}>图片生成 · Images</option></select></label><div id="model-image-options" ${model?.kind === 'image' ? '' : 'hidden'}><label class="form-field"><span>支持的图片尺寸</span><input name="sizes" value="${escapeHtml((model?.sizes?.length ? model.sizes : ['1024x1024', '1536x1024', '1024x1536']).join(', '))}" placeholder="1024x1024, 1536x1024, 1024x1536"><small class="field-help">使用英文逗号分隔；请只填写当前模型支持的尺寸。可填写 auto。</small></label><label class="form-field"><span>支持的画质（可留空）</span><input name="qualities" value="${escapeHtml((model?.qualities || []).join(', '))}" placeholder="auto, low, medium, high, standard, hd"><small class="field-help">只填写供应商明确支持的值，以英文逗号分隔。留空兼容旧模型，不向上游发送 quality。</small></label><label class="form-field"><span>单次最多生成张数</span><input name="maxImages" type="number" min="1" max="10" value="${Number(model?.maxImages) || 1}"></label></div><label class="checkbox-field" id="model-stream-option" ${model?.kind === 'image' ? 'hidden' : ''}><input name="stream" type="checkbox" ${model?.stream === false ? '' : 'checked'}>支持流式文字回复</label><div id="model-stream-usage-option" ${model?.kind === 'image' ? 'hidden' : ''}><label class="checkbox-field"><input name="streamUsage" type="checkbox" ${model?.streamUsage ? 'checked' : ''}>请求流式 token 用量</label><small class="field-help">仅对支持 stream_options.include_usage 的对话接口开启；未返回的用量显示“未提供”，不估算费用。</small></div><div id="model-reference-option" ${model?.kind === 'image' ? '' : 'hidden'}><label class="checkbox-field"><input name="referenceImages" type="checkbox" ${model?.referenceImages ? 'checked' : ''}>支持参考图输入</label><small class="field-help">仅对已确认支持图片编辑接口的模型启用参考图。</small></div><label class="checkbox-field"><input name="enabled" type="checkbox" ${model?.enabled === false ? '' : 'checked'}>启用该模型</label><div id="form-error" class="form-error" hidden></div><div class="modal-footer"><button type="button" class="button" data-action="close-editor">取消</button><button type="submit" class="button primary">保存模型</button></div></form>`);
+  openEditor(model ? '编辑模型' : '手动添加模型', `<form id="model-form" class="modal-form"><p class="field-help">供应商：${escapeHtml(provider.name)}。实际模型 ID 请按供应商提供的名称填写。</p><label class="form-field"><span>显示名称</span><input name="name" required maxlength="80" value="${escapeHtml(model?.name || '')}" placeholder="例如：我的创作模型"></label><label class="form-field"><span>实际模型 ID</span><input name="modelId" required maxlength="200" value="${escapeHtml(model?.modelId || '')}" placeholder="填写供应商的 model 参数" autocomplete="off" spellcheck="false"></label><label class="form-field"><span>请求类型</span><select name="kind" id="model-kind"><option value="chat" ${model?.kind !== 'image' ? 'selected' : ''}>文字对话 · Chat Completions</option><option value="image" ${model?.kind === 'image' ? 'selected' : ''}>图片生成 · Images</option></select></label><div id="model-image-options" ${model?.kind === 'image' ? '' : 'hidden'}><label class="form-field"><span>支持的图片尺寸</span><input name="sizes" value="${escapeHtml((model?.sizes?.length ? model.sizes : ['1024x1024', '1536x1024', '1024x1536']).join(', '))}" placeholder="1024x1024, 1536x1024, 1024x1536"><small class="field-help">使用英文逗号分隔；请只填写当前模型支持的尺寸。可填写 auto。</small></label><label class="form-field"><span>支持的画质（可留空）</span><input name="qualities" value="${escapeHtml((model?.qualities || []).join(', '))}" placeholder="auto, low, medium, high, standard, hd"><small class="field-help">只填写供应商明确支持的值，以英文逗号分隔。留空兼容旧模型，不向上游发送 quality。</small></label><label class="form-field"><span>单次最多生成张数</span><input name="maxImages" type="number" min="1" max="10" value="${Number(model?.maxImages) || 1}"></label></div><label class="checkbox-field" id="model-vision-option" ${model?.kind === 'image' ? 'hidden' : ''}><input name="vision" type="checkbox" ${model?.vision ? 'checked' : ''}>支持图片理解（用于截图分析；请按供应商能力开启）</label><label class="checkbox-field" id="model-stream-option" ${model?.kind === 'image' ? 'hidden' : ''}><input name="stream" type="checkbox" ${model?.stream === false ? '' : 'checked'}>支持流式文字回复</label><div id="model-stream-usage-option" ${model?.kind === 'image' ? 'hidden' : ''}><label class="checkbox-field"><input name="streamUsage" type="checkbox" ${model?.streamUsage ? 'checked' : ''}>请求流式 token 用量</label><small class="field-help">仅对支持 stream_options.include_usage 的对话接口开启；未返回的用量显示“未提供”，不估算费用。</small></div><div id="model-reference-option" ${model?.kind === 'image' ? '' : 'hidden'}><label class="checkbox-field"><input name="referenceImages" type="checkbox" ${model?.referenceImages ? 'checked' : ''}>支持参考图输入</label><small class="field-help">仅对已确认支持图片编辑接口的模型启用参考图。</small></div><label class="checkbox-field"><input name="enabled" type="checkbox" ${model?.enabled === false ? '' : 'checked'}>启用该模型</label><div id="form-error" class="form-error" hidden></div><div class="modal-footer"><button type="button" class="button" data-action="close-editor">取消</button><button type="submit" class="button primary">保存模型</button></div></form>`);
   $('model-kind').addEventListener('change', () => {
     const image = $('model-kind').value === 'image';
     $('model-image-options').hidden = !image;
+    $('model-vision-option').hidden = image;
     $('model-stream-option').hidden = image;
     $('model-stream-usage-option').hidden = image;
     $('model-reference-option').hidden = !image;
@@ -436,7 +456,7 @@ function modelEditor(providerId, id) {
     const form = event.currentTarget;
     const values = new FormData(form);
     const kind = values.get('kind');
-    const payload = { ...(model ? { id: model.id } : {}), providerId: provider.id, name: values.get('name').trim(), modelId: values.get('modelId').trim(), kind, stream: kind === 'chat' && values.has('stream'), streamUsage: kind === 'chat' && values.has('streamUsage'), qualities: kind === 'image' ? values.get('qualities').split(/[,，\n]/).map((quality) => quality.trim()).filter(Boolean) : [], referenceImages: kind === 'image' && values.has('referenceImages'), sizes: kind === 'image' ? values.get('sizes').split(/[,，\n]/).map((size) => size.trim()).filter(Boolean) : [], maxImages: kind === 'image' ? Number(values.get('maxImages')) : 1, enabled: values.has('enabled') };
+    const payload = { ...(model ? { id: model.id } : {}), providerId: provider.id, name: values.get('name').trim(), modelId: values.get('modelId').trim(), kind, vision: kind === 'chat' && values.has('vision'), stream: kind === 'chat' && values.has('stream'), streamUsage: kind === 'chat' && values.has('streamUsage'), qualities: kind === 'image' ? values.get('qualities').split(/[,，\n]/).map((quality) => quality.trim()).filter(Boolean) : [], referenceImages: kind === 'image' && values.has('referenceImages'), sizes: kind === 'image' ? values.get('sizes').split(/[,，\n]/).map((size) => size.trim()).filter(Boolean) : [], maxImages: kind === 'image' ? Number(values.get('maxImages')) : 1, enabled: values.has('enabled') };
     await saveForm(form, 'model.save', payload, '模型已保存。');
   });
 }
@@ -462,6 +482,7 @@ async function saveForm(form, method, payload, message) {
 }
 
 async function deleteConversation(id) {
+  if (data.projects.some(p => p.conversationId === id) || byId('conversations', id)?.projectId) { toast('请返回项目后点击“删除项目”；已保存的图片仍会保留。'); return; }
   if (!id) return;
   if (data.tasks.some((task) => task.conversationId === id && isActive(task))) { toast('请等待当前任务结束后再删除对话。'); return; }
   if (!await confirmAction('删除这段对话？', '该对话及其任务记录将被删除，已保存的图片仍保留在“我的图片”中。此操作无法撤销。', '删除对话')) return;
@@ -547,7 +568,9 @@ async function runDataOperation(operation) {
     if (restored) {
       // Invalidate snapshots that were already in flight before restoration.
       ui.dataEpoch++;
-      for (const key of ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets']) data[key] = [];
+      batchUI.reset();
+      ui.galleryProjectId = '';
+      for (const key of ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets', 'documents', 'projects', 'planVersions', 'batchRuns', 'batchOutputs']) data[key] = [];
       data.settings = {};
       ui.conversationId = null;
       ui.modelId = '';
@@ -595,6 +618,7 @@ async function handleClick(event) {
   try {
     if ((ui.dataOperation || data.settings.maintenance) && !d.view && !['close-editor', 'close-image', 'refresh'].includes(d.action)) return;
     if (ui.submitting && (d.mode || d.conversation || d.prompt || d.removeReference || d.reuseTask || d.openTask || ['new-conversation', 'new-image', 'import-reference'].includes(d.action))) return;
+    if (d.batchAction || d.batchProject) { await batchUI.click(d); return; }
     if (d.view) { showView(d.view); return; }
     if (d.mode) { await setMode(d.mode); return; }
     if (d.conversation) { await openConversation(d.conversation); return; }
@@ -649,7 +673,8 @@ async function handleClick(event) {
     if (d.copyResponse) { await copyText(ui.streams.get(d.copyResponse) || data.messages.find((message) => message.taskId === d.copyResponse && message.role === 'assistant')?.content); return; }
     if (d.reuseTask) { await reuseTask(d.reuseTask); return; }
     switch (d.action) {
-      case 'new-conversation': await newConversation(); break;
+      case 'new-conversation': if (ui.view === 'batch') await batchUI.create(); else await newConversation(); break;
+      case 'source-project': await batchUI.create(ui.conversationId); break;
       case 'new-image': await newConversation('image'); break;
       case 'open-providers': showView('providers'); break;
       case 'add-provider': providerEditor(); break;
@@ -699,8 +724,8 @@ function receiveEvent(event) {
     ui.streams.set(event.taskId, event.text);
     const response = [...document.querySelectorAll('[data-task-response]')].find((element) => element.dataset.taskResponse === event.taskId);
     if (response) {
-      const scroller = $('message-scroll');
-      const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 90;
+      const scroller = response.closest?.('#batch-messages, #message-scroll') || $('message-scroll');
+      const atBottom = scroller.clientHeight > 0 && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 90;
       response.textContent = event.text;
       response.parentElement.querySelector('.pending-text')?.remove();
       if (atBottom) scroller.scrollTop = scroller.scrollHeight;
@@ -708,7 +733,12 @@ function receiveEvent(event) {
   }
 }
 
+const batchUI = createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml, toast, confirmAction, renderTask, safeAssetUrl, formatTime });
 document.addEventListener('click', handleClick);
+document.addEventListener('input', event => { if (event.target.dataset && Object.keys(event.target.dataset).some(k => k.startsWith('batch'))) batchUI.input(event.target); });
+document.addEventListener('change', event => { if (event.target.tagName === 'SELECT' && event.target.dataset && Object.keys(event.target.dataset).some(k => k.startsWith('batch'))) batchUI.input(event.target); });
+document.addEventListener('keydown', event => { if (event.target.dataset?.batchField === 'chatPrompt' && event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); batchUI.click({ batchAction: 'send' }); } });
+$('gallery-project').addEventListener('change', event => { ui.galleryProjectId = event.target.value; renderGallery(); });
 $('composer-form').addEventListener('submit', submitTask);
 $('model-select').addEventListener('change', (event) => selectModel(event.target.value).catch((error) => toast(error.message)));
 $('prompt').addEventListener('input', () => { ui.requestId = null; renderComposer(); });

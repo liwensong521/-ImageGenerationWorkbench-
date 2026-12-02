@@ -2,7 +2,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 
-const TABLES = new Set(['providers', 'models', 'conversations', 'messages', 'tasks', 'assets']);
+const TABLES = new Set(['providers', 'models', 'conversations', 'messages', 'tasks', 'assets', 'projects', 'planVersions', 'batchRuns', 'batchOutputs', 'documents']);
+// Backups written before batch creation omit these tables; they restore as empty.
+const OPTIONAL_SNAPSHOT_TABLES = new Set(['projects', 'planVersions', 'batchRuns', 'batchOutputs', 'documents']);
+const LEGACY_TABLES = [...TABLES].filter(table => !OPTIONAL_SNAPSHOT_TABLES.has(table));
+const VERSION = 3;
 const ID = /^[a-zA-Z0-9_-]{1,128}$/;
 const SECRET_FIELDS = new Set(['apiKey', 'api_key', 'authorization', 'password', 'secretKey']);
 
@@ -22,14 +26,15 @@ function createStore({ directory }) {
   const db = new DatabaseSync(path.join(directory, 'workbench.sqlite'));
   db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
   const version = db.prepare('PRAGMA user_version').get().user_version;
-  if (version > 1) {
+  if (version > VERSION) {
     db.close();
     throw new Error('此数据目录由较新版本创建，请更新应用后重试。');
   }
   db.exec('BEGIN IMMEDIATE');
   try {
+    // CREATE IF NOT EXISTS upgrades user_version 0 and 1 databases in place without touching existing rows.
     for (const table of TABLES) db.exec(`CREATE TABLE IF NOT EXISTS ${table} (id TEXT PRIMARY KEY, data TEXT NOT NULL CHECK (json_valid(data)))`);
-    db.exec('CREATE TABLE IF NOT EXISTS settings (id TEXT PRIMARY KEY, data TEXT NOT NULL CHECK (json_valid(data))); PRAGMA user_version=1; COMMIT');
+    db.exec(`CREATE TABLE IF NOT EXISTS settings (id TEXT PRIMARY KEY, data TEXT NOT NULL CHECK (json_valid(data))); PRAGMA user_version=${VERSION}; COMMIT`);
   } catch (error) {
     db.exec('ROLLBACK');
     db.close();
@@ -100,13 +105,17 @@ function createStore({ directory }) {
       };
     },
     replaceData(snapshot) {
+      // Every legacy table must be present; the batch tables may be absent from an older
+      // backup. Unknown tables are rejected so a newer backup never silently loses data.
       if (!snapshot || typeof snapshot !== 'object' || !snapshot.tables || !Array.isArray(snapshot.settings)
-        || Object.keys(snapshot.tables).length !== TABLES.size || Object.keys(snapshot.tables).some(table => !TABLES.has(table))) {
+          || Object.keys(snapshot.tables).some(table => !TABLES.has(table))
+          || LEGACY_TABLES.some(table => !Object.hasOwn(snapshot.tables, table))) {
         throw new Error('备份数据库结构无效。');
       }
       const prepared = [];
       for (const table of [...TABLES, 'settings']) {
-        const rows = table === 'settings' ? snapshot.settings : snapshot.tables[table];
+        const rows = table === 'settings' ? snapshot.settings
+          : OPTIONAL_SNAPSHOT_TABLES.has(table) && !Object.hasOwn(snapshot.tables, table) ? [] : snapshot.tables[table];
         if (!Array.isArray(rows)) throw new Error('备份数据表无效。');
         const seen = new Set();
         for (const row of rows) {

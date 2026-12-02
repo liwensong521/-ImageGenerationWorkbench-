@@ -7,6 +7,8 @@ const { createVault } = require('../core/vault.cjs');
 const { createOpenAIAdapter } = require('../core/openai.cjs');
 const { createService } = require('../core/service.cjs');
 const { createBackup, restoreBackup } = require('../core/backup.cjs');
+const { createNativeOutput } = require('./native-output.cjs');
+const { createDocumentImporter } = require('./native-documents.cjs');
 const { exportAssets } = require('../core/export.cjs');
 const { randomUUID } = require('node:crypto');
 const outputDirectory = (parent, prefix) => path.join(parent, `${prefix}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`);
@@ -36,7 +38,10 @@ function resolveAsset(assetId) {
 }
 
 function createNative() {
+  const output = createNativeOutput({ store, dialog, shell, getWindow: () => window });
   return {
+    ...output,
+    ...createDocumentImporter({ dialog, getWindow: () => window }),
     async validateImage(bytes) {
       try {
         if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') {
@@ -57,16 +62,19 @@ function createNative() {
         return size.width > 0 && size.height > 0 && size.width * size.height <= 40000000;
       } catch { return false; }
     },
-    async importImages() {
-      const result = await dialog.showOpenDialog(window, { title: '选择参考图片（最多 4 张）', properties: ['openFile', 'multiSelections'], filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] });
+    async importImages({ limit = 4, purpose } = {}) {
+      const result = await dialog.showOpenDialog(window, { title: `选择${purpose === 'analysis' ? '分析截图' : '参考图片'}（最多 ${limit} 张）`, properties: ['openFile', 'multiSelections'], filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] });
       if (result.canceled) return [];
-      if (result.filePaths.length > 4) throw safeError('一次最多添加 4 张参考图片。');
+      if (result.filePaths.length > limit) throw safeError(`一次最多添加 ${limit} 张图片。`);
       const images = [];
+      let totalBytes = 0;
       for (const file of result.filePaths) {
         const handle = await fs.promises.open(file, 'r');
         try {
           const stat = await handle.stat();
           if (!stat.isFile() || stat.size === 0 || stat.size > MAX_IMAGE_BYTES) throw safeError('每张参考图片必须是有效文件且不超过 20 MB。');
+          totalBytes += stat.size;
+          if (purpose === 'analysis' && totalBytes > 40 * 1024 * 1024) throw safeError('本次截图累计超过 40 MB，请先压缩图片。');
           const bytes = Buffer.alloc(stat.size + 1);
           const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
           if (bytesRead > MAX_IMAGE_BYTES || bytesRead !== stat.size) throw safeError('图片在读取时发生变化，请重新选择。');
@@ -99,7 +107,11 @@ function createNative() {
       if (selected.canceled || !selected.filePaths[0]) return { restored: false, canceled: true };
       const confirmation = await dialog.showMessageBox(window, { type: 'warning', buttons: ['取消', '恢复数据'], defaultId: 0, cancelId: 0, noLink: true, message: '用此备份替换当前工作台数据？', detail: '将替换供应商、模型、对话、图片与加密凭证。应用会先校验完整性并保留当前数据的恢复点。跨电脑或系统账户时可能需要重新填写 API 密钥。此操作不会发送供应商请求。' });
       if (confirmation.response !== 1) return { restored: false, canceled: true };
-      try { return await restoreBackup({ store, source: selected.filePaths[0] }); }
+      try {
+        const result = await restoreBackup({ store, source: selected.filePaths[0] });
+        if (result.restored) output.invalidateOutputAuthorizations();
+        return result;
+      }
       catch (error) {
         if (error.safe) {
           const locations = [['recoveryDirectory', '自动恢复点'], ['stageDirectory', '暂存目录']].flatMap(([key, label]) => {
@@ -151,7 +163,8 @@ async function start() {
   ipcMain.handle('workbench:invoke', async (event, method, payload) => {
     if (closing || event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame || event.senderFrame.url !== rendererUrl) return { ok: false, error: '请求来源无效。' };
     try { return { ok: true, data: await service.invoke(method, payload) }; }
-    catch (error) { return { ok: false, error: error.safe === true ? error.message : '操作未完成，请重试或检查本地数据目录。' }; }
+    catch (error) { return { ok: false, error: error.safe === true ? error.message : '操作未完成，请重试或检查本地数据目录。',
+      ...(error.safe === true && error.code === 'PROJECT_CONTEXT_LIMIT' ? { code: error.code } : {}) }; }
   });
   window = new BrowserWindow({ width: 1360, height: 900, minWidth: 900, minHeight: 680, show: !smoke, backgroundColor: '#f7f9fd', autoHideMenuBar: true, title: '绘境 · 个人 AI 创作工作台', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, offscreen: smoke, backgroundThrottling: !smoke } });
   window.on('close', event => { if (service?.isMaintaining()) event.preventDefault(); });
@@ -166,7 +179,7 @@ async function start() {
     const result = await window.webContents.executeJavaScript(`(async () => { const state = await window.workbench.invoke('state.get'); if (!Array.isArray(state.providers) || !document.querySelector('.sidebar')) throw new Error('IPC or renderer unavailable'); return { providerCount: state.providers.length, title: document.title, secureBridge: typeof window.require === 'undefined', bodyText: document.body.innerText.slice(0,300) }; })()`);
     if (!result.secureBridge) throw new Error('Node integration isolation failed');
     const rendererChecksFile = path.join(__dirname, '..', 'scripts', 'renderer-smoke.cjs');
-    const interactions = fs.existsSync(rendererChecksFile) ? await require(rendererChecksFile).runRendererSmoke(window) : { skipped: 'UI harness not yet available' };
+    const interactions = fs.existsSync(rendererChecksFile) ? await require(rendererChecksFile).runRendererSmoke(window, store) : { skipped: 'UI harness not yet available' };
     const directory = smokeDirectory;
     fs.mkdirSync(directory, { recursive: true });
     await new Promise(resolve => setTimeout(resolve, 250));

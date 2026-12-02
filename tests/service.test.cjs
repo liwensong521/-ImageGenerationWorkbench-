@@ -342,3 +342,71 @@ test('restored interrupted tasks become terminal without sending any upstream re
   assert.equal(x.calls.length, 0);
   assert.equal((await x.invoke('settings.backup')).saved, true);
 });
+
+test('startup and restore park interrupted batch runs and fail in-flight output saves without touching terminal ones', async t => {
+  let x;
+  const seedInterrupted = store => store.transaction(() => {
+    for (const [id, status] of [['run-running', 'running'], ['run-pausing', 'pausing'], ['run-paused', 'paused'], ['run-completed', 'completed']]) {
+      store.put('batchRuns', { id, projectId: 'project', planVersion: 1, status, ...(status === 'paused' ? { pauseReason: 'user' } : {}) });
+    }
+    for (const [id, saveStatus] of [['out-saving', 'saving'], ['out-pending', 'pending'], ['out-saved', 'saved'], ['out-failed', 'failed']]) {
+      store.put('batchOutputs', { id, runId: 'run-running', itemId: id, saveStatus });
+    }
+  });
+  x = setup(t, {}, { restoreData: async () => {
+    // The restored snapshot itself carries in-flight batch state, as a backup taken
+    // mid-run by a previous session would.
+    seedInterrupted(x.store());
+    return { restored: true, recoveryDirectory: 'recovery-point' };
+  } });
+  seedInterrupted(x.store());
+  x.reopen();
+  let runs = Object.fromEntries(x.store().list('batchRuns').map(run => [run.id, run]));
+  assert.equal(runs['run-running'].status, 'paused');
+  assert.equal(runs['run-running'].pauseReason, 'interrupted');
+  assert.ok(Number.isFinite(Date.parse(runs['run-running'].interruptedAt)));
+  assert.equal(runs['run-pausing'].status, 'paused');
+  assert.equal(runs['run-pausing'].pauseReason, 'interrupted');
+  assert.equal(runs['run-paused'].status, 'paused');
+  assert.equal(runs['run-paused'].pauseReason, 'user', 'an already paused run keeps its own reason');
+  assert.equal(runs['run-paused'].interruptedAt, undefined);
+  assert.equal(runs['run-completed'].status, 'completed');
+  const outputs = Object.fromEntries(x.store().list('batchOutputs').map(output => [output.id, output]));
+  assert.equal(outputs['out-saving'].saveStatus, 'failed');
+  assert.equal(outputs['out-saving'].saveError, '应用在保存期间退出。');
+  for (const [id, saveStatus] of [['out-pending', 'pending'], ['out-saved', 'saved'], ['out-failed', 'failed']]) {
+    assert.equal(outputs[id].saveStatus, saveStatus, 'untouched output keeps its status');
+    assert.equal(outputs[id].saveError, undefined);
+  }
+  assert.equal(x.calls.length, 0);
+  // Recovery is idempotent across a second restart.
+  x.reopen();
+  assert.deepEqual(x.store().list('batchRuns').find(run => run.id === 'run-running').interruptedAt, runs['run-running'].interruptedAt);
+  // The same recovery runs after a restore: a restored running run must not dispatch anything.
+  // The live database is clean here, so the maintenance lock lets the restore through.
+  assert.equal((await x.invoke('settings.restore')).restored, true);
+  runs = Object.fromEntries(x.store().list('batchRuns').map(run => [run.id, run]));
+  assert.equal(runs['run-running'].status, 'paused');
+  assert.equal(runs['run-pausing'].status, 'paused');
+  assert.equal(x.store().list('batchOutputs').find(output => output.id === 'out-saving').saveStatus, 'failed');
+  await x.idle();
+  assert.equal(x.calls.length, 0);
+});
+
+test('backup and restore maintenance refuse active batch runs but allow paused, completed and cancelled ones', async t => {
+  let release, began;
+  const started = new Promise(resolve => { began = resolve; });
+  const x = setup(t, {}, { backupData: async () => { began(); return new Promise(resolve => { release = resolve; }); } });
+  const putRun = status => x.store().put('batchRuns', { id: 'run', projectId: 'project', planVersion: 1, status });
+  for (const status of ['running', 'pausing']) {
+    putRun(status);
+    await assert.rejects(Promise.resolve().then(() => x.invoke('settings.backup')), /任务/);
+    await assert.rejects(Promise.resolve().then(() => x.invoke('settings.restore')), /任务/);
+  }
+  for (const status of ['paused', 'completed', 'cancelled']) {
+    putRun(status);
+    const pending = x.invoke('settings.backup'); await started;
+    release({ saved: true });
+    assert.equal((await pending).saved, true, status);
+  }
+});

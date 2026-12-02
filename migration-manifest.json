@@ -165,6 +165,66 @@
       "sha256": "81F1CABF37A68B25742EF5041118FDA31F4F28B64B3CB28EC4D445045BACBC1B",
       "updatedAt": "2026-11-30",
       "reason": "从本轮更新的唯一计划内容源生成离线网页，保留原型及长期路线。"
+    },
+    {
+      "relativePath": "README.md",
+      "sha256": "03CCA0E04ED49A98BC9333BF8FADFC2BA331DEF5B4715BF1AA86386A34C1796E",
+      "updatedAt": "2026-11-30",
+      "reason": "按用户授权补充批量创作流程、D12决策及当前集成验收状态，保留历史发布和原始迁移证据。"
+    },
+    {
+      "relativePath": "docs/long-term-plan.json",
+      "sha256": "833CA5CC393EDE9A808972CD05D3D2CDC277BBB6CA7B9C3A182575AFB207DF27",
+      "updatedAt": "2026-11-30",
+      "reason": "按用户授权补充批量创作流程、D12决策及当前集成验收状态，保留历史发布和原始迁移证据。"
+    },
+    {
+      "relativePath": "index.html",
+      "sha256": "EBAB4433F4EE59AE76034077B1EC39FF08C676B2F14152443FA5B9E17DF99D62",
+      "updatedAt": "2026-11-30",
+      "reason": "按用户授权补充批量创作流程、D12决策及当前集成验收状态，保留历史发布和原始迁移证据。"
+    },
+    {
+      "relativePath": "README.md",
+      "sha256": "6677EA1A99592E552769AC5F3DF6E12EF586DCF1106F5FE3C314DB722A08585C",
+      "updatedAt": "2026-11-30",
+      "reason": "记录本轮对话式批量创作交付、277项回归及r3便携包，保留原始迁移哈希和全部既有变更记录。"
+    },
+    {
+      "relativePath": "docs/long-term-plan.json",
+      "sha256": "D7E53C0C849315D27C4BB4BC87A868FABC591984305A8044BE278DA8DA9062A0",
+      "updatedAt": "2026-11-30",
+      "reason": "记录本轮对话式批量创作交付、277项回归及r3便携包，保留原始迁移哈希和全部既有变更记录。"
+    },
+    {
+      "relativePath": "index.html",
+      "sha256": "A366FD3C4922EE5DEEE68AC446C66467F169EF6B98CD65604D0F839BEA5D92CC",
+      "updatedAt": "2026-11-30",
+      "reason": "记录本轮对话式批量创作交付、277项回归及r3便携包，保留原始迁移哈希和全部既有变更记录。"
+    },
+    {
+      "relativePath": "README.md",
+      "sha256": "666D1157480D286C6908EB885D0BD7C481872B07F5009962F322BC20CB50AFDF",
+      "updatedAt": "2026-12-01",
+      "reason": "按本轮用户批准的聊天式素材策划实现更新多图使用流程、新版便携包与验收入口；保留原始迁移哈希和全部既有记录。"
+    },
+    {
+      "relativePath": "README.md",
+      "sha256": "E55038F9040FDA9D979E949AF4584B1DFFB5B91F0C0B704F40A532605B3AD41F",
+      "updatedAt": "2026-12-01",
+      "reason": "按用户本轮添加文档功能请求更新格式、限额、操作流程和文档附件便携版入口；保留原始哈希及已有修改记录。"
+    },
+    {
+      "relativePath": "README.md",
+      "sha256": "7D3418E2437ADC5B8B42E0539C0B93B77811490106A2A0766F7D4F71CC477DA2",
+      "updatedAt": "2026-12-01",
+      "reason": "按本轮用户要求记录项目删除、聊天编辑重试与具体失败原因显示；保留原始迁移哈希和全部既有记录。"
+    },
+    {
+      "relativePath": "README.md",
+      "sha256": "6847C667D78EE1BA83A152E3C458103990100A6AAC73DE077BD1A93B1C1D3996",
+      "updatedAt": "2026-12-02",
+      "reason": "按用户授权发布v0.2.0，更新下载入口、打包命令及大文档答疑边界；保留原始迁移哈希和历史变更。"
     }
   ]
 }

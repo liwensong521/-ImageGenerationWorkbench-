@@ -69,6 +69,48 @@ test('SSE parser handles arbitrary byte and CRLF boundaries with UTF-8 text', as
   assert.deepEqual(updates, ['你', '你好']);
 });
 
+test('stream chat uses a 30-minute total timeout and renews its 3-minute idle timeout', async () => {
+  let sent;
+  const adapter = createOpenAIAdapter({ request: async options => {
+    sent = options;
+    options.onChunk(Buffer.from('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'));
+    return { statusCode: 200, headers: {}, body: Buffer.alloc(0) };
+  } });
+  await adapter.chat({ provider, model: { ...model, stream: true }, messages: [], apiKey });
+  assert.equal(sent.timeoutMs, 1800000);
+  assert.equal(sent.idleTimeoutMs, 180000);
+});
+
+test('stream chat returns on SSE DONE without HTTP end but still rejects streams missing DONE', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { EventEmitter } = require('node:events');
+  const { createPublicRequester } = require('../core/network.cjs');
+  const makeAdapter = ({ includeDone, endResponse }) => createOpenAIAdapter({ request: createPublicRequester({
+    httpsRequest: (_url, _options, onResponse) => {
+      const req = new EventEmitter();
+      req.destroy = () => {};
+      req.end = () => {
+        const response = new EventEmitter();
+        response.statusCode = 200;
+        response.headers = {};
+        response.destroy = () => {};
+        onResponse(response);
+        response.emit('data', Buffer.from(`data: {"choices":[{"delta":{"content":"ok"}}]}\n\n${includeDone ? 'data: [DONE]\n\n' : ''}`));
+        if (endResponse) response.emit('end');
+      };
+      return req;
+    },
+  }) });
+  const completed = await Promise.race([
+    makeAdapter({ includeDone: true, endResponse: false }).chat({ provider: { baseUrl: 'https://8.8.8.8/v1' }, model: { ...model, stream: true }, messages: [], apiKey }),
+    new Promise((_, reject) => setImmediate(() => reject(new Error('chat did not finish on DONE')))),
+  ]);
+  assert.equal(completed.text, 'ok');
+  await assert.rejects(
+    makeAdapter({ includeDone: false, endResponse: true }).chat({ provider: { baseUrl: 'https://8.8.8.8/v1' }, model: { ...model, stream: true }, messages: [], apiKey }),
+    error => error.code === 'INCOMPLETE_STREAM' && error.uncertain,
+  );
+});
 test('SSE truncation is uncertain and preserves partial reply events', () => {
   const updates = [];
   const parser = createStreamParser({ apiKey, onDelta: value => updates.push(value) });

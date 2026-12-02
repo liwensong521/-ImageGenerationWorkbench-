@@ -1,0 +1,428 @@
+'use strict';
+
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const { validatePlan, planChecksum, planToMarkdown } = require('./plan.cjs');
+const { checkOutputDirectory, saveBatchAsset, writeRunDocuments } = require('./output.cjs');
+const ACTIVE = new Set(['queued', 'running']);
+const RUNNING = new Set(['running', 'pausing']);
+const QUALITIES = ['auto', 'low', 'medium', 'high', 'standard', 'hd'];
+const now = () => new Date().toISOString();
+const uid = () => crypto.randomUUID();
+const hash = value => crypto.createHash('sha256').update(value).digest('hex');
+const fail = message => { throw Object.assign(new Error(message), { safe: true }); };
+const checkId = value => { if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(value)) fail('批次记录 ID 无效。'); return value; };
+
+function createBatch({ store, native, submit, cancelTask, changed, track, assetPath, apiKeyFor, isClosed }) {
+  // Capabilities never enter the database, task snapshots, or exported manifests.
+  const authorizations = new Map();
+  const locks = new Map();
+  const starting = new Map();
+  const safety = { dataDirectory: store.directory, assetsDirectory: store.assetsDirectory };
+  const get = (table, id) => { const value = store.get(table, checkId(id)); if (!value) fail('批次关联记录不存在。'); return value; };
+  const putRun = run => { const value = store.put('batchRuns', { ...run, updatedAt: now() }); changed(); return value; };
+  const outputs = runId => store.list('batchOutputs').filter(output => output.runId === runId);
+  const view = runId => ({ ...get('batchRuns', runId), outputs: outputs(runId) });
+  function serial(runId, operation) {
+    const previous = locks.get(runId) || Promise.resolve();
+    const promise = previous.catch(() => {}).then(operation);
+    locks.set(runId, promise);
+    const monitored = promise.finally(() => { if (locks.get(runId) === promise) locks.delete(runId); });
+    return track(monitored);
+  }
+  function busy(projectId, exceptId) {
+    const conversationId = get('projects', projectId).conversationId;
+    return store.list('batchRuns').some(run => run.projectId === projectId && run.id !== exceptId && RUNNING.has(run.status)) ||
+      store.list('tasks').some(task => (task.projectId === projectId || task.conversationId === conversationId) && (!exceptId || task.runId !== exceptId) && ACTIVE.has(task.status));
+  }
+  function assetDigest(assetId) {
+    const asset = get('assets', assetId);
+    let bytes;
+    try {
+      const file = assetPath(asset), stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 20 * 1024 * 1024) fail('素材文件无效。');
+      bytes = fs.readFileSync(file);
+      if (!asset.sha256 || hash(bytes) !== asset.sha256) fail('素材内容校验失败。');
+    } catch { fail('参考图或结果素材已丢失或内容变化，请重新导入。'); }
+    return asset.sha256;
+  }
+  function executionKey(item, model, provider, quality, referenceHashes) {
+    return hash(JSON.stringify([item.itemId, item.finalPrompt, provider.id, provider.baseUrl, provider.protocol,
+      model.id, model.modelId, item.size, quality || null, referenceHashes]));
+  }
+  function reusable(projectId, key) {
+    for (const output of store.list('batchOutputs').reverse()) {
+      if (output.projectId !== projectId || output.executionKey !== key || output.generationStatus !== 'succeeded' || !output.assetId) continue;
+      try { assetDigest(output.assetId); return output; } catch { /* Deleted or changed assets are never reused. */ }
+    }
+    return null;
+  }
+  async function authorize(directory, authorizationId) {
+    if (!directory || !authorizationId || !native.validateOutputDirectory || !await native.validateOutputDirectory({ directory, authorizationId })) fail('输出目录需要通过系统选择器重新选择授权。');
+    return checkOutputDirectory(directory, safety);
+  }
+  async function bind(run, input = {}) {
+    const old = authorizations.get(run.id);
+    const directory = input.outputDirectory ?? old?.directory ?? run.outputDirectory;
+    const authorizationId = input.outputAuthorizationId ?? old?.authorizationId;
+    const canonical = await authorize(directory, authorizationId);
+    authorizations.set(run.id, { directory, authorizationId });
+    return putRun({ ...get('batchRuns', run.id), outputDirectory: canonical, outputNeedsSelection: false });
+  }
+  async function validateRunDirectory(run) {
+    const capability = authorizations.get(run.id);
+    try { await authorize(capability?.directory ?? run.outputDirectory, capability?.authorizationId); }
+    catch (error) { putRun({ ...get('batchRuns', run.id), outputNeedsSelection: true, status: run.status === 'cancelled' ? 'cancelled' : 'paused', pauseReason: 'output-authorization' }); throw error; }
+  }
+  async function prepare(input) {
+    const project = get('projects', input.projectId);
+    if (project.archived) fail('请先恢复已归档项目。');
+    const version = get('planVersions', input.versionId || project.confirmedVersionId);
+    if (version.projectId !== project.id || !version.confirmedAt || planChecksum(version) !== version.contentChecksum) fail('请选择本项目已确认且内容完整的文档版本。');
+    const model = get('models', input.modelBindingId), provider = get('providers', model.providerId);
+    if (!model.enabled || !provider.enabled || model.kind !== 'image') fail('请选择启用的图片模型和供应商。');
+    if (busy(project.id)) fail('项目已有活动批次或请求，请先暂停并等待当前请求结束。');
+    const check = validatePlan(version, { model, assets: store.list('assets').map(asset => ({ ...asset, missing: !fs.existsSync(assetPath(asset)) })), expectedCount: version.expectedCount, preserveFinalPrompts: true });
+    if (!check.ok) fail(check.errors.map(error => error.message).join('\n'));
+    const quality = input.quality || null;
+    if (quality && (!QUALITIES.includes(quality) || (model.qualities?.length && !model.qualities.includes(quality)))) fail('所选画质不在模型配置的范围中。');
+    const batchSize = input.batchSize ?? 4, mode = input.mode ?? 'batch';
+    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 200 || !['batch', 'continuous'].includes(mode)) fail('批次大小或运行模式无效。');
+    for (const field of ['itemIds', 'forceItemIds']) if (input[field] !== undefined && (!Array.isArray(input[field]) || new Set(input[field]).size !== input[field].length || input[field].some(id => !version.items.some(item => item.itemId === id)))) fail('选择的图片条目无效。');
+    const force = new Set(input.forceItemIds || []);
+    const items = version.items.map(item => {
+      const referenceHashes = item.referenceAssetIds.map(assetDigest);
+      const executionChecksum = executionKey(item, model, provider, quality, referenceHashes);
+      const source = force.has(item.itemId) ? null : reusable(project.id, executionChecksum);
+      return { ...item, referenceHashes, executionKey: executionChecksum, reusable: Boolean(source), sourceAssetId: source?.assetId || null,
+        sourceTaskId: source?.taskId || null, sourceOutputId: source?.id || null, selectedByDefault: !source,
+        selected: input.itemIds ? input.itemIds.includes(item.itemId) || force.has(item.itemId) : !source || force.has(item.itemId) };
+    });
+    if (input.outputDirectory) await authorize(input.outputDirectory, input.outputAuthorizationId);
+    return { projectId: project.id, versionId: version.id, planVersion: version.version, modelBindingId: model.id,
+      batchSize, mode, quality, items, reusableCount: items.filter(i => i.reusable).length,
+      generationCount: items.filter(i => i.selected && !i.reusable).length, requestCount: items.filter(i => i.selected && !i.reusable).length,
+      selectedCount: items.filter(i => i.selected).length };
+  }
+  function freshItem(item) {
+    return { ...item, status: 'pending', attemptId: uid(), requestId: uid(), taskId: null, outputId: null };
+  }
+  function createRun(input, preview, original) {
+    const project = get('projects', preview.projectId), version = get('planVersions', preview.versionId);
+    const model = original?.modelSnapshot || get('models', preview.modelBindingId);
+    const provider = original?.providerSnapshot || get('providers', model.providerId);
+    const createdAt = now();
+    return { id: uid(), requestId: input.requestId, projectId: project.id, conversationId: project.conversationId, projectName: original?.projectName || project.name,
+      planVersionId: version.id, planVersion: version.version, planChecksum: version.contentChecksum,
+      modelBindingId: model.id, modelSnapshot: model, providerSnapshot: provider,
+      outputDirectory: input.outputDirectory || null, outputNeedsSelection: false,
+      batchSize: preview.batchSize, mode: preview.mode, quality: preview.quality, status: 'running', pauseReason: null,
+      items: preview.items.filter(i => i.selected).map(freshItem), completedSinceResume: 0, createdAt, updatedAt: createdAt,
+      ...(original ? { redoneFrom: original.id } : {}) };
+  }
+  async function start(input) {
+    checkId(input.requestId);
+    const previous = store.list('batchRuns').find(run => run.requestId === input.requestId);
+    if (previous) { if (previous.projectId !== input.projectId) fail('请求标识已被其他项目使用。'); return view(previous.id); }
+    if (starting.has(input.requestId)) {
+      const result = await starting.get(input.requestId).work;
+      if (result.projectId !== input.projectId) fail('请求标识已被其他项目使用。');
+      return result;
+    }
+    const work = (async () => {
+      const preview = await prepare(input);
+      if (!preview.selectedCount) fail('请明确选择至少一个条目；没有选择不会发送请求。');
+      const directory = await authorize(input.outputDirectory, input.outputAuthorizationId);
+      if (busy(input.projectId)) fail('项目已有活动请求。');
+      apiKeyFor(get('models', input.modelBindingId).providerId);
+      const run = createRun({ ...input, outputDirectory: directory }, preview);
+      store.put('batchRuns', run); authorizations.set(run.id, { directory: input.outputDirectory, authorizationId: input.outputAuthorizationId }); changed();
+      await serial(run.id, async () => { await initialDocuments(run); await pump(run.id); }); return view(run.id);
+    })();
+    starting.set(input.requestId, { projectId: input.projectId, work });
+    try { return await work; } finally { starting.delete(input.requestId); }
+  }
+  function newOutput(run, item, extra = {}) {
+    const createdAt = now();
+    const output = { id: uid(), runId: run.id, projectId: run.projectId, planVersionId: run.planVersionId, itemId: item.itemId,
+      attemptId: item.attemptId, requestId: item.requestId, taskId: null, assetId: null, executionKey: item.executionKey,
+      generationStatus: 'pending', saveStatus: 'pending', outputDirectory: run.outputDirectory, plannedPath: null, actualPath: null, saveError: null, createdAt, updatedAt: createdAt, ...extra };
+    store.put('batchOutputs', output); return output;
+  }
+  async function documents(run) {
+    const version = get('planVersions', run.planVersionId);
+    const manifest = { runId: run.id, projectId: run.projectId, planVersionId: version.id, planVersion: version.version,
+      contentChecksum: run.planChecksum, model: { id: run.modelSnapshot.id, modelId: run.modelSnapshot.modelId },
+      provider: { id: run.providerSnapshot.id, baseUrl: run.providerSnapshot.baseUrl }, status: run.status,
+      items: run.items.map(i => ({ itemId: i.itemId, attemptId: i.attemptId, requestId: i.requestId, executionKey: i.executionKey, status: i.status })),
+      outputs: outputs(run.id).map(o => ({ id: o.id, itemId: o.itemId, attemptId: o.attemptId, requestId: o.requestId, taskId: o.taskId,
+        assetId: o.assetId, generationStatus: o.generationStatus, saveStatus: o.saveStatus, outputDirectory: o.outputDirectory, actualPath: o.actualPath,
+        saveHistory: o.saveHistory || [],
+        sha256: o.sha256 || null, reusedFrom: o.reusedFrom || null, resolution: o.resolution || null })) };
+    await validateRunDirectory(run);
+    return writeRunDocuments({ directory: run.outputDirectory, projectName: run.projectName, runId: run.id, version: run.planVersion,
+      markdown: planToMarkdown(version, { name: run.projectName }), manifest, safety });
+  }
+  async function initialDocuments(run) {
+    try { await documents(run); }
+    catch (error) {
+      putRun({ ...get('batchRuns', run.id), status: 'paused', pauseReason: 'save-failed', error: error.safe ? error.message : '初始批次文档保存失败，此批次尚未发送。' });
+      throw error;
+    }
+  }
+  async function finish(runId) {
+    const run = completed(runId);
+    try { await documents(run); }
+    catch (error) {
+      const latest = get('batchRuns', runId), output = outputs(runId).findLast(o => o.saveStatus === 'saved');
+      const saveError = error.safe ? error.message : '批次清单保存失败，请重试保存。';
+      if (output) store.put('batchOutputs', { ...output, saveStatus: 'failed', saveError, updatedAt: now() });
+      putRun({ ...latest, status: latest.status === 'cancelled' ? 'cancelled' : 'paused', pauseReason: 'save-failed', error: saveError });
+    }
+    return get('batchRuns', runId);
+  }
+  async function save(outputId) {
+    let output = get('batchOutputs', outputId), run = get('batchRuns', output.runId);
+    const item = run.items.find(i => i.itemId === output.itemId);
+    try {
+      await validateRunDirectory(run); assetDigest(output.assetId);
+      store.put('batchOutputs', { ...output, saveStatus: 'saving', saveError: null, updatedAt: now() }); changed();
+      const result = await saveBatchAsset({ directory: run.outputDirectory, projectName: run.projectName, runId: run.id,
+        batchNumber: Math.floor(run.items.findIndex(i => i.itemId === item.itemId) / run.batchSize) + 1,
+        number: item.number, name: item.name, attemptId: output.attemptId, asset: get('assets', output.assetId), assetsDirectory: store.assetsDirectory, safety });
+      const saveHistory = [...(output.saveHistory || [])];
+      if (output.actualPath && output.actualPath !== result.actualPath) saveHistory.push({ actualPath: output.actualPath, outputDirectory: output.outputDirectory, sha256: output.sha256 });
+      output = { ...output, saveStatus: 'saved', outputDirectory: result.directory, actualPath: result.actualPath, plannedPath: result.actualPath, sha256: result.sha256, saveHistory, saveError: null, updatedAt: now() };
+      store.put('batchOutputs', output);
+      changed(); return true;
+    } catch (error) {
+      store.put('batchOutputs', { ...output, saveStatus: 'failed', saveError: error.safe ? error.message : '外部保存失败，请选择可用目录后重试保存。', updatedAt: now() });
+      run = get('batchRuns', run.id);
+      putRun({ ...run, status: run.status === 'cancelled' ? 'cancelled' : 'paused', pauseReason: run.outputNeedsSelection ? 'output-authorization' : 'save-failed' }); return false;
+    }
+  }
+  function updateItem(runId, itemId, patch) {
+    const run = get('batchRuns', runId); run.items = run.items.map(item => item.itemId === itemId ? { ...item, ...patch } : item); return putRun(run);
+  }
+  function hasUnsavedOutput(run) {
+    return run.items.some(item => {
+      if (item.status !== 'succeeded') return false;
+      const output = item.outputId && store.get('batchOutputs', item.outputId);
+      // Only the current attempt proves completion. A resolution records a
+      // generation decision, not a successful copy; historical attempts are inert.
+      return !output || output.generationStatus !== 'succeeded' || output.saveStatus !== 'saved' || !output.assetId || !output.actualPath;
+    });
+  }
+  function completed(runId) {
+    const run = get('batchRuns', runId);
+    if (run.status === 'cancelled') return run;
+    if (hasUnsavedOutput(run)) return putRun({ ...run, status: 'paused', pauseReason: 'save-failed' });
+    if (run.items.every(item => ['succeeded', 'skipped'].includes(item.status))) return putRun({ ...run, status: 'completed', pauseReason: null });
+    if (run.status === 'pausing') return putRun({ ...run, status: 'paused', pauseReason: 'user' });
+    if (run.mode === 'batch' && run.completedSinceResume >= run.batchSize) return putRun({ ...run, status: 'paused', pauseReason: 'batch-complete' });
+    return run;
+  }
+  async function pump(runId) {
+    if (isClosed()) return;
+    let run = get('batchRuns', runId);
+    if (run.status !== 'running' || run.items.some(item => ACTIVE.has(item.status))) return;
+    if (hasUnsavedOutput(run)) return putRun({ ...run, status: 'paused', pauseReason: 'save-failed' });
+    if (run.items.some(item => ['failed', 'uncertain'].includes(item.status))) return putRun({ ...run, status: 'paused', pauseReason: 'needs-resolution' });
+    const item = run.items.find(i => i.status === 'pending');
+    if (!item) { await finish(runId); return; }
+    if (store.list('tasks').some(task => task.conversationId === run.conversationId && ACTIVE.has(task.status))) return;
+    try {
+      await validateRunDirectory(run);
+      const current = get('batchRuns', runId); if (current.status !== 'running' || isClosed()) return;
+      if (item.reusable) {
+        assetDigest(item.sourceAssetId);
+        const output = newOutput(run, item, { generationStatus: 'succeeded', assetId: item.sourceAssetId, taskId: item.sourceTaskId, reusedFrom: item.sourceOutputId });
+        updateItem(runId, item.itemId, { status: 'succeeded', outputId: output.id });
+        if (!await save(output.id)) return;
+        run = get('batchRuns', runId); putRun({ ...run, completedSinceResume: run.completedSinceResume + 1 });
+        await finish(runId); return pump(runId);
+      }
+      const hashes = item.referenceAssetIds.map(assetDigest);
+      if (JSON.stringify(hashes) !== JSON.stringify(item.referenceHashes)) fail('参考图内容已变化，不能改变旧请求快照。');
+      const output = newOutput(run, item);
+      updateItem(runId, item.itemId, { status: 'queued', outputId: output.id });
+      const task = submit({ requestId: item.requestId, conversationId: run.conversationId, providerId: run.providerSnapshot.id,
+        modelBindingId: run.modelBindingId, kind: 'image', prompt: item.finalPrompt, params: { n: 1, size: item.size, ...(run.quality ? { quality: run.quality } : {}) }, referenceAssetIds: item.referenceAssetIds },
+      { purpose: 'batch', projectId: run.projectId, runId: run.id, itemId: item.itemId, attemptId: item.attemptId,
+        planVersionId: run.planVersionId, planVersion: run.planVersion, model: run.modelSnapshot, provider: run.providerSnapshot, referenceHashes: item.referenceHashes });
+      store.put('batchOutputs', { ...output, generationStatus: 'queued', taskId: task.id });
+      updateItem(runId, item.itemId, { taskId: task.id });
+    } catch (error) {
+      run = get('batchRuns', runId);
+      const latest = run.items.find(i => i.itemId === item.itemId);
+      if (latest.status === 'queued' && !latest.taskId) {
+        updateItem(runId, item.itemId, { status: 'failed' });
+        const output = get('batchOutputs', latest.outputId);
+        store.put('batchOutputs', { ...output, generationStatus: 'failed', saveStatus: 'skipped', saveError: error.safe ? error.message : '请求未发送。' });
+      }
+      putRun({ ...get('batchRuns', runId), status: 'paused', pauseReason: run.outputNeedsSelection ? 'output-authorization' : 'configuration', error: error.safe ? error.message : '批次未发送，请检查配置。' });
+    }
+  }
+  async function settle(taskId) {
+    const task = store.get('tasks', taskId);
+    if (!task || task.purpose !== 'batch' || ACTIVE.has(task.status) || isClosed()) return;
+    await serial(task.runId, async () => {
+      let run = get('batchRuns', task.runId), item = run.items.find(i => i.attemptId === task.attemptId);
+      if (!item || !ACTIVE.has(item.status)) return;
+      const previous = get('batchOutputs', item.outputId);
+      const asset = store.list('assets').find(asset => asset.taskId === task.id);
+      const status = task.status === 'cancelled' ? 'skipped' : task.status;
+      store.put('batchOutputs', { ...previous, generationStatus: task.status, assetId: asset?.id || null,
+        saveStatus: asset && status === 'succeeded' ? 'pending' : 'skipped', updatedAt: now() });
+      updateItem(run.id, item.itemId, { status });
+      if (status === 'succeeded') {
+        if (!await save(previous.id)) return;
+        run = get('batchRuns', run.id); putRun({ ...run, completedSinceResume: run.completedSinceResume + 1 });
+      } else if (status !== 'skipped') {
+        run = get('batchRuns', run.id); putRun({ ...run, status: run.status === 'cancelled' ? 'cancelled' : 'paused', pauseReason: status }); await finish(run.id); return;
+      }
+      await finish(run.id); await pump(run.id);
+    });
+  }
+  async function wake() {
+    for (const run of store.list('batchRuns').filter(run => run.status === 'running' && Array.isArray(run.items))) await serial(run.id, () => pump(run.id));
+  }
+  function pause(input) {
+    const run = get('batchRuns', input.runId);
+    if (!RUNNING.has(run.status)) return view(run.id);
+    putRun({ ...run, status: run.items.some(i => ACTIVE.has(i.status)) ? 'pausing' : 'paused', pauseReason: 'user' });
+    if (!run.items.some(i => ACTIVE.has(i.status))) void serial(run.id, () => finish(run.id)).catch(() => {});
+    return view(run.id);
+  }
+  async function resume(input) {
+    return serial(input.runId, async () => {
+      let run = get('batchRuns', input.runId);
+      if (run.status === 'running') return view(run.id);
+      if (run.status !== 'paused') fail('只有暂停批次可以继续。');
+      if (busy(run.projectId, run.id)) fail('项目已有活动请求。');
+      if (run.items.some(i => ['failed', 'uncertain'].includes(i.status))) fail('请先处理失败或待核对条目。');
+      if (hasUnsavedOutput(run)) fail('请先重试保存已生成的图片。');
+      run = await bind(run, input);
+      run = putRun({ ...run, status: 'running', pauseReason: null, completedSinceResume: 0 }); await initialDocuments(run); await pump(run.id); return view(run.id);
+    });
+  }
+  async function cancel(input) {
+    const run = get('batchRuns', input.runId);
+    if (run.status === 'cancelled') return view(run.id);
+    putRun({ ...run, status: 'cancelled', pauseReason: 'user', items: run.items.map(item => item.status === 'pending' ? { ...item, status: 'skipped', resolution: { action: 'cancel', at: now() } } : item) });
+    for (const item of run.items.filter(i => ACTIVE.has(i.status) && i.taskId)) cancelTask({ id: item.taskId });
+    if (!run.items.some(i => ACTIVE.has(i.status))) void serial(run.id, () => finish(run.id)).catch(() => {});
+    return view(run.id);
+  }
+  async function skip(input) {
+    return serial(input.runId, async () => {
+      const run = get('batchRuns', input.runId), item = run.items.find(i => i.itemId === input.itemId);
+      if (!item || !['failed', 'pending'].includes(item.status) || RUNNING.has(run.status)) fail('仅暂停后可跳过明确失败或未发送项；待核对项须先核对。');
+      const resolution = { action: 'skip', at: now() };
+      if (item.outputId) { const output = get('batchOutputs', item.outputId); store.put('batchOutputs', { ...output, resolution, saveStatus: 'skipped', updatedAt: now() }); }
+      updateItem(run.id, item.itemId, { status: 'skipped', resolution }); await finish(run.id); return view(run.id);
+    });
+  }
+  async function resolveUncertain(input) {
+    return serial(input.runId, async () => {
+      let run = get('batchRuns', input.runId), item = run.items.find(i => i.itemId === input.itemId);
+      if (!item || item.status !== 'uncertain' || !['retry', 'skip', 'link'].includes(input.action) || RUNNING.has(run.status)) fail('请选择待核对条目和明确处理方式。');
+      if (input.action === 'retry' && busy(run.projectId, run.id)) fail('项目已有活动请求。');
+      if (input.action === 'link') assetDigest(input.assetId);
+      if (input.action !== 'skip') run = await bind(run, input);
+      const resolution = { action: input.action, at: now(), ...(input.assetId ? { assetId: input.assetId } : {}) };
+      const old = get('batchOutputs', item.outputId); store.put('batchOutputs', { ...old, resolution, updatedAt: now() });
+      if (input.action === 'skip') { updateItem(run.id, item.itemId, { status: 'skipped', resolution }); await finish(run.id); }
+      if (input.action === 'retry') {
+        item = freshItem({ ...item, reusable: false, resolution }); updateItem(run.id, item.itemId, item);
+        putRun({ ...get('batchRuns', run.id), status: 'running', pauseReason: null, completedSinceResume: 0 }); await pump(run.id);
+      }
+      if (input.action === 'link') {
+        item = freshItem({ ...item, reusable: false, resolution });
+        const output = newOutput(run, item, { assetId: input.assetId, generationStatus: 'succeeded', resolution });
+        updateItem(run.id, item.itemId, { ...item, status: 'succeeded', outputId: output.id }); if (await save(output.id)) await finish(run.id);
+      }
+      return view(run.id);
+    });
+  }
+  async function retrySave(input) {
+    const output = get('batchOutputs', input.outputId);
+    return serial(output.runId, async () => {
+      const run = get('batchRuns', output.runId), latest = get('batchOutputs', output.id);
+      if (latest.saveStatus === 'saved') return latest;
+      if (RUNNING.has(run.status)) fail('请先暂停批次再补存。');
+      if (output.generationStatus !== 'succeeded' || !output.assetId) fail('仅可补存已经生成的真实图片。');
+      await bind(run, input); if (await save(output.id)) await finish(run.id); return get('batchOutputs', output.id);
+    });
+  }
+  async function redo(input) {
+    const old = get('batchRuns', input.runId);
+    return serial(old.id, () => redoLocked(input));
+  }
+  async function redoLocked(input) {
+    checkId(input.requestId);
+    const old = get('batchRuns', input.runId), item = old.items.find(i => i.itemId === input.itemId);
+    if (!item || item.status === 'uncertain') fail('请先核对状态不明的请求。');
+    const previous = store.list('batchRuns').find(run => run.requestId === input.requestId);
+    if (previous) { if (previous.redoneFrom !== old.id || previous.items[0]?.itemId !== input.itemId) fail('请求标识已被使用。'); return view(previous.id); }
+    if (RUNNING.has(old.status) || busy(old.projectId)) fail('请先暂停并等待活动请求结束。');
+    const capability = authorizations.get(old.id);
+    const directory = input.outputDirectory || capability?.directory || old.outputDirectory;
+    const authorizationId = input.outputAuthorizationId || capability?.authorizationId;
+    await authorize(directory, authorizationId);
+    const run = createRun({ requestId: input.requestId, outputDirectory: directory }, { projectId: old.projectId, versionId: old.planVersionId,
+      modelBindingId: old.modelBindingId, batchSize: 1, mode: 'batch', quality: old.quality, items: [{ ...item, reusable: false, selected: true }] }, old);
+    store.put('batchRuns', run); authorizations.set(run.id, { directory, authorizationId }); await serial(run.id, async () => { await initialDocuments(run); await pump(run.id); }); return view(run.id);
+  }
+  async function pickDirectory(input) {
+    if (!native.pickOutputDirectory) fail('请在桌面应用中选择输出目录。');
+    if (input.runId && RUNNING.has(get('batchRuns', input.runId).status)) fail('运行期间不能更换输出目录。');
+    const picked = await native.pickOutputDirectory();
+    if (!picked || picked.canceled) return picked;
+    await authorize(picked.directory, picked.authorizationId);
+    if (input.runId) await serial(input.runId, () => bind(get('batchRuns', input.runId), { outputDirectory: picked.directory, outputAuthorizationId: picked.authorizationId }));
+    return picked;
+  }
+  function recover() {
+    authorizations.clear();
+    for (const run of store.list('batchRuns')) {
+      const items = (run.items || []).map(item => {
+        const task = item.taskId && store.get('tasks', item.taskId);
+        return task && !ACTIVE.has(task.status) && ACTIVE.has(item.status) ? { ...item, status: task.status === 'cancelled' ? 'skipped' : task.status } : item;
+      });
+      store.put('batchRuns', { ...run, ...(run.items ? { items } : {}), outputNeedsSelection: Boolean(run.outputDirectory),
+        ...(RUNNING.has(run.status) ? { status: 'paused', pauseReason: 'interrupted', interruptedAt: now() } : {}), updatedAt: now() });
+    }
+    for (const output of store.list('batchOutputs')) {
+      const task = output.taskId && store.get('tasks', output.taskId);
+      const interruptedGeneration = task && ACTIVE.has(output.generationStatus);
+      const asset = interruptedGeneration && task.status === 'succeeded' ? store.list('assets').find(asset => asset.taskId === task.id) : null;
+      const current = store.get('batchRuns', output.runId)?.items?.some(item => item.outputId === output.id && item.status === 'succeeded');
+      const pendingSave = current && output.generationStatus === 'succeeded' && output.assetId && output.saveStatus === 'pending';
+      const needsSave = pendingSave || output.saveStatus === 'saving' || (interruptedGeneration && task.status === 'succeeded' && output.saveStatus !== 'saved');
+      store.put('batchOutputs', { ...output, ...(interruptedGeneration ? { generationStatus: task.status, ...(asset ? { assetId: asset.id } : {}) } : {}),
+        ...(needsSave ? { saveStatus: 'failed', saveError: '应用在生成结果结算或保存期间退出，请核对并重试保存。' } : {}) });
+    }
+  }
+  function assertProjectIdle(projectId) {
+    if ([...starting.values()].some(entry => entry.projectId === projectId)
+        || store.list('batchRuns').some(run => run.projectId === projectId && locks.has(run.id))) {
+      fail('项目批次操作仍在进行，请完成后再删除。');
+    }
+  }
+  function forgetRuns(runIds) {
+    for (const runId of runIds) authorizations.delete(runId);
+  }
+  return { settle, wake, recover, assertProjectIdle, forgetRuns, handlers: {
+    'batch.prepare': prepare, 'batch.start': start, 'batch.pause': async input => pause(input), 'batch.resume': resume, 'batch.cancel': cancel,
+    'batch.skip': skip, 'batch.resolveUncertain': resolveUncertain, 'batch.redo': redo, 'batch.retrySave': retrySave,
+    'batch.pickDirectory': pickDirectory, 'batch.get': input => view(input.runId),
+    'batch.openOutputDirectory': async input => {
+      if (!native.openOutputDirectory) fail('请在桌面应用中打开输出目录。');
+      if (input.outputId) { get('batchOutputs', input.outputId); return native.openOutputDirectory({ outputId: input.outputId }); }
+      get('batchRuns', input.runId); return native.openOutputDirectory({ runId: input.runId });
+    },
+    'batch.list': input => { get('projects', input.projectId); return store.list('batchRuns').filter(run => run.projectId === input.projectId).map(run => view(run.id)); },
+  } };
+}
+module.exports = { createBatch };

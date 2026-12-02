@@ -80,7 +80,7 @@ function createStreamParser({ apiKey, onDelta }) {
     }
   };
   return {
-    push(chunk) { buffer += decoder.decode(chunk, { stream: true }); drain(); },
+    push(chunk) { buffer += decoder.decode(chunk, { stream: true }); drain(); return done; },
     finish() {
       buffer += decoder.decode(); drain();
       if (buffer.trim()) consume(buffer);
@@ -131,7 +131,7 @@ function createOpenAIAdapter({ request = createPublicRequester() } = {}) {
         url: endpoint(provider, 'chat/completions'), method: 'POST',
         headers: { ...auth(apiKey), 'Content-Type': 'application/json', Accept: stream ? 'text/event-stream' : 'application/json' },
         body: Buffer.from(JSON.stringify({ model: model.modelId, messages, stream, ...(stream && model.streamUsage ? { stream_options: { include_usage: true } } : {}) })),
-        signal, timeoutMs: 180000, maxBytes: 16 * 1024 * 1024,
+        signal, timeoutMs: 1800000, idleTimeoutMs: 180000, maxBytes: 16 * 1024 * 1024,
         onChunk: parser ? chunk => parser.push(chunk) : undefined,
       });
       checkResponse(response);

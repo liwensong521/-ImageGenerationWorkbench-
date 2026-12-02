@@ -74,7 +74,7 @@ function validateBaseUrl(input) {
 }
 
 function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = https.request } = {}) {
-  return async function request({ url: input, method = 'GET', headers = {}, body, timeoutMs = 120000, maxBytes = 32 * 1024 * 1024, onChunk, signal } = {}) {
+  return async function request({ url: input, method = 'GET', headers = {}, body, timeoutMs = 120000, idleTimeoutMs, maxBytes = 32 * 1024 * 1024, onChunk, signal } = {}) {
     const cancelError = uncertain => new ProviderError('已停止本地等待；供应商可能仍在执行，请先核对记录。', 'REQUEST_CANCELLED', uncertain);
     if (signal?.aborted) throw cancelError(false);
     const url = parsePublicUrl(input);
@@ -89,7 +89,7 @@ function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = h
         : await Promise.race([
           lookup(hostname, { all: true, verbatim: true }),
           new Promise((_, reject) => {
-            lookupTimer = setTimeout(() => reject(new ProviderError('解析供应商地址超时，请检查网络。', 'DNS_TIMEOUT')), Math.min(timeoutMs, 15000));
+            lookupTimer = setTimeout(() => reject(new ProviderError('解析供应商地址超时，请检查网络。', 'DNS_TIMEOUT')), Math.min(timeoutMs, idleTimeoutMs ?? Infinity, 15000));
             abortLookup = () => reject(cancelError(false));
             signal?.addEventListener('abort', abortLookup, { once: true });
             if (signal?.aborted) abortLookup();
@@ -109,15 +109,26 @@ function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = h
     return new Promise((resolve, reject) => {
       let settled = false;
       let timer;
+      let idleTimer;
       let req;
       let sent = false;
-      const abortRequest = () => { finish(cancelError(sent && method !== 'GET')); req?.destroy(); };
+      const abortRequest = () => { if (finish(cancelError(sent && method !== 'GET'))) req?.destroy(); };
       const finish = (error, result) => {
-        if (settled) return;
+        if (settled) return false;
         settled = true;
         clearTimeout(timer);
+        clearTimeout(idleTimer);
         signal?.removeEventListener('abort', abortRequest);
         if (error) reject(error); else resolve(result);
+        return true;
+      };
+      const timeout = () => {
+        if (finish(new ProviderError('请求超时；供应商可能已处理，请先核对记录再决定是否重试。', 'REQUEST_TIMEOUT', method !== 'GET'))) req?.destroy();
+      };
+      const renewIdle = delay => {
+        if (idleTimeoutMs === undefined) return;
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(timeout, Math.max(0, delay));
       };
       try {
         req = httpsRequest(url, {
@@ -134,7 +145,7 @@ function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = h
         }, response => {
           const chunks = [];
           let size = 0;
-          const failResponse = error => { finish(error); response.destroy(); req.destroy(); };
+          const failResponse = error => { if (finish(error)) req.destroy(); };
           if (response.statusCode >= 300 && response.statusCode < 400) {
             failResponse(new ProviderError('供应商返回重定向，已阻止。请填写最终 API 地址。', 'REDIRECT_BLOCKED', method !== 'GET'));
             return;
@@ -156,9 +167,13 @@ function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = h
               return;
             }
             chunks.push(bytes);
-            if (onChunk && response.statusCode >= 200 && response.statusCode < 300) {
-              try { onChunk(bytes); }
-              catch { failResponse(new ProviderError('供应商流式响应无法解析，任务状态待确认。', 'INVALID_STREAM', method !== 'GET')); }
+            if (response.statusCode >= 200 && response.statusCode < 300) {
+              if (bytes.length) renewIdle(idleTimeoutMs);
+              if (onChunk) {
+                try {
+                  if (onChunk(bytes) === true && finish(null, { statusCode: response.statusCode, headers: response.headers, body: Buffer.concat(chunks) })) req.destroy();
+                } catch { failResponse(new ProviderError('供应商流式响应无法解析，任务状态待确认。', 'INVALID_STREAM', method !== 'GET')); }
+              }
             }
           });
           response.on('end', () => finish(null, { statusCode: response.statusCode, headers: response.headers, body: Buffer.concat(chunks) }));
@@ -166,17 +181,14 @@ function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = h
           response.on('error', () => finish(new ProviderError('读取供应商响应失败；请先核对供应商记录。', 'RESPONSE_ERROR', method !== 'GET')));
         });
         req.on('error', () => finish(new ProviderError('无法完成供应商请求；请检查网络并核对供应商记录。', 'NETWORK_ERROR', method !== 'GET')));
-        timer = setTimeout(() => {
-          finish(new ProviderError('请求超时；供应商可能已处理，请先核对记录再决定是否重试。', 'REQUEST_TIMEOUT', method !== 'GET'));
-          req.destroy();
-        }, remaining);
+        timer = setTimeout(timeout, remaining);
+        renewIdle(idleTimeoutMs - (Date.now() - started));
         signal?.addEventListener('abort', abortRequest, { once: true });
         if (signal?.aborted) { abortRequest(); return; }
         sent = true;
         req.end(body);
       } catch {
-        finish(new ProviderError('无法建立供应商连接，请检查配置。', 'CONNECTION_ERROR', method !== 'GET'));
-        req?.destroy();
+        if (finish(new ProviderError('无法建立供应商连接，请检查配置。', 'CONNECTION_ERROR', method !== 'GET'))) req?.destroy();
       }
     });
   };

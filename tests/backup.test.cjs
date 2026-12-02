@@ -466,3 +466,123 @@ test('missing listed file and declared nested directory are rejected before live
   await assert.rejects(api().restoreBackup({ store, source: destination }));
   assert.deepEqual(store.exportData(), before);
 });
+
+const NEW_TABLES = ['projects', 'planVersions', 'batchRuns', 'batchOutputs', 'documents'];
+// The previous release wrote backups whose data.json only listed the six
+// original tables; its application had no knowledge of the new ones.
+function downgradeToLegacyBackup(destination) {
+  editData(destination, snapshot => { for (const table of NEW_TABLES) delete snapshot.tables[table]; });
+}
+
+test('restores a legacy backup that lacks the new tables and reports eleven tables afterwards', async t => {
+  const { store, destination, open } = await backupFixture(t);
+  const expected = store.exportData();
+  downgradeToLegacyBackup(destination);
+  assert.equal(manifestAt(destination).version, 1);
+  const target = open('legacy-target');
+  seed(target, 'replace-me');
+  const result = await api().restoreBackup({ store: target, source: destination });
+  assert.equal(result.restored, true);
+  const current = target.exportData();
+  assert.equal(Object.keys(current.tables).length, 11);
+  assert.deepEqual(current, { ...expected, tables: { ...expected.tables, ...Object.fromEntries(NEW_TABLES.map(table => [table, []])) } });
+  assert.equal(target.get('providers', 'provider').name, 'original');
+  const reborn = open('legacy-reborn');
+  const rewritten = path.join(path.dirname(destination), 'legacy-rewritten');
+  await api().createBackup({ store: target, destination: rewritten });
+  await api().restoreBackup({ store: reborn, source: rewritten });
+  assert.deepEqual(reborn.exportData(), current);
+});
+
+test('explicit null tables are refused before restore touches any live files', async t => {
+  const { store, destination } = await backupFixture(t);
+  store.put('projects', { id: 'keep-project', name: 'Keep project', updatedAt: '2026-11-30T00:00:00.000Z' });
+  const before = store.exportData();
+  const filesBefore = fs.readdirSync(store.directory).sort();
+  for (const table of [...TABLES, ...NEW_TABLES]) {
+    editData(destination, snapshot => { snapshot.tables = structuredClone(before.tables); snapshot.tables[table] = null; });
+    await assert.rejects(api().restoreBackup({ store, source: destination }), /备份数据表/, table);
+    assert.deepEqual(store.exportData(), before, table);
+    assert.deepEqual(fs.readdirSync(store.directory).sort(), filesBefore, `${table}: no recovery/staging work before validation`);
+    assert.deepEqual(fs.readFileSync(path.join(store.assetsDirectory, 'picture.png')), PNG);
+    assert.deepEqual(fs.readFileSync(path.join(store.directory, 'credentials/provider.enc')), CIPHER);
+  }
+});
+
+test('round-trips new table records and rejects malformed ones in a checksummed backup', async t => {
+  const f = fixture(t);
+  const store = f.open('live');
+  seed(store);
+  const timestamp = '2026-11-30T00:00:00.000Z';
+  const item = { itemId: 'item-1', number: 1, name: 'cat', group: '', scene: 'cat', finalPrompt: 'a cat', size: '1024x1024', count: 1, referenceAssetIds: [] };
+  const version = { id: 'version-1', projectId: 'project', version: 1, schemaVersion: 1, title: 'Cats', commonRequirements: '', expectedCount: 1, items: [item], questions: [], validationErrors: [], createdAt: timestamp, confirmedAt: timestamp, confirmedModelBindingId: 'model' };
+  version.contentChecksum = require('../core/plan.cjs').planChecksum(version);
+  store.put('conversations', { ...store.get('conversations', 'conversation'), projectId: 'project' });
+  const records = {
+    projects: { id: 'project', name: '项目 A', conversationId: 'conversation', summary: '', expectedCount: 1, sourceConversationId: null, sourceSnapshot: [], sourceChecksum: null, referenceAssetIds: [], draftVersionId: version.id, confirmedVersionId: version.id, archived: false, lastTab: 'run', candidate: null, createdAt: timestamp, updatedAt: timestamp },
+    documents: { id: 'doc-1', fileName: '需求.md', format: 'md', text: '金币图标', charCount: 4, bytes: 12, createdAt: timestamp },
+    planVersions: version,
+    batchRuns: { id: 'run', requestId: 'run-request', projectId: 'project', conversationId: 'conversation', projectName: '项目 A', planVersion: 1, planVersionId: version.id, planChecksum: version.contentChecksum, modelBindingId: 'model', modelSnapshot: { ...store.get('models', 'model'), sizes: ['1024x1024'], maxImages: 1 }, providerSnapshot: store.get('providers', 'provider'), outputDirectory: path.join(f.root, 'external'), outputNeedsSelection: true, batchSize: 4, mode: 'batch', quality: null, status: 'paused', pauseReason: 'batch-complete', items: [{ ...item, attemptId: 'attempt', requestId: 'request', status: 'succeeded', taskId: null, outputId: 'output', referenceHashes: [], executionKey: digest('execution') }], completedSinceResume: 1, createdAt: timestamp, updatedAt: timestamp },
+    batchOutputs: { id: 'output', runId: 'run', projectId: 'project', planVersionId: version.id, itemId: item.itemId, attemptId: 'attempt', requestId: 'request', taskId: null, assetId: 'picture', generationStatus: 'succeeded', saveStatus: 'saved', plannedPath: null, actualPath: path.join(f.root, 'external', 'cat.png'), saveError: null, executionKey: digest('execution'), createdAt: timestamp, updatedAt: timestamp },
+  };
+  // The backup must be taken after the records exist, otherwise the restore below
+  // would legitimately produce empty new tables.
+  for (const [table, record] of Object.entries(records)) store.put(table, record);
+  const expected = store.exportData();
+  assert.equal(Object.keys(expected.tables).length, 11);
+  const destination = path.join(f.root, 'backup');
+  await api().createBackup({ store, destination });
+  const target = f.open('fresh');
+  await api().restoreBackup({ store: target, source: destination });
+  await api().createBackup({ store: target, destination: path.join(f.root, 'rewritten') });
+  const second = f.open('second');
+  await api().restoreBackup({ store: second, source: path.join(f.root, 'rewritten') });
+  assert.deepEqual(second.exportData(), expected);
+  assert.equal(manifestAt(path.join(f.root, 'rewritten')).version, 1);
+  for (const [label, mutate] of [
+    ['document invalid name', s => { s.tables.documents[0].fileName = '../secret.md'; }],
+    ['document wrong char count', s => { s.tables.documents[0].charCount = 100; }],
+    ['document excess text', s => { s.tables.documents[0].text = 'x'.repeat(100001); s.tables.documents[0].charCount = 100001; }],
+    ['message missing document', s => { s.tables.messages[0].documentIds = ['absent']; }],
+    ['snapshot missing document', s => { s.tables.tasks[0].snapshot.documentIds = ['absent']; }],
+    ['unknown table', s => { s.tables.projects = []; s.tables.surprise = []; }],
+    ['project without name', s => { s.tables.projects[0].name = 7; }],
+    ['project without updatedAt', s => { delete s.tables.projects[0].updatedAt; }],
+    ['plan version with non-integer version', s => { s.tables.planVersions[0].version = 1.5; }],
+    ['plan version with zero version', s => { s.tables.planVersions[0].version = 0; }],
+    ['plan version with non-array items', s => { s.tables.planVersions[0].items = {}; }],
+    ['plan version without projectId', s => { delete s.tables.planVersions[0].projectId; }],
+    ['batch run with invalid projectId', s => { s.tables.batchRuns[0].projectId = '../project'; }],
+    ['batch run with non-integer planVersion', s => { s.tables.batchRuns[0].planVersion = '1'; }],
+    ['batch run with unknown status', s => { s.tables.batchRuns[0].status = 'paused-by-user'; }],
+    ['batch output without runId', s => { delete s.tables.batchOutputs[0].runId; }],
+    ['batch output with non-string itemId', s => { s.tables.batchOutputs[0].itemId = 1; }],
+    ['batch output with unknown saveStatus', s => { s.tables.batchOutputs[0].saveStatus = 'done'; }],
+    ['non-object new table record', s => { s.tables.projects[0] = 'bad'; }],
+    ['plan orphan project', s => { s.tables.planVersions[0].projectId = 'absent'; }],
+    ['run orphan project', s => { s.tables.batchRuns[0].projectId = 'absent'; }],
+    ['output orphan run', s => { s.tables.batchOutputs[0].runId = 'absent'; }],
+    ['output unknown item', s => { s.tables.batchOutputs[0].itemId = 'absent'; }],
+    ['output authorization token', s => { s.tables.batchRuns[0].outputAuthorizationId = 'never-persist-me'; }],
+    ['project wrong draft owner', s => { s.tables.projects[0].draftVersionId = 'absent'; }],
+    ['project missing conversation', s => { s.tables.projects[0].conversationId = 'absent'; }],
+    ['plan duplicate item', s => { s.tables.planVersions[0].items.push(s.tables.planVersions[0].items[0]); }],
+    ['plan changed checksum', s => { s.tables.planVersions[0].items[0].finalPrompt = 'changed'; }],
+    ['run wrong plan', s => { s.tables.batchRuns[0].planVersionId = 'absent'; }],
+    ['run changed frozen prompt', s => { s.tables.batchRuns[0].items[0].finalPrompt = 'changed'; }],
+    ['run duplicate attempt', s => { s.tables.batchRuns[0].items.push(s.tables.batchRuns[0].items[0]); }],
+    ['run invalid snapshot', s => { s.tables.batchRuns[0].modelSnapshot = {}; }],
+    ['output wrong project', s => { s.tables.batchOutputs[0].projectId = 'absent'; }],
+    ['output wrong plan', s => { s.tables.batchOutputs[0].planVersionId = 'absent'; }],
+    ['output nonexistent task', s => { s.tables.batchOutputs[0].taskId = 'absent'; }],
+    ['output unknown generation status', s => { s.tables.batchOutputs[0].generationStatus = 'maybe'; }],
+  ]) {
+    const before = target.exportData();
+    const copy = path.join(f.root, `reject-${label.replace(/\W+/g, '-')}`);
+    await api().createBackup({ store: target, destination: copy });
+    // Deep copy: every mutation below must only affect its own backup, never the shared expectation.
+    editData(copy, s => { s.tables = structuredClone(expected.tables); mutate(s); });
+    await assert.rejects(api().restoreBackup({ store: target, source: copy }), undefined, label);
+    assert.deepEqual(target.exportData(), before, label);
+  }
+});

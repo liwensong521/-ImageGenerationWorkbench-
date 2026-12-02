@@ -1,7 +1,7 @@
 {
   "name": "image-generation-workbench",
   "productName": "ImagineWorkbench",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local-first personal AI chat and image generation workbench",
   "private": true,
   "main": "app/main.cjs",
@@ -17,5 +17,11 @@
   },
   "devDependencies": {
     "electron": "45.5.0"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "1.0.13",
+    "mammoth": "1.13.0",
+    "pdfjs-dist": "6.5.438",
+    "yauzl": "3.4.0"
   }
 }

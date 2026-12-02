@@ -6,6 +6,7 @@ const path = require('node:path');
 const { createStore } = require('../core/store.cjs');
 const { createVault } = require('../core/vault.cjs');
 
+const TABLES = ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets'];
 function temporary(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'imagine-store-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -127,4 +128,94 @@ test('full snapshots preserve settings and reject duplicate or secret-bearing im
     assert.throws(() => store.replaceData(secret), /敏感/);
     assert.deepEqual(store.exportData(), snapshot);
   } finally { store.close(); }
+});
+
+// A database written by the previous release: user_version=1 and only the six
+// original tables. Built with raw SQLite so the test does not depend on the
+// current store to produce the legacy layout.
+function legacyDatabase(directory) {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(directory, 'workbench.sqlite'));
+  for (const table of ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets', 'settings']) {
+    db.exec(`CREATE TABLE ${table} (id TEXT PRIMARY KEY, data TEXT NOT NULL CHECK (json_valid(data)))`);
+  }
+  db.prepare('INSERT INTO providers(id,data) VALUES(?,?)').run('alpha', JSON.stringify({ id: 'alpha', name: 'Legacy' }));
+  db.exec('PRAGMA user_version=1');
+  db.close();
+}
+function userVersion(directory) {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(directory, 'workbench.sqlite'));
+  try { return db.prepare('PRAGMA user_version').get().user_version; } finally { db.close(); }
+}
+const NEW_TABLES = ['projects', 'planVersions', 'batchRuns', 'batchOutputs', 'documents'];
+
+test('opens a user_version=1 database, upgrades it to 3, keeps its rows and lists five new empty tables', t => {
+  const directory = temporary(t);
+  legacyDatabase(directory);
+  const store = createStore({ directory });
+  try {
+    for (const table of NEW_TABLES) assert.deepEqual(store.list(table), [], table);
+    assert.equal(store.get('providers', 'alpha').name, 'Legacy');
+    assert.deepEqual(Object.keys(store.exportData().tables).sort(), [...TABLES, ...NEW_TABLES].sort());
+    store.put('projects', { id: 'project', name: 'Kept' });
+  } finally { store.close(); }
+  assert.equal(userVersion(directory), 3);
+  // Close the reopened handle: Windows refuses to delete a directory held open by a leaked store.
+  const reopened = createStore({ directory });
+  try { assert.equal(reopened.get('projects', 'project').name, 'Kept'); } finally { reopened.close(); }
+});
+
+test('refuses a database written by a newer release without touching it', t => {
+  const directory = temporary(t);
+  createStore({ directory }).close();
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(directory, 'workbench.sqlite'));
+  db.exec('PRAGMA user_version=4');
+  db.close();
+  assert.throws(() => createStore({ directory }), /较新版本/);
+  assert.equal(userVersion(directory), 4);
+});
+
+test('replaceData treats tables absent from an old snapshot as empty but still rejects unknown or missing legacy tables', t => {
+  const store = createStore({ directory: temporary(t) });
+  try {
+    // A pre-batch snapshot: every legacy table present, the four new ones absent.
+    const old = { tables: { providers: [{ id: 'alpha', name: 'Original' }], models: [], conversations: [], messages: [], tasks: [], assets: [] }, settings: [] };
+    store.put('projects', { id: 'stale', name: 'Discard' });
+    store.put('batchOutputs', { id: 'stale-output', runId: 'run', itemId: '1', saveStatus: 'saved' });
+    assert.deepEqual(store.replaceData(old), { records: 1 });
+    assert.deepEqual(store.list('providers'), [{ id: 'alpha', name: 'Original' }]);
+    for (const table of NEW_TABLES) assert.deepEqual(store.list(table), [], table);
+    const restored = store.exportData();
+    assert.deepEqual(Object.keys(restored.tables).sort(), [...TABLES, ...NEW_TABLES].sort());
+    const { messages: _omitted, ...withoutMessages } = old.tables;
+    for (const tables of [
+      { ...old.tables, unknown: [] },
+      withoutMessages,
+      { providers: old.tables.providers },
+      { ...old.tables, projects: {} },
+      ...[...TABLES, ...NEW_TABLES].flatMap(table => [null, undefined].map(value => ({ ...old.tables, [table]: value }))),
+    ]) {
+      assert.throws(() => store.replaceData({ ...old, tables }), /备份数据(库结构|表)无效/);
+    }
+    assert.deepEqual(store.exportData(), restored, 'rejected snapshots must not change stored data');
+  } finally { store.close(); }
+});
+
+
+test('upgrades a version 2 batch database while preserving projects and adding document storage', t => {
+  const directory = temporary(t);
+  legacyDatabase(directory);
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(directory, 'workbench.sqlite'));
+  for (const table of ['projects', 'planVersions', 'batchRuns', 'batchOutputs']) db.exec(    'CREATE TABLE ' + table + ' (id TEXT PRIMARY KEY, data TEXT NOT NULL CHECK (json_valid(data)))');
+  db.prepare('INSERT INTO projects(id,data) VALUES(?,?)').run('kept', JSON.stringify({id: 'kept', name: '旧项目'}));
+  db.exec('PRAGMA user_version=2'); db.close();
+  const store = createStore({ directory });
+  try {
+    assert.equal(store.get('projects', 'kept').name, '旧项目');
+    assert.deepEqual(store.list('documents'), []);
+  } finally { store.close(); }
+  assert.equal(userVersion(directory), 3);
 });

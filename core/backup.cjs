@@ -5,11 +5,17 @@ const fsp = fs.promises;
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { TextDecoder } = require('node:util');
+const { validatePlan, planChecksum } = require('./plan.cjs');
 const { validateBaseUrl } = require('./network.cjs');
 
 const FORMAT = 'imagine-workbench-backup';
 const VERSION = 1;
-const TABLES = ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets'];
+// Table order follows the store. Backups from before batch creation lack the
+// OPTIONAL tables; those restore as empty, while unknown names are rejected.
+const TABLES = ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets', 'projects', 'planVersions', 'batchRuns', 'batchOutputs', 'documents'];
+const OPTIONAL_TABLES = new Set(['projects', 'planVersions', 'batchRuns', 'batchOutputs', 'documents']);
+const RUN_STATUSES = ['running', 'pausing', 'paused', 'completed', 'cancelled'];
+const SAVE_STATUSES = ['pending', 'saving', 'saved', 'failed', 'skipped'];
 const QUALITIES = ['auto', 'low', 'medium', 'high', 'standard', 'hd'];
 const MAX_IMAGE = 20 * 1024 * 1024;
 const MAX_CREDENTIAL = 32 * 1024;
@@ -23,7 +29,7 @@ const HASH = /^[a-f0-9]{64}$/;
 const IMAGE_NAME = /^[a-zA-Z0-9_-]{1,128}\.(png|jpg|webp)$/;
 const CREDENTIAL_NAME = /^[a-zA-Z0-9_-]{1,128}\.enc$/;
 const RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])\./i;
-const SECRET_FIELDS = new Set(['apikey', 'authorization', 'password', 'secretkey', 'clientsecret', 'accesstoken', 'refreshtoken', 'privatekey', 'encryptionkey', 'credentials']);
+const SECRET_FIELDS = new Set(['apikey', 'authorization', 'password', 'secretkey', 'clientsecret', 'accesstoken', 'refreshtoken', 'privatekey', 'encryptionkey', 'credentials', 'outputauthorizationid', 'authorizationid']);
 const own = (object, key) => Object.hasOwn(object, key);
 
 function fail(message, code = 'INVALID_BACKUP') {
@@ -144,18 +150,21 @@ function checkRecord(record, table) {
   for (const key of ['createdAt', 'updatedAt']) {
     if (record[key] && !Number.isFinite(Date.parse(record[key]))) fail('备份记录时间无效。');
   }
-  for (const key of ['enabled', 'favorite', 'stream', 'streamUsage', 'referenceImages']) optionalType(record, key, 'boolean');
+  for (const key of ['enabled', 'favorite', 'stream', 'streamUsage', 'referenceImages', 'vision']) optionalType(record, key, 'boolean');
   // These fields existed before the optional model additions and are read without
   // fallbacks by service.state(), conversation opening, and task reuse.
   if (table === 'conversations' && (typeof record.updatedAt !== 'string' || !record.updatedAt)) fail('备份会话缺少更新时间。');
   if (table === 'tasks' && !object(record.snapshot)) fail('备份任务缺少历史快照。');
   if (table === 'tasks' && ['queued', 'running'].includes(record.status)) checkId(record.assistantMessageId);
   for (const key of ['assetIds', 'referenceAssetIds']) if (own(record, key)) idArray(record[key]);
+  if (own(record, 'documentIds')) { idArray(record.documentIds); if (record.documentIds.length > 6) fail('备份单条消息文档数量无效。'); }
   if (own(record, 'snapshot')) {
     if (!object(record.snapshot)) fail('历史快照结构无效。');
     for (const key of ['providerName', 'modelName', 'modelId', 'prompt']) optionalType(record.snapshot, key, 'string');
     if (own(record.snapshot, 'params') && !object(record.snapshot.params)) fail('历史快照参数无效。');
+    if (own(record.snapshot, 'documentIds')) idArray(record.snapshot.documentIds);
     if (own(record.snapshot, 'referenceAssetIds')) idArray(record.snapshot.referenceAssetIds);
+    if (own(record.snapshot, 'analysisAssetIds')) { idArray(record.snapshot.analysisAssetIds); if (record.snapshot.analysisAssetIds.length > 48) fail('备份对话截图数量无效。'); }
     for (const key of ['providerId', 'modelBindingId']) if (own(record.snapshot, key)) checkId(record.snapshot[key]);
     if (own(record.snapshot, 'kind') && !['chat', 'image'].includes(record.snapshot.kind)) fail('历史快照类型无效。');
   }
@@ -171,6 +180,11 @@ function checkRecord(record, table) {
     }
   }
   if (table === 'messages' && own(record, 'role') && !['user', 'assistant', 'system'].includes(record.role)) fail('备份消息角色无效。');
+  if (table === 'documents') {
+    if (typeof record.fileName !== 'string' || !record.fileName.trim() || record.fileName.length > 255 || /[\\/\x00-\x1f]/.test(record.fileName)
+        || !['txt', 'md', 'docx', 'pdf'].includes(record.format) || !Number.isSafeInteger(record.bytes) || record.bytes < 1 || record.bytes > 10 * 1024 * 1024
+        || typeof record.text !== 'string' || !record.text.trim() || record.text.length > 100000 || record.charCount !== record.text.length) fail('备份文档内容或元数据无效。');
+  }
   if (table === 'assets') {
     checkName(record.fileName, IMAGE_NAME);
     const mime = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' }[path.extname(record.fileName).slice(1)];
@@ -178,16 +192,119 @@ function checkRecord(record, table) {
     if (own(record, 'bytes') && (!Number.isSafeInteger(record.bytes) || record.bytes < 12 || record.bytes > MAX_IMAGE)) fail('图片大小元数据无效或超过 20 MB。');
     if (own(record, 'sha256') && (typeof record.sha256 !== 'string' || !HASH.test(record.sha256))) fail('图片校验元数据无效。');
   }
+  // Minimal shape checks for the batch creation tables: only the fields later
+  // tasks read without a fallback are required here. Status strings are fixed
+  // contracts shared with core/service.cjs recovery.
+  if (table === 'projects') {
+    if (typeof record.name !== 'string') fail('备份项目缺少名称。');
+    if (typeof record.updatedAt !== 'string' || !record.updatedAt) fail('备份项目缺少更新时间。');
+    if (own(record, 'materials')) {
+      if (!Array.isArray(record.materials) || record.materials.length > 200 || !Number.isSafeInteger(record.materialsRevision) || record.materialsRevision < 0 || record.materialsConfirmedRevision !== null && record.materialsConfirmedRevision !== record.materialsRevision) fail('备份素材清单修订无效。');
+      const ids = new Set();
+      for (const row of record.materials) {
+        if (!object(row)) fail('备份素材项格式无效。');
+        checkId(row.id); if (ids.has(row.id)) fail('备份素材 ID 重复。'); ids.add(row.id);
+        if (typeof row.name !== 'string' || !row.name.trim() || row.name.length > 200 || typeof row.description !== 'string' || row.description.length > 4000 || typeof row.group !== 'string' || row.group.length > 200 || typeof row.selected !== 'boolean') fail('备份素材字段无效。');
+        idArray(row.sourceAssetIds); if (row.sourceAssetIds.length > 12) fail('备份素材来源截图数量无效。');
+      }
+    }
+  }
+  if (table === 'planVersions') {
+    if (own(record, 'materialsRevision') && (!Number.isSafeInteger(record.materialsRevision) || record.materialsRevision < 0)) fail('备份文档素材修订无效。');
+    checkId(record.projectId);
+    if (!Number.isInteger(record.version) || record.version < 1) fail('备份计划版本号无效。');
+    if (!Array.isArray(record.items)) fail('备份计划条目无效。');
+  }
+  if (table === 'batchRuns') {
+    checkId(record.projectId);
+    if (!Number.isInteger(record.planVersion) || record.planVersion < 1) fail('备份批次计划版本号无效。');
+    if (typeof record.status !== 'string' || !RUN_STATUSES.includes(record.status)) fail('备份批次状态无效。');
+  }
+  if (table === 'batchOutputs') {
+    checkId(record.runId);
+    if (typeof record.itemId !== 'string' || !record.itemId) fail('备份批次输出条目无效。');
+    if (typeof record.saveStatus !== 'string' || !SAVE_STATUSES.includes(record.saveStatus)) fail('备份批次输出保存状态无效。');
+  }
   if (Buffer.byteLength(JSON.stringify(record)) > MAX_RECORD) fail('备份单条记录超过 8 MB 上限。');
+}
+function checkBatchRelations(tables) {
+  const maps = Object.fromEntries(TABLES.map(table => [table, new Map((tables[table] || []).map(row => [row.id, row]))]));
+  const required = (table, id) => { checkId(id); const row = maps[table].get(id); if (!row) fail('备份批量创作记录关联不存在。'); return row; };
+  const validHash = value => typeof value === 'string' && HASH.test(value);
+  const quantity = value => value === null || Number.isInteger(value) && value >= 1 && value <= 200;
+  const optionalId = value => { if (value !== null && value !== undefined) checkId(value); };
+  const status = value => ['pending', 'queued', 'running', 'succeeded', 'failed', 'uncertain', 'skipped', 'cancelled'].includes(value);
+  for (const project of maps.projects.values()) {
+    const conversation = required('conversations', project.conversationId);
+    if (conversation.projectId !== project.id || !quantity(project.expectedCount) || typeof project.summary !== 'string' || typeof project.archived !== 'boolean' || !['plan', 'doc', 'run'].includes(project.lastTab)) fail('备份项目字段或对话关联无效。');
+    optionalId(project.sourceConversationId); idArray(project.referenceAssetIds);
+    if (project.referenceAssetIds.length > 4 || !Array.isArray(project.sourceSnapshot) || project.sourceSnapshot.some(message => !object(message) || !['user', 'assistant', 'system'].includes(message.role) || typeof message.content !== 'string')) fail('备份来源快照或参考图字段无效。');
+    if (project.sourceChecksum !== null && !validHash(project.sourceChecksum)) fail('备份来源校验值无效。');
+    for (const field of ['draftVersionId', 'confirmedVersionId']) if (project[field] !== null) {
+      const version = required('planVersions', project[field]);
+      if (version.projectId !== project.id || field === 'confirmedVersionId' && !version.confirmedAt) fail('备份项目文档关联无效。');
+    }
+  }
+  const versions = new Set();
+  for (const version of maps.planVersions.values()) {
+    required('projects', version.projectId);
+    const check = validatePlan(version, { preserveFinalPrompts: true });
+    if (version.schemaVersion !== 1 || check.structuralErrors.length || version.items.some(item => !item.itemId) || !validHash(version.contentChecksum) || planChecksum(version) !== version.contentChecksum || !Array.isArray(version.validationErrors)) fail('备份计划结构或内容校验无效。');
+    const key = `${version.projectId}:${version.version}`;
+    if (versions.has(key)) fail('备份包含重复文档版本。'); versions.add(key);
+    if (version.confirmedAt !== null && (typeof version.confirmedAt !== 'string' || !Number.isFinite(Date.parse(version.confirmedAt)))) fail('备份计划确认时间无效。');
+    if (version.confirmedAt) { checkId(version.confirmedModelBindingId); if (version.questions.length || !Number.isInteger(version.expectedCount)) fail('备份已确认计划仍有待澄清项。'); }
+  }
+  for (const run of maps.batchRuns.values()) {
+    const project = required('projects', run.projectId), version = required('planVersions', run.planVersionId);
+    checkId(run.requestId); checkId(run.modelBindingId);
+    if (run.conversationId !== project.conversationId || version.projectId !== project.id || !version.confirmedAt || run.planVersion !== version.version || run.planChecksum !== version.contentChecksum) fail('备份批次版本或项目关联无效。');
+    if (!object(run.modelSnapshot) || !object(run.providerSnapshot) || run.modelSnapshot.id !== run.modelBindingId || run.modelSnapshot.providerId !== run.providerSnapshot.id || run.modelSnapshot.kind !== 'image') fail('备份批次模型快照无效。');
+    checkId(run.providerSnapshot.id); checkRecord(run.modelSnapshot, 'models'); checkRecord(run.providerSnapshot, 'providers');
+    if (!Array.isArray(run.modelSnapshot.sizes) || !run.modelSnapshot.sizes.length || typeof run.modelSnapshot.modelId !== 'string' || typeof run.providerSnapshot.baseUrl !== 'string' || typeof run.projectName !== 'string' || !Number.isInteger(run.batchSize) || run.batchSize < 1 || run.batchSize > 200 || !['batch', 'continuous'].includes(run.mode) || run.quality !== null && !QUALITIES.includes(run.quality)) fail('备份批次请求配置无效。');
+    if (run.outputDirectory !== null && typeof run.outputDirectory !== 'string' || typeof run.outputNeedsSelection !== 'boolean' || !Array.isArray(run.items) || !run.items.length || run.items.length > 200) fail('备份批次目录或条目无效。');
+    const itemIds = new Set(), attempts = new Set(), requests = new Set();
+    for (const item of run.items) {
+      checkId(item.itemId); checkId(item.attemptId); checkId(item.requestId); optionalId(item.taskId); optionalId(item.outputId);
+      const source = version.items.find(row => row.itemId === item.itemId);
+      if (!source || item.finalPrompt !== source.finalPrompt || item.size !== source.size || item.count !== 1 || JSON.stringify(item.referenceAssetIds) !== JSON.stringify(source.referenceAssetIds) || !status(item.status) || !validHash(item.executionKey) || !Array.isArray(item.referenceHashes) || item.referenceHashes.length !== item.referenceAssetIds.length || item.referenceHashes.some(hash => !validHash(hash))) fail('备份批次条目快照无效。');
+      if (itemIds.has(item.itemId) || attempts.has(item.attemptId) || requests.has(item.requestId)) fail('备份批次条目或尝试标识重复。');
+      itemIds.add(item.itemId); attempts.add(item.attemptId); requests.add(item.requestId);
+      if (item.outputId) { const output = required('batchOutputs', item.outputId); if (output.runId !== run.id || output.itemId !== item.itemId || output.attemptId !== item.attemptId) fail('备份当前输出关联无效。'); }
+      if (item.taskId) required('tasks', item.taskId);
+    }
+  }
+  for (const output of maps.batchOutputs.values()) {
+    const run = required('batchRuns', output.runId);
+    checkId(output.itemId); checkId(output.attemptId); checkId(output.requestId); optionalId(output.taskId); optionalId(output.assetId);
+    if (output.projectId !== run.projectId || output.planVersionId !== run.planVersionId || !run.items.some(item => item.itemId === output.itemId) || !status(output.generationStatus) || !validHash(output.executionKey)) fail('备份输出项目、版本或状态无效。');
+    for (const field of ['plannedPath', 'actualPath', 'saveError']) if (output[field] !== null && typeof output[field] !== 'string') fail('备份输出路径或错误无效。');
+    if (output.outputDirectory !== undefined && output.outputDirectory !== null && (typeof output.outputDirectory !== 'string' || !path.isAbsolute(output.outputDirectory))) fail('备份输出原始目录无效。');
+    if (output.actualPath && output.outputDirectory) {
+      const relative = path.relative(output.outputDirectory, output.actualPath);
+      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) fail('备份输出路径不在原始目录内。');
+    }
+    if (output.saveHistory !== undefined && (!Array.isArray(output.saveHistory) || output.saveHistory.some(entry => entry === null || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.actualPath !== 'string' || typeof entry.outputDirectory !== 'string' || !validHash(entry.sha256)))) fail('备份输出保存历史无效。');
+    if (output.saveStatus === 'saved' && (!output.actualPath || !output.assetId || output.generationStatus !== 'succeeded')) fail('备份已保存输出缺少真实素材记录。');
+    // Assets and reference images can legitimately be deleted from the gallery;
+    // their historical IDs remain, while restore never grants external write access.
+    if (output.taskId) {
+      const task = required('tasks', output.taskId);
+      if (!output.reusedFrom && (task.runId !== run.id || task.itemId !== output.itemId || task.attemptId !== output.attemptId || task.requestId !== output.requestId)) fail('备份输出任务关联无效。');
+    }
+    if (output.reusedFrom) { const source = required('batchOutputs', output.reusedFrom); if (source.assetId !== output.assetId || source.executionKey !== output.executionKey || source.generationStatus !== 'succeeded') fail('备份复用来源无效。'); }
+  }
 }
 function checkSnapshot(snapshot) {
   keys(snapshot, ['tables', 'settings']);
-  keys(snapshot.tables, TABLES);
+  // No key outside TABLES; every pre-batch table must be present.
+  keys(snapshot.tables, TABLES, TABLES.filter(table => !OPTIONAL_TABLES.has(table)));
   checkTree(snapshot);
   let count = 0;
   const assetNames = new Set();
   for (const table of TABLES) {
-    const rows = snapshot.tables[table];
+    // A pre-batch backup omits the new tables; they restore as empty.
+    const rows = OPTIONAL_TABLES.has(table) && !Object.hasOwn(snapshot.tables, table) ? [] : snapshot.tables[table];
     if (!Array.isArray(rows) || rows.length > MAX_ENTRIES) fail('备份数据表无效或记录过多。');
     const ids = new Set();
     for (const row of rows) {
@@ -212,6 +329,13 @@ function checkSnapshot(snapshot) {
     settings.add(setting.id);
     if (Buffer.byteLength(JSON.stringify(setting)) > MAX_RECORD) fail('备份单条设置超过 8 MB 上限。');
   }
+  const documentIds = new Set((snapshot.tables.documents || []).map(document => document.id));
+  for (const row of [...snapshot.tables.messages, ...snapshot.tables.tasks]) {
+    for (const documentId of [...(row.documentIds || []), ...(row.snapshot?.documentIds || [])]) {
+      if (!documentIds.has(documentId)) fail('备份引用的文档不存在。');
+    }
+  }
+  checkBatchRelations(snapshot.tables);
   if (Buffer.byteLength(JSON.stringify(snapshot)) > MAX_DATA) fail('备份数据库超过 64 MB 上限。');
 }
 // JSON.parse silently accepts duplicate object keys. Check lexical object keys

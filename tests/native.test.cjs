@@ -14,7 +14,9 @@ function setup({ selected = { canceled: false, filePaths: [path.join(os.tmpdir()
   const calls = [];
   const store = { directory: path.join(os.tmpdir(), 'native-test-live') };
   const native = vm.runInNewContext(`${factory}; createNative()`, {
-    path, store, window: {},
+    path, store, window: {}, shell: {},
+    createNativeOutput: require('../app/native-output.cjs').createNativeOutput,
+    createDocumentImporter: require('../app/native-documents.cjs').createDocumentImporter,
     dialog: {
       showOpenDialog: async () => selected,
       showMessageBox: async (_window, options) => { calls.push({ type: 'confirm', options }); return { response: confirmed }; },

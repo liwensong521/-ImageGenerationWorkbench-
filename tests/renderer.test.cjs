@@ -37,15 +37,461 @@ async function harness(options = {}) {
   let state = options.state || initial();
   let formValues = {};
   const document = { getElementById: get, querySelectorAll() { return []; }, addEventListener() {}, createElement() { return new Element(); } };
-  const context = vm.createContext({ document, window: { workbench: { invoke: async (method, payload) => { calls.push({ method, payload: JSON.parse(JSON.stringify(payload || {})) }); if (options.invoke) { const value = await options.invoke(method, payload, state); if (value !== undefined) return value; } if (method === 'state.get') return state; throw new Error(`Unexpected IPC ${method}`); }, subscribe(callback) { context.receive = callback; } }, location: { reload() {} } }, navigator: { clipboard: { async writeText() {} } }, crypto: { randomUUID: (() => { let id = 0; return () => `request-${++id}`; })() }, Intl, Map, Set, setTimeout() { return 1; }, clearTimeout() {}, FormData: class { get(name) { return formValues[name] ?? ''; } has(name) { return Boolean(formValues[name]); } }, console });
+  const invoke = async (method, payload) => {
+    calls.push({ method, payload: JSON.parse(JSON.stringify(payload || {})) });
+    if (options.invoke) { const value = await options.invoke(method, payload, state); if (value !== undefined) return value; }
+    if (method === 'state.get') return state;
+    throw new Error(`Unexpected IPC ${method}`);
+  };
+  const context = vm.createContext({ document, window: { workbench: { invoke: async (method, payload, resultOptions) => {
+    const value = await invoke(method, payload);
+    return resultOptions?.envelope === true ? { ok: true, data: value } : value;
+  }, subscribe(callback) { context.receive = callback; } }, location: { reload() {} } }, navigator: { clipboard: { async writeText() {} } }, crypto: { randomUUID: (() => { let id = 0; return () => `request-${++id}`; })() }, Intl, Map, Set, setTimeout() { return 1; }, clearTimeout() {}, FormData: class { get(name) { return formValues[name] ?? ''; } has(name) { return Boolean(formValues[name]); } }, console });
+  if (fs.existsSync(path.join(__dirname, '../app/renderer/batch.js'))) vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch.js'), 'utf8'), context);
   vm.runInContext(source, context, { filename: 'renderer.js' });
   await settle();
-  const renderer = vm.runInContext('({ data, ui, submitTask, renderAll, renderComposer, renderHistory, renderGallery, renderTask, modelEditor, reuseTask, handleClick, refresh, receiveEvent, finishConfirm })', context);
+  const renderer = vm.runInContext('({ batch: typeof batchUI === "undefined" ? undefined : batchUI, data, ui, submitTask, renderAll, renderComposer, renderHistory, renderGallery, renderTask, modelEditor, reuseTask, handleClick, refresh, receiveEvent, finishConfirm })', context);
   return { ...renderer, context, get, calls, setState(value) { state = value; }, form(values) { formValues = values; }, run(code) { return vm.runInContext(code, context); }, async click(dataset) { const button = new Element(); button.dataset = dataset; await renderer.handleClick({ target: { closest: () => button } }); } };
 }
 function draft(h, prompt = '测试提示词') { h.ui.conversationId = 'c'; h.get('prompt').value = prompt; h.renderComposer(); }
 function submitted(h) { return h.calls.filter(call => call.method === 'task.submit'); }
 function accepted(payload, status = 'queued') { return { id: 't', requestId: payload.requestId, conversationId: payload.conversationId, status, snapshot: { providerName: '供应商', modelName: '模型', kind: payload.kind, prompt: payload.prompt, params: payload.params } }; }
+
+const projectFixture = overrides => ({ id: 'pr', name: '系列项目', conversationId: 'pc', summary: '统一风格', expectedCount: 1, materials: [{ id: 'i1', name: '第一张', description: '主体画面', selected: true, sourceAssetIds: [] }], materialsRevision: 1, materialsConfirmedRevision: 1, referenceAssetIds: [], draftVersionId: 'v1', confirmedVersionId: null, archived: false, lastTab: 'plan', candidate: null, createdAt: '2026-11-30T01:00:00Z', ...overrides });
+const versionFixture = overrides => ({ id: 'v1', projectId: 'pr', version: 1, title: '图片指令文档', commonRequirements: '统一风格', expectedCount: 1, items: [{ itemId: 'i1', number: 1, name: '第一张', group: '主题', scene: '主体画面', finalPrompt: '统一风格\n主体画面', size: '1024x1024', count: 1, referenceAssetIds: [] }], questions: [], validationErrors: [], confirmedAt: null, ...overrides });
+const batchState = overrides => initial({ models: [model, { ...model, id: 'im', kind: 'image', sizes: ['1024x1024'], qualities: ['hd'], referenceImages: true }], projects: [projectFixture()], planVersions: [versionFixture()], batchRuns: [], batchOutputs: [], ...overrides });
+const batchAction = (h, action, extra = {}) => h.batch.click({ batchAction: action, ...extra });
+
+// Model the relevant browser boundary: replacing content destroys its scroller,
+// and setting scrollTop clamps to layout height. Other tests keep the minimal DOM.
+function batchScrollDOM(h) {
+  let mounted = null, height = 1200;
+  const content = h.get('batch-content'), originalGet = h.context.document.getElementById;
+  h.context.document.getElementById = id => id === 'batch-messages' ? mounted : originalGet(id);
+  content.querySelector = selector => selector === '#batch-messages' ? mounted : null;
+  Object.defineProperty(content, 'innerHTML', {
+    get() { return this.markup || ''; },
+    set(value) {
+      this.markup = value; mounted = null;
+      if (!value.includes('id="batch-messages"')) return;
+      mounted = new Element('batch-messages'); mounted.clientHeight = 200; mounted.scrollHeight = height;
+      let top = 0;
+      Object.defineProperty(mounted, 'scrollTop', { get: () => top, set(value) { top = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); } });
+    },
+  });
+  return { current: () => mounted, height(value) { height = value; } };
+}
+
+// These behaviors would break if refresh replaced draft state or request identity,
+// if received AI text mutated versions, or if uncertain used ordinary resume.
+test('renderer recreates a coded rejection from plain IPC data without relying on bridged Error properties', async () => {
+  const h = await harness();
+  h.context.window.workbench.invoke = async (method, payload, resultOptions) => {
+    assert.equal(method, 'project.chat'); assert.equal(resultOptions?.envelope, true);
+    return { ok: false, error: '单次上下文超过预算。', code: 'PROJECT_CONTEXT_LIMIT' };
+  };
+  await assert.rejects(h.run("api('project.chat', {projectId:'pr'})"), error => error.code === 'PROJECT_CONTEXT_LIMIT' && /预算/.test(error.message));
+  h.context.window.workbench.invoke = async () => { throw Error('IPC disconnected'); };
+  await assert.rejects(h.run("api('project.chat', {projectId:'pr'})"), error => error.code === undefined && /IPC disconnected/.test(error.message));
+});
+
+test('batch navigation creates a project with stable request identity and source snapshot intent', async () => {
+  const h = await harness({ state: batchState(), invoke(method) { if (method === 'project.create') return projectFixture(); } });
+  await h.click({ view: 'batch' });
+  assert.equal(h.get('batch-view').hidden, false);
+  await h.batch.create('c'); await h.batch.create('c');
+  const calls = h.calls.filter(call => call.method === 'project.create');
+  assert.equal(calls[0].payload.sourceConversationId, 'c'); assert.equal(calls[0].payload.requestId, calls[1].payload.requestId);
+  assert.equal(h.batch.state.projectId, 'pr');
+});
+
+test('document artifact escapes model text and opens its exact generated version without manual apply', async () => {
+  const v = versionFixture({ id: 'v2', version: 2, title: '<img src=x onerror=1>' });
+  const h = await harness({ state: batchState({ planVersions: [versionFixture(), v], messages: [{ conversationId: 'pc', role: 'assistant', content: '<script>raw</script>', planVersionId: 'v2' }] }) });
+  await h.batch.open('pr');
+  assert.match(h.get('batch-content').innerHTML, /&lt;script&gt;raw/); assert.doesNotMatch(h.get('batch-content').innerHTML, /<script>|<img src=x/);
+  await batchAction(h, 'open-document', { versionId: 'v2' });
+  assert.equal(h.batch.state.versionId, 'v2'); assert.match(h.get('batch-content').innerHTML, /&lt;img src=x onerror=1&gt;/);
+  assert.equal(h.calls.some(call => call.method === 'plan.apply'), false);
+});
+
+test('selected confirmed version is read-only but exports that exact version', async () => {
+  const h = await harness({ state: batchState({ planVersions: [versionFixture({ confirmedAt: '2026-11-30', confirmedModelBindingId: 'im' }), versionFixture({ id: 'v2', version: 2 })], projects: [projectFixture({ draftVersionId: 'v2', confirmedVersionId: 'v1' })] }), invoke(method) { if (method === 'plan.exportMarkdown') return { canceled: true }; } });
+  await h.batch.open('pr'); h.batch.state.tab = 'doc'; h.batch.state.versionId = 'v1'; h.batch.render();
+  assert.match(h.get('batch-content').innerHTML, /已确认.*只读/s);
+  await batchAction(h, 'save-document'); assert.equal(h.calls.some(call => call.method === 'plan.update'), false);
+  await batchAction(h, 'export'); assert.equal(h.calls.find(call => call.method === 'plan.exportMarkdown').payload.versionId, 'v1');
+});
+
+test('batch drafts survive refresh and tab switches while new versions never overwrite the base', async () => {
+  const h = await harness({ state: batchState(), invoke(method) { if (method === 'plan.update') return versionFixture({ id: 'v2', version: 2 }); } });
+  await h.batch.open('pr'); h.batch.state.tab = 'doc'; h.batch.render();
+  h.batch.input({ dataset: { batchField: 'commonRequirements' }, value: '未保存的新要求' });
+  await h.refresh(); await batchAction(h, 'tab', { tab: 'plan' }); await batchAction(h, 'tab', { tab: 'doc' });
+  assert.match(h.get('batch-content').innerHTML, /未保存的新要求/);
+  await batchAction(h, 'save-document');
+  const call = h.calls.find(call => call.method === 'plan.update'); assert.equal(call.payload.versionId, 'v1'); assert.equal(call.payload.commonRequirements, '未保存的新要求');
+});
+
+test('plan request unknown outcome retains requestId; acceptance plus refresh failure blocks reissue', async () => {
+  let accept = false; let failRefresh = false;
+  const h = await harness({ state: batchState(), invoke(method, payload) { if (method === 'plan.generate') { if (!accept) throw new Error('断开'); failRefresh = true; return { id: 'pt', conversationId: 'pc', status: 'queued', requestId: payload.requestId }; } if (method === 'state.get' && failRefresh) throw new Error('刷新失败'); } });
+  await h.batch.open('pr'); h.batch.input({ dataset: { batchField: 'chatModel' }, value: 'm' });
+  await batchAction(h, 'generate'); await batchAction(h, 'generate'); accept = true; await batchAction(h, 'generate'); await batchAction(h, 'generate');
+  const calls = h.calls.filter(call => call.method === 'plan.generate'); assert.equal(calls.length, 3); assert.equal(new Set(calls.map(call => call.payload.requestId)).size, 1);
+  assert.match(h.get('batch-notice').textContent, /已受理.*勿.*重/);
+});
+
+test('running batch locks document changes while allowing ordinary project chat', async () => {
+  const h = await harness({ state: batchState({ batchRuns: [{ id: 'run', projectId: 'pr', status: 'running', items: [] }] }), invoke(method, payload) { if (method === 'project.chat') return { id: 'chat', status: 'queued', conversationId: 'pc', requestId: payload.requestId }; } });
+  await h.batch.open('pr'); h.batch.input({ dataset: { batchField: 'chatModel' }, value: 'm' }); h.batch.input({ dataset: { batchField: 'chatPrompt' }, value: '继续聊需求' });
+  await batchAction(h, 'send'); await batchAction(h, 'apply'); await batchAction(h, 'confirm'); await batchAction(h, 'delete-project');
+  assert.equal(h.calls.some(call => call.method === 'project.chat'), true);
+  assert.equal(h.calls.some(call => ['plan.apply', 'plan.confirm', 'project.delete'].includes(call.method)), false);
+});
+
+test('start is blocked without confirmed version, prepared selection and native directory authorization', async () => {
+  const h = await harness({ state: batchState() }); await h.batch.open('pr'); h.batch.state.tab = 'run'; h.batch.render();
+  await batchAction(h, 'start'); assert.equal(h.calls.some(call => call.method === 'batch.start'), false);
+  assert.match(h.get('batch-content').innerHTML, /确认版本|先确认/);
+});
+
+test('prepare applies selectedByDefault and preserves explicit reuse/redo selection in start intent', async () => {
+  const h = await harness({ state: batchState({ projects: [projectFixture({ confirmedVersionId: 'v1' })], planVersions: [versionFixture({ confirmedAt: '2026-11-30', confirmedModelBindingId: 'im' })] }), invoke(method) { if (method === 'batch.prepare') return { items: [{ itemId: 'i1', reusable: true, sourceAssetId: 'a', selectedByDefault: false }] }; if (method === 'batch.pickDirectory') return { directory: 'chosen', authorizationId: 'token' }; } });
+  await h.batch.open('pr'); await batchAction(h, 'prepare');
+  assert.equal(h.batch.current().selected.has('i1'), false);
+  h.batch.input({ dataset: { batchSelect: 'i1' }, checked: true });
+  assert.deepEqual([...h.batch.current().selected], ['i1']); assert.equal(h.batch.current().force.has('i1'), false);
+  h.batch.input({ dataset: { batchForce: 'i1' }, checked: true });
+  assert.equal(h.batch.current().force.has('i1'), true);
+  await batchAction(h, 'pick-directory'); assert.equal(h.batch.current().authorizationId, 'token');
+});
+
+test('uncertain cannot resume and all resolutions carry explicit warning and correct payload', async () => {
+  const run = { id: 'run', projectId: 'pr', planVersionId: 'v1', status: 'paused', items: [{ itemId: 'i1', generationStatus: 'uncertain' }] };
+  const h = await harness({ state: batchState({ batchRuns: [run], assets: [{ id: 'a', kind: 'generated', url: 'asset://local/a' }] }), invoke(method) { if (method === 'batch.resolveUncertain') return run; } });
+  await h.batch.open('pr'); h.batch.state.tab = 'run'; h.batch.render();
+  assert.match(h.get('batch-content').innerHTML, /上游仍可能生成或计费/);
+  await batchAction(h, 'resume'); assert.equal(h.calls.some(call => call.method === 'batch.resume'), false);
+  for (const action of ['retry', 'skip', 'link']) {
+    h.batch.input({ dataset: { batchLink: 'i1' }, value: 'a' });
+    const pending = batchAction(h, 'resolve', { itemId: 'i1', resolution: action }); await settle();
+    assert.match(h.get('confirm-message').textContent, /核对|重复计费/); h.finishConfirm(true); await pending;
+  }
+  const calls = h.calls.filter(call => call.method === 'batch.resolveUncertain');
+  assert.deepEqual(calls.map(call => call.payload.action), ['retry', 'skip', 'link']); assert.equal(calls[2].payload.assetId, 'a');
+});
+
+test('failed save only invokes retrySave and displays generated-but-not-saved state', async () => {
+  const h = await harness({ state: batchState({ batchRuns: [{ id: 'run', projectId: 'pr', status: 'paused', items: [{ itemId: 'i1' }] }], batchOutputs: [{ id: 'out', runId: 'run', itemId: 'i1', generationStatus: 'succeeded', saveStatus: 'failed', saveError: '磁盘满', assetId: 'a' }] }), invoke(method) { if (method === 'batch.retrySave') return {}; } });
+  await h.batch.open('pr'); h.batch.state.tab = 'run'; h.batch.render();
+  assert.match(h.get('batch-content').innerHTML, /已生成，保存待处理/);
+  await batchAction(h, 'retry-save', { outputId: 'out' });
+  assert.equal(h.calls.filter(call => call.method === 'batch.retrySave').length, 1); assert.equal(h.calls.some(call => ['task.submit', 'batch.start', 'batch.redo'].includes(call.method)), false);
+});
+
+test('project gallery filters linked assets and returns to project without discarding drafts', async () => {
+  const h = await harness({ state: batchState({ assets: [{ id: 'a', projectId: 'pr', kind: 'generated', url: 'asset://local/a' }, { id: 'b', kind: 'generated', url: 'asset://local/b' }] }) });
+  await h.batch.open('pr'); h.batch.input({ dataset: { batchField: 'chatPrompt' }, value: '保留草稿' });
+  await batchAction(h, 'gallery'); assert.equal(h.ui.view, 'gallery'); assert.match(h.get('gallery-content').innerHTML, /data-preview-asset="a"/); assert.doesNotMatch(h.get('gallery-content').innerHTML, /data-preview-asset="b"/);
+  await h.click({ batchProject: 'pr' }); assert.equal(h.batch.current().chatPrompt, '保留草稿');
+});
+
+test('project conversation deletion is disabled and points to project deletion', async () => {
+  const h = await harness({ state: batchState({ conversations: [{ id: 'pc', projectId: 'pr', title: '项目对话' }] }) });
+  const pending = h.click({ deleteConversation: 'pc' }); await settle(); if (h.get('confirm-dialog').open) h.finishConfirm(true); await pending;
+  assert.equal(h.calls.some(call => call.method === 'conversation.delete'), false); assert.match(h.get('toast').textContent, /删除/);
+});
+
+
+test('accepted batch start keeps a stable intent through refresh failure and disables implicit resubmission', async () => {
+  let fail = false;
+  const h = await harness({ state: batchState({ projects: [projectFixture({ confirmedVersionId: 'v1' })], planVersions: [versionFixture({ confirmedAt: '2026-11-30', confirmedModelBindingId: 'im' })] }), invoke(method, payload) { if (method === 'batch.prepare') return { items: [{ itemId: 'i1', reusable: false, selectedByDefault: true }] }; if (method === 'batch.pickDirectory') return { directory: 'chosen', authorizationId: 'token' }; if (method === 'batch.start') { fail = true; return { id: 'run', requestId: payload.requestId, projectId: 'pr', status: 'running', items: [] }; } if (method === 'state.get' && fail) throw new Error('刷新失败'); } });
+  await h.batch.open('pr'); await batchAction(h, 'prepare'); await batchAction(h, 'pick-directory');
+  const pending = batchAction(h, 'start'); await settle(); assert.match(h.get('confirm-message').textContent, /v1.*1.*chosen/); h.finishConfirm(true); await pending;
+  await batchAction(h, 'start'); assert.equal(h.calls.filter(c => c.method === 'batch.start').length, 1); assert.match(h.get('batch-notice').textContent, /已受理.*勿.*重/);
+});
+
+test('batch task history does not expose ordinary reuse that could bypass run uncertainty resolution', async () => {
+  const h = await harness({ state: batchState() });
+  const rendered = h.renderTask({ id: 'bt', projectId: 'pr', purpose: 'batch', itemId: 'i1', planVersionId: 'v1', status: 'uncertain', snapshot: { kind: 'image' } });
+  assert.match(rendered, /系列项目/); assert.match(rendered, /v1/); assert.doesNotMatch(rendered, /data-reuse-task/);
+});
+
+test('archived projects keep document read-only and never expose malformed raw candidate data', async () => {
+  const h = await harness({ state: batchState({ projects: [projectFixture({ archived: true, candidate: { rawReply: 'broken JSON', plan: null, errors: [{ itemIndex: 0, field: 'scene', message: '缺字段' }] } })] }) });
+  await h.batch.open('pr');
+  assert.match(h.get('batch-content').innerHTML, /data-item-field="scene" readonly/);
+  assert.doesNotMatch(h.get('batch-content').innerHTML, /broken JSON|缺字段/);
+  h.batch.input({ dataset: { batchField: 'chatPrompt' }, value: '不应发送' });
+  await batchAction(h, 'send'); await batchAction(h, 'apply');
+  assert.equal(h.calls.some(c => ['plan.apply', 'project.chat'].includes(c.method)), false);
+});
+
+test('typing a chat message enables send without replacing focused composer markup', async () => {
+  const h = await harness({ state: batchState() }); await h.batch.open('pr');
+  const send = new Element(); send.disabled = true;
+  h.get('batch-content').querySelectorAll = selector => selector.includes('="send"') ? [send] : [];
+  const before = h.get('batch-content').innerHTML;
+  h.batch.input({ dataset: { batchField: 'chatPrompt' }, value: '继续讨论' });
+  assert.equal(send.disabled, false); assert.equal(h.get('batch-content').innerHTML, before);
+  assert.equal(h.batch.current().chatPrompt, '继续讨论');
+});
+
+test('editing a document disables confirmation immediately while preserving the edit', async () => {
+  const h = await harness({ state: batchState() }); await h.batch.open('pr'); h.batch.state.tab = 'doc'; h.batch.render();
+  const confirm = new Element(); confirm.disabled = false;
+  h.get('batch-content').querySelectorAll = selector => selector.includes('="confirm"') ? [confirm] : [];
+  h.batch.input({ dataset: { batchItem: 'i1', itemField: 'scene' }, value: '未保存画面' });
+  assert.equal(confirm.disabled, true); assert.match(h.get('batch-dirty').textContent, /未保存/);
+});
+
+test('batch refresh displays completed reply and document artifact without discarding an unsent message', async () => {
+  const h = await harness({ state: batchState() }); await h.batch.open('pr');
+  h.batch.input({ dataset: { batchField: 'chatPrompt' }, value: '未发送消息' });
+  h.setState(batchState({ projects: [projectFixture({ draftVersionId: 'v2' })], planVersions: [versionFixture(), versionFixture({ id: 'v2', version: 2 })], messages: [{ conversationId: 'pc', role: 'assistant', content: '新回复', planVersionId: 'v2' }] })); await h.refresh();
+  assert.match(h.get('batch-content').innerHTML, /新回复/); assert.match(h.get('batch-content').innerHTML, /未发送消息/);
+  assert.equal(h.batch.state.versionId, 'v2'); assert.equal(h.batch.current().sidebar, 'document');
+});
+
+test('run selector displays the chosen historical run and pending entries can be explicitly skipped', async () => {
+  const h = await harness({ state: batchState({ batchRuns: [
+    { id: 'new', projectId: 'pr', status: 'completed', createdAt: '2026-11-30', items: [] },
+    { id: 'old', projectId: 'pr', status: 'paused', createdAt: '2026-11-29', items: [{ itemId: 'pending', name: '历史待发送条目', status: 'pending' }] },
+  ] }) });
+  await h.batch.open('pr'); h.batch.state.tab = 'run'; h.batch.render();
+  h.batch.input({ dataset: { batchField: 'runId' }, value: 'old' });
+  assert.match(h.get('batch-content').innerHTML, /历史待发送条目/);
+  assert.match(h.get('batch-content').innerHTML, /data-batch-action="skip"/);
+});
+
+test('save retry that remains failed never reports a completed save', async () => {
+  const h = await harness({ state: batchState({ batchRuns: [{ id: 'run', projectId: 'pr', status: 'paused', items: [{ itemId: 'i1' }] }] }), invoke(method) { if (method === 'batch.retrySave') return { id: 'out', runId: 'run', itemId: 'i1', generationStatus: 'succeeded', saveStatus: 'failed', saveError: '磁盘仍满' }; } });
+  await h.batch.open('pr'); await batchAction(h, 'retry-save', { outputId: 'out' });
+  assert.match(h.get('batch-notice').textContent, /磁盘仍满/);
+  assert.doesNotMatch(h.get('batch-notice').textContent, /保存操作已完成/);
+});
+
+test('accepted uncertain resolution is retained when refresh fails and cannot be implicitly resubmitted', async () => {
+  let failed = false; const run = { id: 'run', projectId: 'pr', status: 'paused', items: [{ itemId: 'i1', status: 'uncertain' }] };
+  const h = await harness({ state: batchState({ batchRuns: [run] }), invoke(method) { if (method === 'batch.resolveUncertain') { failed = true; return { ...run, status: 'running', items: [{ itemId: 'i1', status: 'queued' }] }; } if (method === 'state.get' && failed) throw new Error('刷新失败'); } });
+  await h.batch.open('pr');
+  const pending = batchAction(h, 'resolve', { itemId: 'i1', resolution: 'retry' }); await settle(); h.finishConfirm(true); await pending;
+  assert.equal(h.data.batchRuns[0].status, 'running');
+  const again = batchAction(h, 'resolve', { itemId: 'i1', resolution: 'retry' }); await settle(); if (h.get('confirm-dialog').open) h.finishConfirm(true); await again;
+  assert.equal(h.calls.filter(c => c.method === 'batch.resolveUncertain').length, 1);
+});
+
+test('choosing a directory for a new run never relocates a selected historical run', async () => {
+  const h = await harness({ state: batchState({ batchRuns: [{ id: 'old', projectId: 'pr', status: 'completed', items: [] }] }), invoke(method) { if (method === 'batch.pickDirectory') return { directory: 'new-root', authorizationId: 'new-grant' }; } });
+  await h.batch.open('pr'); await batchAction(h, 'pick-directory');
+  assert.deepEqual(h.calls.find(c => c.method === 'batch.pickDirectory').payload, {});
+});
+
+test('resume uses only the selected runs grant, never a new-run configuration directory', async () => {
+  const run = { id: 'old', projectId: 'pr', status: 'paused', outputNeedsSelection: false, items: [] };
+  const h = await harness({ state: batchState({ batchRuns: [run] }), invoke(method) { if (method === 'batch.pickDirectory') return { directory: 'new-root', authorizationId: 'new-grant' }; if (method === 'batch.resume') return run; } });
+  await h.batch.open('pr'); await batchAction(h, 'pick-directory'); await batchAction(h, 'resume');
+  assert.deepEqual(h.calls.find(c => c.method === 'batch.resume').payload, { runId: 'old' });
+});
+
+test('saving an edited draft leaves the historical version text unchanged when reopened', async () => {
+  const h = await harness({ state: batchState(), invoke(method, payload) { if (method === 'plan.update') return versionFixture({ id: 'v2', version: 2, commonRequirements: payload.commonRequirements }); } });
+  await h.batch.open('pr'); h.batch.state.tab = 'doc'; h.batch.render();
+  h.batch.input({ dataset: { batchField: 'commonRequirements' }, value: '新版本专属要求' }); await batchAction(h, 'save-document');
+  h.batch.input({ dataset: { batchField: 'versionId' }, value: 'v1' });
+  assert.doesNotMatch(h.get('batch-content').innerHTML, /新版本专属要求/);
+  assert.match(h.get('batch-content').innerHTML, /统一风格/);
+});
+
+test('stale snapshot cannot overwrite an accepted existing run before a newer terminal snapshot arrives', async () => {
+  const run = { id: 'run', projectId: 'pr', status: 'paused', updatedAt: '2026-11-30T10:00:00Z', items: [] };
+  const h = await harness({ state: batchState({ batchRuns: [run] }), invoke(method) { if (method === 'batch.resume') return { ...run, status: 'running', updatedAt: '2026-11-30T10:00:01Z' }; } });
+  await h.batch.open('pr'); await batchAction(h, 'resume');
+  assert.equal(h.data.batchRuns[0].status, 'running');
+  h.setState(batchState({ batchRuns: [{ ...run, status: 'completed', updatedAt: '2026-11-30T10:00:02Z' }] })); await h.refresh();
+  assert.equal(h.data.batchRuns[0].status, 'completed');
+});
+
+test('changed plan context after unknown response starts a distinct intent while unchanged context retries safely', async () => {
+  const h = await harness({ state: batchState(), invoke(method, payload) { if (method === 'plan.generate') throw new Error('断开'); if (method === 'project.update') return projectFixture({ summary: payload.summary }); } });
+  await h.batch.open('pr'); await batchAction(h, 'generate'); await batchAction(h, 'generate');
+  h.batch.input({ dataset: { batchField: 'summary' }, value: '更改后的明确要求' }); await batchAction(h, 'generate');
+  const calls = h.calls.filter(c => c.method === 'plan.generate');
+  assert.equal(calls[0].payload.requestId, calls[1].payload.requestId);
+  assert.notEqual(calls[1].payload.requestId, calls[2].payload.requestId);
+});
+
+function confirmedPlanningProject(f) {
+  const { candidate } = require('./helpers/batch.cjs');
+  const project = f.project();
+  f.store().put('projects', { ...project, materials: candidate().items.map(item => ({ id: item.itemId, name: item.name, description: item.scene, sourceAssetIds: [], selected: true })), materialsRevision: 1, materialsConfirmedRevision: 1 });
+  return project;
+}
+
+test('lost accepted plan response is recovered by requestId and unchanged retries create one real core task', async t => {
+  const { setup, candidate } = require('./helpers/batch.cjs');
+  let chatCalls = 0, drop = true;
+  const f = setup(t, { chat: async () => { chatCalls++; return { text: JSON.stringify(candidate()) }; } });
+  const project = confirmedPlanningProject(f);
+  const h = await harness({ state: f.invoke('state.get'), invoke: async (method, payload) => {
+    const result = await f.invoke(method, payload);
+    if (method === 'plan.generate' && drop) { drop = false; throw Error('lost IPC response after acceptance'); }
+    return result;
+  } });
+  await h.batch.open(project.id); await batchAction(h, 'generate');
+  assert.match(h.get('batch-notice').textContent, /未确认/);
+  await f.idle(); await h.refresh();
+  await batchAction(h, 'generate'); await batchAction(h, 'generate'); await f.idle();
+  assert.equal(chatCalls, 1);
+  assert.equal(f.invoke('state.get').tasks.length, 1);
+  assert.equal(new Set(h.calls.filter(c => c.method === 'plan.generate').map(c => c.payload.requestId)).size, 1);
+  assert.equal(h.batch.current().requests.get('plan').accepted, f.invoke('state.get').tasks[0].id);
+  assert.doesNotMatch(h.get('batch-notice').textContent, /未确认/);
+});
+
+test('recovered plan allows changed requirements as a new intent and same-context regeneration only after confirmation', async t => {
+  const { setup, candidate } = require('./helpers/batch.cjs');
+  let chatCalls = 0;
+  const f = setup(t, { chat: async () => { chatCalls++; return { text: JSON.stringify(candidate()) }; } });
+  const project = confirmedPlanningProject(f);
+  const h = await harness({ state: f.invoke('state.get'), invoke: (method, payload) => f.invoke(method, payload) });
+  await h.batch.open(project.id); await batchAction(h, 'generate'); await f.idle(); await h.refresh();
+  await batchAction(h, 'generate'); assert.equal(chatCalls, 1);
+  await batchAction(h, 'results-tab', { tab: 'materials' });
+  assert.match(h.get('batch-content').innerHTML, /data-batch-action="generate-new"/);
+  const cancel = batchAction(h, 'generate-new'); await settle();
+  assert.match(h.get('confirm-message').textContent, /新增.*请求.*费用/); h.finishConfirm(false); await cancel;
+  assert.equal(chatCalls, 1);
+  const retry = batchAction(h, 'generate-new'); await settle(); h.finishConfirm(true); await retry;
+  await f.idle(); await h.refresh(); assert.equal(chatCalls, 2);
+  h.batch.input({ dataset: { batchField: 'summary' }, value: '改为另一组明确需求' });
+  await batchAction(h, 'generate'); await f.idle(); assert.equal(chatCalls, 3);
+  const ids = h.calls.filter(c => c.method === 'plan.generate').map(c => c.payload.requestId);
+  assert.equal(new Set(ids).size, 3);
+});
+
+test('recovering a lost project chat response never resends its retained draft', async t => {
+  const { setup } = require('./helpers/batch.cjs');
+  const f = setup(t), project = f.project(); let drop = true;
+  const h = await harness({ state: f.invoke('state.get'), invoke: async (method, payload) => {
+    const result = await f.invoke(method, payload);
+    if (method === 'project.chat' && drop) { drop = false; throw Error('lost chat acceptance'); }
+    return result;
+  } });
+  await h.batch.open(project.id); h.batch.input({ dataset: { batchField: 'chatPrompt' }, value: '保留的需求' });
+  await batchAction(h, 'send'); await f.idle(); await h.refresh();
+  await batchAction(h, 'send'); await f.idle();
+  assert.equal(f.invoke('state.get').tasks.length, 1);
+  h.batch.input({ dataset: { batchField: 'chatPrompt' }, value: '明确的新需求' });
+  await batchAction(h, 'send'); await f.idle(); assert.equal(f.invoke('state.get').tasks.length, 2);
+});
+
+test('new ordinary project discussion changes a plan intent, while plan output messages do not', async t => {
+  const { setup } = require('./helpers/batch.cjs');
+  const f = setup(t), project = confirmedPlanningProject(f);
+  const h = await harness({ state: f.invoke('state.get'), invoke: (method, payload) => f.invoke(method, payload) });
+  await h.batch.open(project.id); await batchAction(h, 'generate'); await f.idle(); await h.refresh();
+  f.invoke('project.chat', { projectId: project.id, modelBindingId: f.chat.id, requestId: 'new-discussion', prompt: '新需求：加上花纹' }); await f.idle(); await h.refresh();
+  await batchAction(h, 'generate'); await f.idle();
+  const tasks = f.invoke('state.get').tasks.filter(task => task.purpose === 'plan');
+  assert.equal(tasks.length, 2); assert.notEqual(tasks[0].requestId, tasks[1].requestId);
+});
+
+test('real core running task is shown as generating before output settlement', async t => {
+  const { setup, PNG } = require('./helpers/batch.cjs');
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const f = setup(t, { generate: async () => { entered.resolve(); await release.promise; return { images: [{ bytes: PNG }] }; } });
+  try {
+    const input = await f.ready(1);
+    const run = await f.invoke('batch.start', { ...input, requestId: 'renderer-running' });
+    await entered.promise;
+    const snapshot = f.invoke('state.get');
+    assert.equal(snapshot.tasks[0].status, 'running');
+    assert.equal(snapshot.batchOutputs[0].generationStatus, 'queued');
+    const h = await harness({ state: snapshot }); await h.batch.open(run.projectId);
+    h.batch.state.tab = 'run'; h.batch.render();
+    assert.match(h.get('batch-content').innerHTML, /生成中 · 等待保存/);
+    release.resolve(); await f.idle(); h.setState(f.invoke('state.get')); await h.refresh();
+    assert.match(h.get('batch-content').innerHTML, /已生成 · 已保存/);
+  } finally { release.resolve(); await f.idle(); }
+});
+
+test('run display follows only the current attempt task and preserves output resolution and save failure', async () => {
+  const item = { itemId: 'i1', attemptId: 'new-attempt', taskId: 'new-task', outputId: 'new-output', status: 'queued' };
+  const run = { id: 'run', projectId: 'pr', status: 'paused', items: [item] };
+  const current = { id: 'new-output', runId: 'run', itemId: 'i1', attemptId: 'new-attempt', taskId: 'new-task', generationStatus: 'queued', saveStatus: 'pending' };
+  const old = { ...current, id: 'old-output', attemptId: 'old-attempt', taskId: 'old-task', generationStatus: 'uncertain', resolution: 'skip' };
+  const h = await harness({ state: batchState({ batchRuns: [run], batchOutputs: [current, old], tasks: [{ id: 'old-task', status: 'running' }, { id: 'new-task', status: 'queued' }] }) });
+  await h.batch.open('pr'); h.batch.state.tab = 'run'; h.batch.render();
+  assert.match(h.get('batch-content').innerHTML, /等待生成 · 等待保存/);
+  assert.doesNotMatch(h.get('batch-content').innerHTML, /生成中|上游仍可能生成或计费/);
+  h.data.tasks[1].status = 'running'; h.batch.render(); assert.match(h.get('batch-content').innerHTML, /生成中 · 等待保存/);
+  h.data.tasks[1].status = 'uncertain'; h.batch.render(); assert.match(h.get('batch-content').innerHTML, /待核对：上游仍可能生成或计费/);
+  current.generationStatus = 'uncertain'; current.resolution = 'skip'; h.batch.render();
+  assert.doesNotMatch(h.get('batch-content').innerHTML, /data-batch-action="resolve"/);
+  current.generationStatus = 'succeeded'; current.saveStatus = 'failed'; h.batch.render();
+  assert.match(h.get('batch-content').innerHTML, /已生成 · 已生成，保存待处理/);
+  h.data.batchRuns[0].items[0] = { itemId: 'i1', attemptId: 'next-attempt', taskId: null, outputId: null, status: 'pending' };
+  h.batch.render(); assert.match(h.get('batch-content').innerHTML, /等待生成 · 等待保存/);
+  assert.doesNotMatch(h.get('batch-content').innerHTML, /保存待处理|data-batch-action="resolve"/);
+});
+
+test('project stream follows its own scroller only at bottom and never moves a history reader or studio', async () => {
+  const h = await harness({ state: batchState() }), dom = batchScrollDOM(h);
+  await h.batch.open('pr');
+  const messages = dom.current(), studio = h.get('message-scroll');
+  studio.scrollTop = 17;
+  const response = new Element(); response.dataset.taskResponse = 'stream-task';
+  response.closest = selector => selector.includes('#batch-messages') ? dom.current() : null;
+  response.parentElement = new Element();
+  Object.defineProperty(response, 'textContent', { set() { dom.current().scrollHeight += 500; } });
+  h.context.document.querySelectorAll = selector => selector === '[data-task-response]' ? [response] : [];
+  messages.scrollTop = messages.scrollHeight;
+  h.receiveEvent({ type: 'task.delta', taskId: 'stream-task', text: 'new streamed text' });
+  assert.equal(messages.scrollTop, messages.scrollHeight - messages.clientHeight);
+  assert.equal(studio.scrollTop, 17);
+  messages.scrollTop = 200;
+  h.receiveEvent({ type: 'task.delta', taskId: 'stream-task', text: 'more streamed text' });
+  assert.equal(messages.scrollTop, 200);
+  assert.equal(studio.scrollTop, 17);
+});
+
+test('project message re-render starts at bottom, preserves history reading and follows bottom across refresh', async () => {
+  const h = await harness({ state: batchState() }), dom = batchScrollDOM(h);
+  await h.batch.open('pr');
+  assert.equal(dom.current().scrollTop, 1000, 'initial project entry shows latest messages');
+  dom.current().scrollTop = 200; const before = dom.current();
+  await h.refresh();
+  assert.notEqual(dom.current(), before, 'content replacement creates a fresh DOM scroller');
+  assert.equal(dom.current().scrollTop, 200, 'history position survives normal refresh');
+  await batchAction(h, 'tab', { tab: 'run' }); await batchAction(h, 'tab', { tab: 'plan' });
+  assert.equal(dom.current().scrollTop, 200, 'tab round-trip retains history position');
+  dom.current().scrollTop = dom.current().scrollHeight; dom.height(1700); await h.refresh();
+  assert.equal(dom.current().scrollTop, 1500, 'new snapshot follows bottom if already following');
+});
+
+test('message scroll positions remain separate when switching projects', async () => {
+  const h = await harness({ state: batchState({ projects: [projectFixture(), projectFixture({ id: 'pr2', conversationId: 'pc2' })] }) }), dom = batchScrollDOM(h);
+  await h.batch.open('pr'); dom.current().scrollTop = 200;
+  await h.batch.open('pr2'); assert.equal(dom.current().scrollTop, 1000);
+  dom.current().scrollTop = 300;
+  await h.batch.open('pr'); assert.equal(dom.current().scrollTop, 200);
+  await h.batch.open('pr2'); assert.equal(dom.current().scrollTop, 300);
+});
+
+test('changing image model clears incompatible quality before displaying the new configuration', async () => {
+  const h = await harness({ state: batchState() }); await h.batch.open('pr');
+  h.batch.input({ dataset: { batchField: 'quality' }, value: 'hd' });
+  h.batch.input({ dataset: { batchField: 'imageModel' }, value: 'another-model' });
+  assert.equal(h.batch.current().quality, '');
+});
+
+test('same source after new messages creates a new snapshot intent while unchanged source is idempotent', async () => {
+  const h = await harness({ state: batchState(), invoke(method) { if (method === 'project.create') return projectFixture(); } });
+  await h.batch.create('c'); h.data.messages.push({ conversationId: 'c', role: 'user', content: '新增需求' }); await h.batch.create('c');
+  const calls = h.calls.filter(c => c.method === 'project.create'); assert.notEqual(calls[0].payload.requestId, calls[1].payload.requestId);
+});
 
 // These tests catch conflating task acceptance with UI refresh and losing the
 // idempotency key. Only IPC/DOM are fake; submit/render/event functions are real.
@@ -107,19 +553,22 @@ test('old image models never send quality, configured image models send only sel
   assert.equal(Object.hasOwn(submitted(h)[2].payload.params, 'quality'), false);
 });
 
-test('model editor persists qualities for image and streamUsage only for chat', async () => {
+test('model editor persists vision and streamUsage only for chat, and image qualities', async () => {
   const h = await harness({ invoke(method) { if (method === 'model.save') return {}; } });
   h.modelEditor('p');
   assert.match(h.get('editor-content').innerHTML, /streamUsage/);
   assert.match(h.get('editor-content').innerHTML, /qualities/);
-  h.form({ name: 'Image', modelId: 'image-1', kind: 'image', qualities: 'auto, high', sizes: '1024x1024', maxImages: '2', enabled: true, streamUsage: true });
+  assert.match(h.get('editor-content').innerHTML, /name="vision"/);
+  h.form({ name: 'Image', modelId: 'image-1', kind: 'image', qualities: 'auto, high', sizes: '1024x1024', maxImages: '2', enabled: true, streamUsage: true, vision: true });
   await h.get('model-form').dispatch('submit');
   const image = h.calls.find(call => call.method === 'model.save').payload;
-  assert.deepEqual(image.qualities, ['auto', 'high']); assert.equal(image.streamUsage, false);
-  h.modelEditor('p'); h.form({ name: 'Chat', modelId: 'chat-1', kind: 'chat', stream: true, streamUsage: true, enabled: true });
+  assert.deepEqual(image.qualities, ['auto', 'high']); assert.equal(image.streamUsage, false); assert.equal(image.vision, false);
+  h.modelEditor('p'); h.form({ name: 'Chat', modelId: 'chat-1', kind: 'chat', stream: true, streamUsage: true, vision: true, enabled: true });
   await h.get('model-form').dispatch('submit');
   const chat = h.calls.filter(call => call.method === 'model.save')[1].payload;
-  assert.deepEqual(chat.qualities, []); assert.equal(chat.streamUsage, true);
+  assert.deepEqual(chat.qualities, []); assert.equal(chat.streamUsage, true); assert.equal(chat.vision, true);
+  h.data.models[0].vision = true; h.modelEditor('p', 'm');
+  assert.match(h.get('editor-content').innerHTML, /name="vision"[^>]*checked/);
 });
 
 test('task rendering includes cancellation, cancelled state and zero usage without invented cost', async () => {
@@ -241,4 +690,15 @@ test('backup disables reentry while native dialog is pending', async () => {
   assert.equal(h.get('backup-button').disabled, true); assert.equal(h.get('restore-button').disabled, true);
   await h.click({ action: 'restore' }); assert.equal(h.calls.filter(call => call.method === 'settings.restore').length, 0);
   finish({ saved: true }); await pending; assert.equal(h.get('backup-button').disabled, false);
+});
+
+
+// Refresh runs batch reconciliation before its acceptedTasks merge. A deletion must survive both layers.
+test('confirmed project deletion survives failed refresh and stale renderer accepted-task reconciliation', async () => {
+  const original=batchState({conversations:[{id:'pc',projectId:'pr',title:'项目'}],tasks:[{id:'old',projectId:'pr',conversationId:'pc',status:'succeeded'}]}); let failed=false;
+  const h=await harness({state:original,invoke(method,payload){if(method==='project.delete'){assert.deepEqual(JSON.parse(JSON.stringify(payload)),{id:'pr',confirm:true}); failed=true; return {deleted:true,id:'pr'};} if(method==='state.get'&&failed)throw Error('refresh lost');}});
+  await h.batch.open('pr'); h.ui.acceptedTasks.set('old',original.tasks[0]); h.batch.state.pending.set('projects:pr',{table:'projects',row:original.projects[0]});
+  const deleting=batchAction(h,'delete-project'); await settle(); assert.match(h.get('confirm-message').textContent,/永久.*对话/); h.finishConfirm(true); await deleting;
+  assert.equal(h.data.projects.length,0); assert.equal(h.data.tasks.length,0); assert.equal(h.batch.state.projectId,null); assert.match(h.get('batch-notice').textContent,/已永久删除.*刷新失败/);
+  failed=false; h.ui.acceptedTasks.set('old',original.tasks[0]); await h.refresh(); assert.equal(h.data.projects.length,0); assert.equal(h.data.tasks.length,0); assert.equal(h.ui.acceptedTasks.size,0); assert.equal(h.data.conversations.length,0);
 });
