@@ -89,6 +89,15 @@ test('recovery may replace the unchanged draft from its task snapshot', t => {
   assert.equal(x.count(), 0);
 });
 
+test('recovery uses the current material revision without requiring a confirmation step', t => {
+  const x = historical(t);
+  x.store().put('projects', { ...x.project, materialsConfirmedRevision: null });
+  const v = x.recover();
+  assert.equal(v.materialsRevision, 1);
+  assert.deepEqual(v.items.map(row => row.itemId), ['cover', 'detail']);
+  assert.equal(x.count(), 0);
+});
+
 for (const [label, change, message] of [
   ['failed', x => x.store().put('tasks', { ...x.task, status: 'failed' }), /成功/],
   ['uncertain', x => x.store().put('tasks', { ...x.task, status: 'uncertain' }), /成功/],
@@ -97,7 +106,6 @@ for (const [label, change, message] of [
   ['cross project', x => x.store().put('tasks', { ...x.task, projectId: 'other' }), /任务/],
   ['cross conversation', x => x.store().put('tasks', { ...x.task, conversationId: 'other' }), /任务/],
   ['stale task ID', x => x.store().put('projects', { ...x.project, candidate: { ...x.project.candidate, taskId: 'new-task' } }), /候选|任务/],
-  ['unconfirmed materials', x => x.store().put('projects', { ...x.project, materialsConfirmedRevision: null }), /确认|清单/],
   ['changed revision', x => x.store().put('projects', { ...x.project, materialsRevision: 2, materialsConfirmedRevision: 2 }), /过期|变化/],
   ['missing revision', x => x.store().put('tasks', { ...x.task, materialsRevision: undefined }), /过期|清单/],
   ['wrong snapshot materials', x => x.store().put('tasks', { ...x.task, snapshot: { ...x.task.snapshot, planContext: { ...x.task.snapshot.planContext, materials: [{ id: 'other', selected: true }] } } }), /素材|条目/],

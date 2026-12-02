@@ -197,8 +197,7 @@ async function runRendererSmoke(window, store) {
     await waitFor('innerWidth === 900', 'chat narrow desktop viewport applied');
     await assert("document.querySelector('#batch-messages .material-current-card') && document.querySelector('.chat-main').getBoundingClientRect().width <= innerWidth", 'narrow chat retains card in conversation without a side panel');
     await screenshot('chat-discussion-900');
-    await click('[data-batch-action="toggle-results"]');
-    await assert("!document.querySelector('.chat-results')", 'results sidebar collapses');
+    await assert("!document.querySelector('.chat-results') && document.querySelector('.chat-composer').getBoundingClientRect().bottom <= innerHeight", 'current materials stay inline with the composer visible');
   } finally {
     window.setSize(...presentationSize);
     await waitFor('innerWidth === ' + presentationSize[0], 'chat desktop viewport restored');

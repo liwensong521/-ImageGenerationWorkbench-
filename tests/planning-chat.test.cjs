@@ -46,19 +46,20 @@ test('analysis import honors remaining slots and does not silently truncate the 
   assert.equal(x.invoke('state.get').assets.length, 0);
 });
 
-test('materials require explicit confirmation and natural-language generation creates a draft without image calls', async t => {
+test('materials need no confirmation and a natural-language request creates one draft without image calls', async t => {
   let imageCalls = 0, chats = 0;
-  const x = setup(t, { chat: async () => ({ text: ++chats === 1 ? JSON.stringify({ reply: '请勾选素材', materials: materialRows }) : JSON.stringify(candidate()) }), generate: async () => { imageCalls++; return { images: [{ bytes: PNG }] }; } });
+  const x = setup(t, { chat: async () => ({ text: JSON.stringify(++chats === 1 ? { reply: '已整理素材', materials: materialRows } : { reply: '已整理指令', plan: candidate() }) }), generate: async () => { imageCalls++; return { images: [{ bytes: PNG }] }; } });
   const p = x.project(); chat(x, p); await x.idle();
   assert.equal(stateProject(x, p).materialsConfirmedRevision, null);
-  assert.throws(() => chat(x, p, { prompt: '帮我生成图片指令文档吧' }), /确认.*素材/);
-  confirm(x, p);
+  assert.equal(x.invoke('state.get').planVersions.length, 0);
   const task = chat(x, p, { prompt: '帮我生成图片指令文档吧', requestId: 'doc-once' }); await x.idle();
   assert.equal(chat(x, p, { prompt: '帮我生成图片指令文档吧', requestId: 'doc-once' }).id, task.id);
   const current = stateProject(x, p); const v = x.invoke('plan.get', { projectId: p.id });
+  assert.equal(task.purpose, 'planning-chat');
   assert.equal(v.items.length, 2); assert.equal(v.confirmedAt, null);
   assert.equal(v.materialsRevision, current.materialsRevision);
   assert.equal(x.invoke('state.get').messages.find(m => m.id === task.assistantMessageId).planVersionId, v.id);
+  assert.equal(x.invoke('plan.confirm', { projectId: p.id, versionId: v.id, modelBindingId: x.image.id }).id, v.id);
   assert.equal(imageCalls, 0); assert.equal(chats, 2);
 });
 
@@ -79,17 +80,60 @@ test('direct document requests accept the default full sentence without broadeni
   for (const prompt of ['请不要根据以上需求生成可审阅的图片指令文档。', '请根据以上需求不要生成可审阅的图片指令文档。', '能根据以上需求生成可审阅的图片指令文档吗？', '请根据以上需求生成可审阅的图片指令文档好吗？', '确认以后再根据以上需求生成图片指令文档', '如果确认了就生成图片指令文档', '帮我生成一个文档图标']) assert.equal(documentCommand(prompt), false, prompt);
 });
 
-test('the full document request still requires confirmed materials and applies a reviewable document', async t => {
-  const x = setup(t, { chat: async () => ({ text: JSON.stringify(candidate()) }) });
-  const p = x.project(), prompt = '请根据以上需求生成可审阅的图片指令文档。';
-  assert.throws(() => chat(x, p, { prompt }), /确认.*素材/);
-  x.store().put('projects', { ...stateProject(x, p), materials: materialRows.map(row => ({ ...row, selected: true })), materialsRevision: 1, materialsConfirmedRevision: 1 });
-  const task = chat(x, p, { prompt, requestId: 'full-document-command' }); await x.idle();
-  assert.equal(task.purpose, 'plan'); assert.equal(task.autoApply, true);
+test('a first-turn screenshot request creates materials and a matching reviewable document in one call', async t => {
+  const calls = []; let sourceId;
+  const x = setup(t, { chat: async input => { calls.push(input); return { text: JSON.stringify({ reply: '已识别并整理重绘指令',
+    materials: materialRows.map(row => ({ ...row, sourceAssetIds: [sourceId] })), plan: candidate() }) }; } });
+  x.invoke('model.save', { ...x.chat, vision: true });
+  const p = x.project(); [sourceId] = (await x.invoke('asset.import')).map(asset => asset.id);
+  const task = chat(x, p, { prompt: '请根据截图生成可审阅的图片指令文档。', attachmentAssetIds: [sourceId], requestId: 'first-shot-plan' }); await x.idle();
+  assert.equal(task.purpose, 'planning-chat');
+  assert.equal(calls.length, 1);
+  assert(calls[0].messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image_url')));
   const v = x.invoke('plan.get', { projectId: p.id });
   assert.deepEqual(v.items.map(item => item.itemId), ['cover', 'detail']); assert.equal(v.confirmedAt, null);
   assert.equal(stateProject(x, p).draftVersionId, v.id);
+  assert.equal(stateProject(x, p).expectedCount, 2);
+  assert.equal(v.materialsRevision, stateProject(x, p).materialsRevision);
   assert.equal(x.invoke('state.get').messages.find(m => m.id === task.assistantMessageId).planVersionId, v.id);
+});
+
+test('a combined removal, redesign and instruction request binds the updated stable material ID', async t => {
+  const calls = []; let n = 0;
+  const initial = [{ id: 'button', name: '按钮', group: '控件', description: '金色按钮', sourceAssetIds: [] },
+    { id: 'crystal', name: '晶石', group: '图标', description: '蓝色晶石', sourceAssetIds: [] }];
+  const plan = candidate({ title: '紫色晶石重绘', commonRequirements: '统一紫金游戏风格，透明背景', expectedCount: 1,
+    items: [{ ...candidate().items[0], itemId: 'model-new-id', name: '晶石', group: '图标', scene: '紫色晶石，重新设计棱面', finalPrompt: '紫色晶石，重新设计棱面和高光细节' }] });
+  const x = setup(t, { chat: async input => { calls.push(input); return { text: JSON.stringify(++n === 1 ? { reply: '素材清单', materials: initial }
+    : { reply: '已移除按钮并整理紫色晶石重绘指令', materials: [{ ...initial[1], id: 'model-new-id', description: '紫色晶石，重新设计棱面' }], plan }) }; } });
+  const p = x.project(); chat(x, p); await x.idle();
+  chat(x, p, { prompt: '按钮不要，晶石改成紫色，整理成重绘指令' }); await x.idle();
+  const current = stateProject(x, p), v = x.invoke('plan.get', { projectId: p.id });
+  assert.deepEqual(current.materials.map(row => row.id), ['crystal']);
+  assert.equal(current.materials[0].description, '紫色晶石，重新设计棱面');
+  assert.deepEqual(v.items.map(item => item.itemId), ['crystal']);
+  assert.equal(v.items[0].finalPrompt, '统一紫金游戏风格，透明背景\n\n紫色晶石，重新设计棱面和高光细节');
+  assert.equal(v.materialsRevision, current.materialsRevision);
+  assert.equal(calls.length, 2);
+});
+
+test('an unsolicited plan cannot turn a list-only request into a document', async t => {
+  const x = setup(t, { chat: async () => ({ text: JSON.stringify({ reply: '素材清单', materials: materialRows, plan: candidate() }) }) });
+  const p = x.project(); chat(x, p, { prompt: '只列出素材清单，不要生成重绘指令' }); await x.idle();
+  assert.equal(stateProject(x, p).materials.length, 2);
+  assert.equal(x.invoke('state.get').planVersions.length, 0);
+});
+
+test('an invalid combined plan cannot partially apply its new material list', async t => {
+  let n = 0;
+  const x = setup(t, { chat: async () => ({ text: JSON.stringify(++n === 1 ? { reply: '素材', materials: materialRows } : {
+    reply: '已更新', materials: [{ ...materialRows[0], description: '不应提交的改动' }], plan: candidate({ expectedCount: 1 }) }) }) });
+  const p = x.project(); chat(x, p); await x.idle(); const before = stateProject(x, p);
+  const task = chat(x, p, { prompt: '移除图标并整理成重绘指令' }); await x.idle();
+  assert.deepEqual(stateProject(x, p).materials, before.materials);
+  assert.equal(stateProject(x, p).materialsRevision, before.materialsRevision);
+  assert.equal(x.invoke('state.get').planVersions.length, 0);
+  assert.match(x.invoke('state.get').messages.find(message => message.id === task.assistantMessageId).content, /未更新|未建立/);
 });
 
 test('a negative or question about document generation remains a conversation', async t => {
@@ -277,6 +321,61 @@ test('irreducible document keeps question discussion available but full regenera
   const after = x.invoke('state.get');
   assert.deepEqual(after.tasks, before.tasks); assert.deepEqual(after.messages, before.messages);
   assert.deepEqual(x.invoke('plan.get', { projectId: p.id }), v); assert.equal(x.calls.length, 1);
+});
+
+test('document intent follows the generation action rather than unrelated material negations', async t => {
+  for (const [prompt, expected] of [
+    ['请生成不需要参考图的重绘指令', true],
+    ['按钮不要并整理成重绘指令', true],
+    ['生成提示词前先列出素材清单', false],
+    ['先不要生成图片指令文档', false],
+    ['生成图片指令文档是什么意思？', false],
+    ['确认以后再生成重绘指令', false],
+    ['暂时不生成重绘指令', false],
+    ['只列出素材清单，不要生成重绘指令', false],
+  ]) {
+    const x = setup(t, { chat: async () => ({ text: JSON.stringify({ reply: '已整理', materials: materialRows, plan: candidate() }) }) });
+    const p = x.project(), task = chat(x, p, { prompt }); await x.idle();
+    assert.equal(task.snapshot.planContext.planRequested, expected, prompt);
+    assert.equal(x.invoke('state.get').planVersions.length, Number(expected), prompt);
+  }
+});
+
+test('polite image AI document requests use the same one-response chat flow', async t => {
+  for (const prompt of ['能否搜集截图中的素材并生成图片 AI 指令文档？', '帮我整理素材并生成图片AI指令文档', '能帮我整理成重绘指令吗？']) {
+    const x = setup(t, { chat: async () => ({ text: JSON.stringify({ reply: '已整理', materials: materialRows, plan: candidate() }) }) });
+    const p = x.project(); chat(x, p, { prompt }); await x.idle();
+    assert.equal(x.invoke('state.get').planVersions.length, 1, prompt);
+    assert.equal(x.invoke('state.get').tasks.length, 1);
+  }
+});
+
+test('missing material IDs do not shift later plan aliases to the wrong material', async t => {
+  const materials = materialRows.map(row => ({ ...row })); delete materials[0].id;
+  const plan = candidate(); delete plan.items[0].itemId;
+  plan.items[0].group = materials[0].group;
+  const x = setup(t, { chat: async () => ({ text: JSON.stringify({ reply: '已整理', materials, plan }) }) });
+  const p = x.project(); chat(x, p, { prompt: '整理成重绘指令' }); await x.idle();
+  const current = stateProject(x, p), v = x.invoke('plan.get', { projectId: p.id });
+  assert.equal(v.items[0].itemId, current.materials[0].id);
+  assert.equal(v.items[1].itemId, 'detail');
+  assert.notEqual(v.items[0].itemId, v.items[1].itemId);
+});
+
+test('a delayed combined plan cannot overwrite a newer material selection or the previous version', async t => {
+  let finish, n = 0;
+  const x = setup(t, { chat: async () => ++n === 1
+    ? { text: JSON.stringify({ reply: '已整理', materials: materialRows, plan: candidate() }) }
+    : new Promise(resolve => { finish = resolve; }) });
+  const p = x.project(); chat(x, p, { prompt: '生成图片指令文档' }); await x.idle();
+  const old = x.invoke('plan.get', { projectId: p.id });
+  const task = chat(x, p, { prompt: '修改背景并生成图片指令文档' }); await new Promise(resolve => setImmediate(resolve));
+  x.invoke('project.materials.update', { projectId: p.id, revision: stateProject(x, p).materialsRevision, selectedIds: ['cover'] });
+  finish({ text: JSON.stringify({ reply: '已修改', materials: materialRows, plan: candidate() }) }); await x.idle();
+  assert.deepEqual(stateProject(x, p).materials.filter(row => row.selected).map(row => row.id), ['cover']);
+  assert.deepEqual(x.invoke('plan.get', { projectId: p.id }), old);
+  assert.equal(x.invoke('state.get').planVersions.length, 1);
+  assert.match(x.invoke('state.get').messages.find(row => row.id === task.assistantMessageId).content, /未更新/);
 });
 
 test('legacy project discussions and manual plan workflow remain supported', async t => {
