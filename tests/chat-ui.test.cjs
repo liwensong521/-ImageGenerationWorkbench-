@@ -16,18 +16,21 @@ function harness(overrides = {}, invoke = async () => { throw Error('Unexpected 
   let sequence = 0;
   const listeners = {};
   const context = vm.createContext({ document: { activeElement: null, addEventListener: (name, callback) => { listeners[name] = callback; } }, crypto: { randomUUID: () => `request-${++sequence}` }, console });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch-workspace.js'), 'utf8'), context);
   vm.runInContext(source, context);
   const batch = context.createBatchUI({ $, data, ui, api: async (method, payload = {}) => { calls.push({ method, payload: JSON.parse(JSON.stringify(payload)) }); return invoke(method, payload, data); }, refresh: async () => { if (controls.refresh) await controls.refresh(data); batch.reconcile(); batch.render(); }, showView: view => { ui.view = view; }, escapeHtml, toast: text => notices.push(text), confirmAction: async (...args) => controls.confirm ? controls.confirm(...args) : true, renderTask: () => 'TECHNICAL_TASK', safeAssetUrl: a => a?.missing ? '' : a?.url || '', formatTime: t => t || '' });
   return { batch, data, ui, calls, notices, $, key: event => listeners.keydown?.(event), action: (action, extra = {}) => batch.click({ batchAction: action, ...extra }), input: (key, value) => batch.input({ dataset: { batchField: key }, value }), markup: () => $('batch-content').innerHTML };
 }
-test('material assistant shows exactly one inline current card and no confirmation gate', async () => {
+test('material assistant shows one independent sidebar card and no confirmation gate', async () => {
   const h = harness({ projects: [project({ materialsConfirmedRevision: null, draftVersionId: 'v1' })], planVersions: [version({ materialsRevision: 1 })], messages: [{ conversationId: 'c1', role: 'assistant', content: '历史回复', planVersionId: 'v1' }] });
-  await h.batch.open('p1');
+  await h.batch.open('p1'); await h.action('results-tab', { tab: 'materials' });
   assert.equal((h.markup().match(/class="material-current-card"/g) || []).length, 1);
   assert.match(h.$('batch-tabs').innerHTML, /素材助手/);
-  assert.doesNotMatch(h.markup(), /confirm-materials|class="chat-results"|with-results/);
+  assert.doesNotMatch(h.markup(), /confirm-materials/);
+  assert.match(h.markup(), /class="chat-results"/);
   assert.ok(h.markup().indexOf('历史回复') < h.markup().indexOf('material-current-card'));
-  assert.ok(h.markup().indexOf('material-current-card') < h.markup().indexOf('class="chat-composer"'));
+  assert.ok(h.markup().indexOf('material-current-card') > h.markup().indexOf('class="chat-composer"'));
+  assert.doesNotMatch(h.markup().split('<aside class="chat-results"')[0], /material-current-card|data-item-field=/);
   assert.match(h.markup(), /统一风格/);
   assert.doesNotMatch(h.markup(), /data-batch-action="generate"[^>]*disabled/);
 });

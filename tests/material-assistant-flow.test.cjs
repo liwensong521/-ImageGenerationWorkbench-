@@ -13,6 +13,7 @@ function renderer(f) {
     return nodes.get(id);
   };
   const context = vm.createContext({ document: { activeElement: null, addEventListener() {} }, crypto: require('node:crypto'), console });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch-workspace.js'), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch.js'), 'utf8'), context);
   let batch;
   const refresh = async () => { Object.assign(data, f.invoke('state.get')); batch.reconcile(); batch.render(); };

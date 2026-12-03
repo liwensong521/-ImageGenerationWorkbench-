@@ -612,7 +612,7 @@ async function copyText(text) {
 }
 
 async function handleClick(event) {
-  const button = event.target.closest('button');
+  const button = event.target.closest('button, summary[data-batch-action]');
   if (!button || button.disabled) return;
   const d = button.dataset;
   try {
