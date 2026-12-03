@@ -12,6 +12,16 @@ function createBatchWorkspace({ data, project, rootProject, current, versions, r
     const run = data.batchRuns.find(r => r.id === original.runId), item = run?.items?.find(i => i.itemId === original.itemId);
     return { ...output, missing: !safeAssetUrl(asset(output.assetId)), snapshot: output.snapshot || { prompt: item?.finalPrompt, size: item?.size, quality: run?.quality, modelName: run?.modelSnapshot?.name, modelBindingId: run?.modelBindingId, providerName: run?.providerSnapshot?.name, planVersion: item?.source?.planVersion || run?.planVersion, planVersionId: item?.source?.planVersionId || run?.planVersionId, materialBatchId: run?.materialBatchId } };
   };
+  const unresolved = output => output.generationStatus === 'uncertain' && !output.resolution;
+  const needsResolution = row => row.history.some(unresolved);
+  function syncSelection(d, items, selectedByDefault) {
+    d.selected = new Set(items.filter(item => d.selectionChoices.has(item.itemId) ? d.selectionChoices.get(item.itemId) : selectedByDefault(item)).map(item => item.itemId));
+  }
+  function selectItems(ids) {
+    const d = current(), chosen = new Set(ids);
+    for (const row of results()) d.selectionChoices.set(row.itemId, chosen.has(row.itemId));
+    d.selected = chosen;
+  }
   function results() {
     const p = project(), d = current();
     const v = versions().find(v => v.id === (d.runVersionId || p.confirmedVersionId)) || versions().find(v => v.id === p.draftVersionId) || versions()[0];
@@ -25,12 +35,13 @@ function createBatchWorkspace({ data, project, rootProject, current, versions, r
       const output = outputView(selection ? data.batchOutputs.find(o => o.id === selection.outputId) : !p.materialBatches?.length ? history.find(o => o.generationStatus === 'succeeded') : null);
       const candidates = history.filter(o => o.generationStatus === 'succeeded' && o.id !== output?.id && !o.reusedFrom && !o.choice);
       const latest = history.at(-1), task = data.tasks.find(t => t.id === latest?.taskId);
-      const status = task && ['queued', 'running'].includes(latest?.generationStatus) ? task.status : latest?.generationStatus || (output ? 'succeeded' : 'pending');
+      const resolvedStatus = latest?.generationStatus === 'uncertain' && latest.resolution ? (latest.resolution.action === 'skip' ? 'skipped' : output ? 'succeeded' : 'pending') : latest?.generationStatus;
+      const status = history.some(unresolved) ? 'uncertain' : task && ['queued', 'running'].includes(resolvedStatus) ? task.status : resolvedStatus || (output ? 'succeeded' : 'pending');
       return { itemId, name: instruction?.name || material?.name || itemId, instruction, material, currentOutput: output, currentOutputId: output?.id, currentAssetId: output?.assetId, source: selection, candidates, history, status, missing: Boolean(output?.missing) };
     });
   }
   const currentRows = () => results().filter(row => current().selected.has(row.itemId));
-  const statusText = row => row.missing ? '图片缺失' : ['queued', 'running'].includes(row.status) ? (row.status === 'running' ? '生成中' : '等待生成') : row.candidates.length ? '待比较' : row.source?.type === 'reuse' ? '复用图片' : row.currentOutput ? '已生成' : ({ failed: '生成失败', uncertain: '待人工核对', cancelled: '已取消' }[row.status] || '未生成');
+  const statusText = row => row.missing ? '图片缺失' : needsResolution(row) ? '待人工核对' : ['queued', 'running'].includes(row.status) ? (row.status === 'running' ? '生成中' : '等待生成') : row.candidates.length ? '待比较' : row.source?.type === 'reuse' ? '复用图片' : row.currentOutput ? '已生成' : ({ failed: '生成失败', uncertain: '待人工核对', cancelled: '已取消' }[row.status] || '未生成');
   function image(output, name) {
     const url = safeAssetUrl(asset(output?.assetId));
     return url ? `<img src="${e(url)}" alt="${e(name)}" loading="lazy">` : `<span class="batch-image-empty">▧<small>${output ? '图片缺失' : '等待生成'}</small></span>`;
@@ -61,10 +72,15 @@ function createBatchWorkspace({ data, project, rootProject, current, versions, r
     const select = (label, key, values) => `<label class="batch-field"><span>${label}</span><select data-batch-field="${key}" ${disabled ? 'disabled' : ''}>${values}</select></label>`;
     return `<header class="batch-panel-heading"><h3>生成设置</h3><small>当前批次</small></header><div class="batch-settings-body">${select('已确认指令修订', 'runVersionId', '<option value="">请先确认文档</option>' + versions().filter(v => v.confirmedAt).map(row => `<option value="${e(row.id)}" ${row.id === v?.id ? 'selected' : ''}>修订 ${row.version} · ${row.items.length} 张</option>`).join(''))}${select('图片模型', 'imageModel', modelOptions('image', d.imageModel))}${select('画质', 'quality', '<option value="">默认（不发送）</option>' + (m?.qualities || []).map(q => `<option value="${e(q)}" ${q === d.quality ? 'selected' : ''}>${e(q)}</option>`).join(''))}<div class="batch-setting-pair"><label class="batch-field"><span>每批张数</span><input type="number" min="1" max="200" data-batch-field="batchSize" value="${e(d.batchSize)}" ${disabled ? 'disabled' : ''}></label><label class="batch-field"><span>同时请求</span><input value="1（固定）" readonly></label></div>${select('执行方式', 'mode', `<option value="batch" ${d.mode === 'batch' ? 'selected' : ''}>逐批暂停检查</option><option value="continuous" ${d.mode === 'continuous' ? 'selected' : ''}>连续执行</option>`)}<div class="batch-directory"><span>保存位置</span><p>${e(d.directory || '请选择输出目录')}</p>${button('pick-directory', '选择输出目录', disabled)}</div><p class="field-help">已有图片默认不选中。修改模型或画质不会自动选择。重做保留原图，新结果由你决定是否采用。</p>${!v?.confirmedAt ? '<p class="batch-errors">请先确认版本，再配置批量生成。</p>' : ''}${button('prepare', '检查条目与复用来源', disabled || !v?.confirmedAt || !m)}</div>`;
   }
+  function renderOutputHistory(row) {
+    const history = row.history.filter(output => output.generationStatus === 'succeeded');
+    if (!history.length) return '';
+    return `<details class="batch-output-history"><summary>历史图片 · ${history.length} 张</summary>${history.map(output => `<article><div class="batch-history-image">${image(output, row.name)}</div><p>指令修订 ${e(output.snapshot.planVersion || '—')} · ${output.id === row.currentOutputId ? '当前采用' : output.choice === 'keep' ? '曾保留原图' : '历史结果'}${output.missing ? ' · 文件缺失' : ''}</p><pre>${e(output.snapshot.prompt || '')}</pre>${output.assetId ? `<button type="button" class="button small" data-preview-asset="${e(output.assetId)}" ${output.missing ? 'disabled' : ''}>查看历史图片</button>` : ''}${button('choose-output', output.id === row.currentOutputId ? '当前采用' : '采用这张历史图片', current().busy || locked() || project().archived || output.missing || output.id === row.currentOutputId, `data-item-id="${e(row.itemId)}" data-output-id="${e(output.id)}" data-choice="adopt"`)}</article>`).join('')}</details>`;
+  }
   function renderDetail(row) {
     if (!row) return renderSettings();
     const d = current(), next = sourceUpdate(row), sources = reusableSources(row), output = row.currentOutput;
-    return `<header class="batch-panel-heading"><h3>素材详情</h3>${button('run-settings', '返回设置')}</header><div class="batch-settings-body"><div class="batch-detail-image">${image(output, row.name)}</div><h3>${e(row.name)}</h3><p>${e(statusText(row))} · ${e(row.instruction?.size || '')}</p>${output?.assetId ? `<button type="button" class="button small" data-preview-asset="${e(output.assetId)}" ${output.missing ? 'disabled' : ''}>放大图片</button>` : ''}<h4>当前指令</h4><pre>${e(row.instruction?.finalPrompt || '请先生成图片指令')}</pre>${output ? `<details><summary>当前图片的请求快照</summary><p>${e(output.snapshot.modelName || output.snapshot.modelBindingId || '')} · 指令修订 ${e(output.snapshot.planVersion || '')}</p><pre>${e(output.snapshot.prompt || '')}</pre></details>` : ''}${row.candidates.length ? button('compare', '比较新旧结果', false, `data-item-id="${e(row.itemId)}"`, true) : ''}${row.source?.type === 'reuse' ? '<p class="field-help">已绑定来源图片。来源的新结果不会自动替换当前图片。</p>' : ''}${next ? button('update-reuse', '来源有新图 · 更新复用', d.busy || locked(), `data-item-id="${e(row.itemId)}"`) : ''}<h4>复用其他批次已采用图片</h4><label class="batch-field"><span>同尺寸的可用来源</span><select data-batch-field="reuseOutputId"><option value="">请选择来源</option>${sources.map(s => `<option value="${e(s.output.id)}" ${d.reuseOutputId === s.output.id ? 'selected' : ''}>${e(s.label)}</option>`).join('')}</select></label>${button('reuse-output', '明确绑定此来源', !sources.length || d.busy || locked(), `data-item-id="${e(row.itemId)}"`)}${!sources.length ? '<p class="field-help">其他批次暂无同尺寸的已采用图片。</p>' : ''}</div>`;
+    return `<header class="batch-panel-heading"><h3>素材详情</h3>${button('run-settings', '返回设置')}</header><div class="batch-settings-body"><div class="batch-detail-image">${image(output, row.name)}</div><h3>${e(row.name)}</h3><p>${e(statusText(row))} · ${e(row.instruction?.size || '')}</p>${output?.assetId ? `<button type="button" class="button small" data-preview-asset="${e(output.assetId)}" ${output.missing ? 'disabled' : ''}>放大图片</button>` : ''}<h4>当前指令</h4><pre>${e(row.instruction?.finalPrompt || '请先生成图片指令')}</pre>${output ? `<details><summary>当前图片的请求快照</summary><p>${e(output.snapshot.modelName || output.snapshot.modelBindingId || '')} · 指令修订 ${e(output.snapshot.planVersion || '')}</p><pre>${e(output.snapshot.prompt || '')}</pre></details>` : ''}${row.candidates.length ? button('compare', '比较新旧结果', false, `data-item-id="${e(row.itemId)}"`, true) : ''}${row.source?.type === 'reuse' ? '<p class="field-help">已绑定来源图片。来源的新结果不会自动替换当前图片。</p>' : ''}${next ? button('update-reuse', '来源有新图 · 更新复用', d.busy || locked(), `data-item-id="${e(row.itemId)}"`) : ''}${renderOutputHistory(row)}<h4>复用其他批次已采用图片</h4><label class="batch-field"><span>同尺寸的可用来源</span><select data-batch-field="reuseOutputId"><option value="">请选择来源</option>${sources.map(s => `<option value="${e(s.output.id)}" ${d.reuseOutputId === s.output.id ? 'selected' : ''}>${e(s.label)}</option>`).join('')}</select></label>${button('reuse-output', '明确绑定此来源', !sources.length || d.busy || locked(), `data-item-id="${e(row.itemId)}"`)}${!sources.length ? '<p class="field-help">其他批次暂无同尺寸的已采用图片。</p>' : ''}</div>`;
   }
   function renderEdit() {
     const d = current();
@@ -81,16 +97,14 @@ function createBatchWorkspace({ data, project, rootProject, current, versions, r
   }
   function renderRun() {
     const d = current(), rows = results(), visible = rows.filter(row => (!d.resultSearch || (row.name + (row.material?.group || '')).toLowerCase().includes(d.resultSearch.toLowerCase())) && (!d.resultFilter || d.resultFilter === 'all' || d.resultFilter === 'new' && !row.currentOutput || d.resultFilter === 'done' && row.currentOutput || d.resultFilter === 'pending' && (row.candidates.length || ['failed', 'uncertain'].includes(row.status))));
-    if (!d.selectionTouched) {
-      const confirmed = versions().find(v => v.id === (d.runVersionId || project().confirmedVersionId));
-      d.selected = new Set(confirmed?.confirmedAt ? rows.filter(row => row.instruction && !row.currentOutput).map(row => row.itemId) : []);
-    }
+    const confirmed = versions().find(v => v.id === (d.runVersionId || project().confirmedVersionId));
+    syncSelection(d, rows, row => Boolean(confirmed?.confirmedAt && row.instruction && !row.currentOutput));
     const disabled = d.busy || locked() || project().archived, selected = currentRows();
     return `<div class="batch-run-workspace ${d.runPanelOpen ? 'show-run-panel' : ''}"><section class="batch-results-panel" aria-label="当前批次图片"><header class="batch-result-heading"><h2>素材图片 <small>${rows.length} 项</small></h2>${button('gallery', '项目图库')}${button('toggle-run-panel', '生成设置 / 详情', false, 'data-mobile-toggle="true"')}<label class="batch-result-search"><span class="sr-only">搜索图片素材</span><input type="search" data-batch-field="resultSearch" value="${e(d.resultSearch || '')}" placeholder="搜索素材名称…"></label></header><nav class="batch-result-filters" aria-label="图片状态">${[['all', '全部'], ['new', '未生成'], ['done', '已有图'], ['pending', '待处理']].map(([key, label]) => button('result-filter', label, false, `data-filter="${key}" aria-pressed="${(d.resultFilter || 'all') === key}"`)).join('')}</nav><div class="batch-grid-scroll"><div class="batch-result-grid">${visible.map(renderCard).join('') || '<p class="empty-state">没有匹配的素材</p>'}</div></div><footer class="batch-selection-bar"><div><strong>已选 ${d.selected.size} 项</strong>${button('select-new', '选择未生成', disabled)}${button('clear-selection', '清空', disabled)}</div><div>${button('export-selected', '导出所选', !selected.length || d.busy)}${button('export-batch', '导出整批', !rows.length || d.busy)}${button('edit-selected', '修改后重做', disabled || !selected.length)}${button('redo-original-selected', '沿用原图快照', disabled || !selected.length || selected.some(r => !r.currentOutput))}${button('redo-selected', '按当前指令生成', disabled || !selected.length, '', true)}</div></footer></section><aside class="batch-run-side">${button('toggle-run-panel', '返回图片', false, 'data-mobile-toggle="true"')}<section class="batch-settings">${d.runPanel === 'original-groups' ? renderOriginalGroups() : d.runPanel === 'edit' && d.edit ? renderEdit() : d.runPanel === 'detail' ? renderDetail(rows.find(r => r.itemId === d.detailId)) : renderSettings()}</section>${renderHistory()}</aside></div>`;
   }
   function renderCompare() {
     const d = current(), rows = results().filter(r => r.candidates.length), row = rows.find(r => r.itemId === d.compareId) || rows[0];
-    $('batch-compare-content').innerHTML = row ? `<nav class="batch-compare-list" aria-label="待比较素材">${rows.map(r => button('compare-item', e(r.name), false, `data-item-id="${e(r.itemId)}" aria-pressed="${r.itemId === row.itemId}"`)).join('')}</nav><section class="batch-compare-main"><h3>${e(row.name)}</h3><p>采用新图只更新当前批次；其他批次的复用保持绑定。</p>${row.candidates.map(candidate => `<div class="batch-compare-choice"><div class="batch-compare-pair"><article><h4>当前采用</h4>${image(row.currentOutput, row.name)}<pre>${e(row.currentOutput?.snapshot?.prompt || '暂无原图')}</pre></article><article><h4>新结果 · 指令修订 ${e(candidate.snapshot.planVersion || '')}</h4>${image(candidate, row.name)}<pre>${e(candidate.snapshot.prompt || '')}</pre></article></div><div class="batch-compare-actions">${button('choose-output', '保留原图', d.busy || candidate.missing, `data-item-id="${e(row.itemId)}" data-output-id="${e(candidate.id)}" data-choice="keep"`)}${button('choose-output', '采用新图', d.busy || candidate.missing, `data-item-id="${e(row.itemId)}" data-output-id="${e(candidate.id)}" data-choice="adopt"`, true)}</div></div>`).join('')}</section>` : '<p class="empty-state">当前批次的比较已处理。原图保留在执行历史中。</p>';
+    $('batch-compare-content').innerHTML = row ? `<nav class="batch-compare-list" aria-label="待比较素材">${rows.map(r => button('compare-item', e(r.name), false, `data-item-id="${e(r.itemId)}" aria-pressed="${r.itemId === row.itemId}"`)).join('')}</nav><section class="batch-compare-main"><h3>${e(row.name)}</h3><p>采用新图只更新当前批次；其他批次的复用保持绑定。</p>${row.candidates.map(candidate => `<div class="batch-compare-choice"><div class="batch-compare-pair"><article><h4>当前采用</h4>${image(row.currentOutput, row.name)}<pre>${e(row.currentOutput?.snapshot?.prompt || '暂无原图')}</pre></article><article><h4>新结果 · 指令修订 ${e(candidate.snapshot.planVersion || '')}</h4>${image(candidate, row.name)}<pre>${e(candidate.snapshot.prompt || '')}</pre></article></div><div class="batch-compare-actions">${button('choose-output', '保留原图', d.busy || candidate.missing, `data-item-id="${e(row.itemId)}" data-output-id="${e(candidate.id)}" data-choice="keep"`)}${button('choose-output', '采用新图', d.busy || candidate.missing, `data-item-id="${e(row.itemId)}" data-output-id="${e(candidate.id)}" data-choice="adopt"`, true)}</div></div>`).join('')}</section>` : '<p class="empty-state">当前批次的比较已处理。可在素材详情的历史图片中查看和重新采用。</p>';
   }
   function applyResults(result, p) {
     if (result?.projectId !== p.id || result.materialBatchId !== p.materialBatchId) throw Error('返回的结果不属于此素材批次，请刷新核对。');
@@ -104,46 +118,46 @@ function createBatchWorkspace({ data, project, rootProject, current, versions, r
   async function prepare(d = current()) {
     const prepared = await api('batch.prepare', preparePayload());
     d.prepared = prepared;
-    if (!d.selectionTouched) d.selected = new Set(prepared.items.filter(i => i.selectedByDefault && !i.currentOutputId && !i.reusable).map(i => i.itemId));
-    const ids = new Set(prepared.items.map(i => i.itemId));
-    d.selected = new Set([...d.selected].filter(id => ids.has(id)));
+    syncSelection(d, prepared.items, item => item.selectedByDefault && !item.currentOutputId && !item.reusable);
     return prepared;
   }
   async function startSelected(edited) {
-    const d = current(), p = project(), selected = edited ? d.edit?.items : currentRows();
+    const d = current(), p = project(), edit = edited ? d.edit : null;
+    const selected = edited ? edit?.items.map(item => ({ ...item, referenceAssetIds: [...(item.referenceAssetIds || [])] })) : currentRows();
+    const config = preparePayload(), editFingerprint = edit && JSON.stringify([selected, config.modelBindingId]);
     if (locked() || p.archived || !selected?.length) return;
     if (!d.authorizationId || !d.directory) { notice('请先通过系统选择器选择输出目录。', d); return; }
-    let v = versions().find(v => v.id === (edited ? d.edit.versionId : d.runVersionId || p.confirmedVersionId));
+    let v = versions().find(v => v.id === (edited ? edit.versionId : d.runVersionId || p.confirmedVersionId));
     if (!v?.confirmedAt || !d.imageModel) { notice('请先确认指令修订并选择图片模型。', d); return; }
-    if (edited && d.edit.items.some(i => !i.finalPrompt.trim())) { notice('选中项的图片提示词不能为空。', d); return; }
-    if (currentRows().some(row => row.status === 'uncertain' || row.history?.some(o => o.saveStatus === 'failed'))) { notice('请先在执行历史中人工核对 uncertain 或补存失败的图片；补存不会生成新图。', d); return; }
+    if (edited && selected.some(i => !i.finalPrompt.trim())) { notice('选中项的图片提示词不能为空。', d); return; }
+    if (results().filter(row => selected.some(item => item.itemId === row.itemId)).some(row => needsResolution(row) || row.history.some(o => o.saveStatus === 'failed'))) { notice('请先在执行历史中人工核对 uncertain 或补存失败的图片；补存不会生成新图。', d); return; }
     if (!await confirmAction('授权本次批量生成', `使用当前指令修订 ${v.version}、当前图片模型 ${d.imageModel}（不是原图请求快照）；选中 ${selected.length} 项；目录 ${d.directory}。将新增 ${selected.length} 个图片请求，按供应商实际计费。旧图保留，新图逐项比较。`, '明确生成')) return;
     if (current() !== d) return;
     const ids = selected.map(i => i.itemId);
     if (edited) {
-      const fingerprint = JSON.stringify([d.edit.items, d.imageModel]);
-      if (d.edit.savedFingerprint !== fingerprint) {
-        const items = v.items.map(i => d.edit.items.find(edit => edit.itemId === i.itemId) || i);
+      if (edit.savedFingerprint !== editFingerprint) {
+        const items = v.items.map(i => selected.find(item => item.itemId === i.itemId) || i);
         const next = await api('plan.update', { projectId: p.id, ...scope(p), versionId: v.id, commonRequirements: v.commonRequirements, items });
         remember('planVersions', next); patchProject(p, { draftVersionId: next.id });
-        d.edit.savedVersionId = next.id; d.edit.savedFingerprint = fingerprint;
+        edit.savedVersionId = next.id; edit.savedFingerprint = editFingerprint;
       }
-      const confirmed = await api('plan.confirm', { projectId: p.id, ...scope(p), versionId: d.edit.savedVersionId, modelBindingId: d.imageModel });
-      remember('planVersions', confirmed); patchProject(p, { confirmedVersionId: confirmed.id }); d.runVersionId = confirmed.id;
+      const confirmed = await api('plan.confirm', { projectId: p.id, ...scope(p), versionId: edit.savedVersionId, modelBindingId: config.modelBindingId });
+      remember('planVersions', confirmed); patchProject(p, { confirmedVersionId: confirmed.id }); d.runVersionId = confirmed.id; config.versionId = confirmed.id;
       if (current() !== d) return;
     }
-    const payload = { ...preparePayload(), itemIds: ids, forceItemIds: ids };
+    const payload = { ...config, itemIds: ids, forceItemIds: ids };
     d.prepared = await api('batch.prepare', payload);
     if (current() !== d) return;
     const accepted = await submit('batch.start', payload, 'start', 'batchRuns');
-    if (accepted) { d.runPanel = 'settings'; d.edit = null; }
+    if (accepted && (!edit || d.edit === edit && JSON.stringify([edit.items, d.imageModel]) === editFingerprint)) { d.runPanel = 'settings'; d.edit = null; }
+    else if (accepted && d.edit === edit) { d.runPanel = 'edit'; notice('已提交保存时的提示词；期间输入的修改仍保留，尚未发送。', d); }
   }
   async function startOriginalSelected() {
     const d = current(), p = project(), rows = currentRows();
     if (locked() || p.archived || !rows.length) return;
     if (!d.directory || !d.authorizationId) { notice('请先通过系统选择器选择输出目录。', d); return; }
     if (rows.some(row => !row.currentOutput || row.missing)) { notice('请选择具有可用当前图片的素材；未生成素材请使用“按当前指令生成”。', d); return; }
-    if (rows.some(row => row.status === 'uncertain' || row.history.some(o => o.saveStatus === 'failed'))) { notice('请先在执行历史中人工核对 uncertain 或补存失败的图片。', d); return; }
+    if (rows.some(row => needsResolution(row) || row.history.some(o => o.saveStatus === 'failed'))) { notice('请先在执行历史中人工核对 uncertain 或补存失败的图片。', d); return; }
     const payload = { projectId: p.id, ...scope(p), selections: rows.map(row => ({ itemId: row.itemId, currentOutputId: row.currentOutputId })), batchSize: Number(d.batchSize), mode: d.mode, outputDirectory: d.directory, outputAuthorizationId: d.authorizationId };
     const preview = await api('batch.redoSelected.prepare', payload);
     if (current() !== d) return;
@@ -169,7 +183,7 @@ function createBatchWorkspace({ data, project, rootProject, current, versions, r
     if (d.busy || maintenance()) return true;
     if (name === 'select-original-group') {
       const group = d.originalGroups?.find(g => g.key === ds.groupKey);
-      if (group && !locked() && !p.archived) { d.selected = new Set(group.itemIds); d.selectionTouched = true; d.runPanel = 'settings'; d.runPanelOpen = false; render(); }
+      if (group && !locked() && !p.archived) { selectItems(group.itemIds); d.runPanel = 'settings'; d.runPanelOpen = false; render(); }
       return true;
     }
     if (['select-new', 'clear-selection', 'edit-selected'].includes(name)) {
@@ -178,7 +192,7 @@ function createBatchWorkspace({ data, project, rootProject, current, versions, r
         const v = versions().find(v => v.id === (d.runVersionId || p.confirmedVersionId));
         if (!v?.confirmedAt) { notice('请先确认当前指令修订。'); return true; }
         d.edit = { versionId: v.id, items: v.items.filter(i => d.selected.has(i.itemId)).map(i => ({ ...i })) }; d.runPanel = 'edit'; d.runPanelOpen = true;
-      } else { d.selectionTouched = true; d.selected = new Set(name === 'select-new' ? results().filter(r => !r.currentOutput && r.instruction).map(r => r.itemId) : []); }
+      } else selectItems(name === 'select-new' ? results().filter(r => !r.currentOutput && r.instruction).map(r => r.itemId) : []);
       render(); return true;
     }
     d.busy = true;
@@ -186,16 +200,16 @@ function createBatchWorkspace({ data, project, rootProject, current, versions, r
       if (name === 'redo-original-selected') await startOriginalSelected();
       if (name === 'redo-selected' || name === 'generate-edited') await startSelected(name === 'generate-edited');
       if (name === 'export-selected' || name === 'export-batch') {
-        const rows = name === 'export-batch' ? results() : currentRows();
+        const rows = name === 'export-batch' ? results().filter(row => row.material?.selected !== false || row.instruction || row.currentOutput || row.source || row.history.length) : currentRows();
         const missing = rows.filter(r => !r.currentAssetId || r.missing);
         if (missing.length) notice(`以下素材缺少当前可用图片：${missing.map(r => r.name).join('、')}。请生成、重新绑定或补齐文件后导出。`, d);
         else if (rows.length) { const result = await api('asset.exportMany', { ids: [...new Set(rows.map(r => r.currentAssetId))] }); if (result?.saved) notice('当前采用 / 复用图片已导出。', d); }
       }
       if (name === 'choose-output') {
-        const row = results().find(r => r.itemId === ds.itemId), candidate = row?.candidates.find(o => o.id === ds.outputId);
-        if (candidate && !candidate.missing && !locked() && !p.archived && ['adopt', 'keep'].includes(ds.choice)) {
+        const row = results().find(r => r.itemId === ds.itemId), output = row?.history.find(o => o.id === ds.outputId && o.generationStatus === 'succeeded');
+        if (output && !output.missing && !locked() && !p.archived && ['adopt', 'keep'].includes(ds.choice)) {
           applyResults(await api('batch.output.choose', { projectId: p.id, ...scope(p), itemId: ds.itemId, outputId: ds.outputId, action: ds.choice }), p);
-          await sync(ds.choice === 'adopt' ? '已采用新图，旧图保留。' : '已保留原图，新结果留在历史中。', d);
+          await sync(ds.choice === 'adopt' ? '已采用所选图片，其他结果保留在历史中。' : '已保留原图，新结果留在历史中。', d);
         }
       }
       if (name === 'reuse-output' || name === 'update-reuse') {

@@ -258,3 +258,96 @@ test('first result view selects only ungenerated confirmed items and never resto
   h.check('batchSelect', 'i2', false); h.batch.render(); await h.action('tab', { tab: 'plan' }); await h.action('tab', { tab: 'run' }); assert.equal(h.batch.current().selected.size, 0);
   await h.action('select-batch', { batchId: 'b1' }); await h.action('select-batch', { batchId: 'b2' }); assert.equal(h.batch.current().selected.size, 0);
 });
+
+
+test('accepted edited generation preserves text entered while the submitted revision is saving', async () => {
+  let accept, entered; const saving = new Promise(resolve => { entered = resolve; });
+  const h = harness((method, payload, state) => {
+    if (method === 'plan.update') return new Promise(resolve => { accept = () => resolve({ ...copy(state.planVersions[0]), id: 'edited', version: 3, confirmedAt: null, items: copy(payload.items) }); entered(); });
+    if (method === 'plan.confirm') return { ...copy(state.planVersions.find(v => v.id === payload.versionId)), confirmedAt: 'now' };
+    if (method === 'batch.start') return { id: 'edited-run', projectId: 'p', materialBatchId: 'b1', status: 'running', requestId: payload.requestId, items: [] };
+  });
+  await h.batch.open('p'); await h.action('tab', { tab: 'run' }); h.check('batchSelect', 'i1', true); await h.action('edit-selected'); await h.action('pick-directory');
+  h.batch.input({ dataset: { batchEditPrompt: 'i1' }, value: 'submitted A' }); const pending = h.action('generate-edited'); await saving;
+  h.batch.input({ dataset: { batchEditPrompt: 'i1' }, value: 'unsent B' }); accept(); await pending;
+  assert.equal(h.calls.find(c => c.method === 'plan.update').payload.items[0].finalPrompt, 'submitted A');
+  assert.equal(h.state.planVersions.find(v => v.id === 'edited').items[0].finalPrompt, 'submitted A');
+  assert.equal(h.batch.current().edit?.items[0].finalPrompt, 'unsent B'); assert.match(h.markup(), />unsent B<\/textarea>/);
+  assert.equal(h.calls.filter(c => c.method === 'batch.start').length, 1);
+});
+
+for (const resolution of ['skip', 'link', 'retry']) for (const action of ['redo-selected', 'redo-original-selected']) test('resolved uncertain ' + resolution + ' allows ' + action + ' without losing its audit history', async () => {
+  const state = fixture(); Object.assign(state.batchOutputs[1], { generationStatus: 'uncertain', resolution: { action: resolution, at: 'now' } });
+  state.batchRuns[0].items[0].status = resolution === 'skip' ? 'skipped' : 'succeeded';
+  const h = harness((method, payload) => {
+    if (method === 'batch.redoSelected.prepare') return { projectId: 'p', materialBatchId: 'b1', canStart: true, newImageCount: 1, groups: [{ provider: {}, model: {} }] };
+    if (['batch.start', 'batch.redoSelected.start'].includes(method)) return { id: 'after-resolution', projectId: 'p', materialBatchId: 'b1', status: 'running', requestId: payload.requestId, items: [] };
+  }, state);
+  await h.batch.open('p'); await h.action('tab', { tab: 'run' }); h.check('batchSelect', 'i1', true); await h.action('pick-directory');
+  assert.doesNotMatch(h.markup().split('<aside class="batch-run-side">')[0], /待人工核对/);
+  await h.action(action); assert.equal(h.calls.filter(c => c.method === (action === 'redo-selected' ? 'batch.start' : 'batch.redoSelected.start')).length, 1);
+  assert.equal(h.state.batchOutputs[1].generationStatus, 'uncertain'); assert.equal(h.state.batchOutputs[1].resolution.action, resolution);
+});
+
+test('unresolved earlier uncertain still blocks both generation paths even after a later successful output', async () => {
+  const state = fixture(); state.batchOutputs.unshift({ ...copy(state.batchOutputs[1]), id: 'unresolved', generationStatus: 'uncertain' });
+  const h = harness(undefined, state); await h.batch.open('p'); h.check('batchSelect', 'i1', true); await h.action('pick-directory');
+  await h.action('redo-selected'); await h.action('redo-original-selected');
+  assert.equal(h.calls.some(c => ['batch.prepare', 'batch.start', 'batch.redoSelected.prepare', 'batch.redoSelected.start'].includes(c.method)), false); assert.match(h.notices.at(-1), /核对/);
+});
+
+test('explicit batch navigation permanently invalidates a pending screenshot follow intent across later refreshes', async () => {
+  let accept; const h = harness(method => method === 'project.chat' ? new Promise(resolve => { accept = resolve; }) : undefined);
+  await h.batch.open('p'); h.batch.current().attachments = ['a1']; h.input('chatPrompt', 'create V3'); const pending = h.action('send');
+  await h.action('select-batch', { batchId: 'b2' });
+  h.state.projects[0].materialBatches.push({ ...copy(h.state.projects[0].materialBatches[1]), id: 'b3', number: 3 });
+  accept({ id: 'new-chat', projectId: 'p', materialBatchId: 'b3', requestId: h.calls.find(c => c.method === 'project.chat').payload.requestId, status: 'running' }); await pending;
+  assert.equal(h.batch.state.batchId, 'b2'); await h.action('select-batch', { batchId: 'b1' });
+  h.batch.reconcile(); h.batch.render(); h.batch.reconcile(); assert.equal(h.batch.state.batchId, 'b1');
+  assert.equal(h.calls.filter(c => c.method === 'project.chat').length, 1);
+});
+
+test('new confirmed item IDs default selected after earlier manual deselections and repeated prepare preserves both choices', async () => {
+  const h = harness(); await h.batch.open('p'); await h.action('select-batch', { batchId: 'b2' }); await h.action('tab', { tab: 'run' });
+  h.check('batchSelect', 'i2', false);
+  h.state.planVersions[1].items.push(item('i3', '新增素材')); h.state.projects[0].materialBatches[1].materials.push({ id: 'i3', name: '新增素材', selected: true });
+  h.batch.render(); assert.deepEqual([...h.batch.current().selected], ['i3']);
+  await h.action('prepare'); h.input('quality', 'hd'); await h.action('prepare'); assert.deepEqual([...h.batch.current().selected], ['i3']);
+  h.check('batchSelect', 'i3', false); h.state.planVersions[1].items.push(item('i4', '再次新增')); await h.action('prepare');
+  assert.deepEqual([...h.batch.current().selected], ['i4']);
+});
+
+test('kept candidates and previously adopted outputs remain visible and explicitly adoptable from result history', async () => {
+  const h = harness((method, payload, state) => {
+    if (method === 'batch.output.choose') {
+      const previous = state.projects[0].materialBatches[0].resultSelections.i1.outputId;
+      const outputId = payload.action === 'adopt' ? payload.outputId : previous;
+      return { projectId: 'p', materialBatchId: 'b1', items: [{ itemId: 'i1', currentOutputId: outputId, source: { type: 'generated', outputId }, history: [{ id: payload.outputId, choice: payload.action }] }] };
+    }
+  });
+  await h.batch.open('p'); await h.action('tab', { tab: 'run' }); await h.action('choose-output', { itemId: 'i1', outputId: 'candidate', choice: 'keep' });
+  await h.action('result-detail', { itemId: 'i1' });
+  assert.match(h.markup(), /历史图片/); assert.match(h.markup(), /data-batch-action="choose-output"[^>]*data-output-id="candidate"[^>]*data-choice="adopt"/);
+  await h.action('choose-output', { itemId: 'i1', outputId: 'candidate', choice: 'adopt' });
+  assert.equal(h.state.projects[0].materialBatches[0].resultSelections.i1.outputId, 'candidate');
+  assert.match(h.markup(), /data-batch-action="choose-output"[^>]*data-output-id="old"[^>]*data-choice="adopt"/);
+  await h.action('choose-output', { itemId: 'i1', outputId: 'old', choice: 'adopt' });
+  assert.equal(h.state.projects[0].materialBatches[0].resultSelections.i1.outputId, 'old');
+  assert.deepEqual(h.calls.filter(c => c.method === 'batch.output.choose').map(c => [c.payload.outputId, c.payload.action]), [['candidate', 'keep'], ['candidate', 'adopt'], ['old', 'adopt']]);
+});
+
+test('history adoption refuses missing, failed, cross-item and cross-batch outputs before IPC', async () => {
+  const state = fixture(); state.assets[1].missing = true;
+  state.batchOutputs.push({ ...copy(state.batchOutputs[0]), id: 'other-batch', materialBatchId: 'b2' }, { ...copy(state.batchOutputs[0]), id: 'other-item', itemId: 'i9' }, { ...copy(state.batchOutputs[0]), id: 'failed', generationStatus: 'failed' });
+  const h = harness(undefined, state); await h.batch.open('p');
+  for (const outputId of ['candidate', 'other-batch', 'other-item', 'failed']) await h.action('choose-output', { itemId: 'i1', outputId, choice: 'adopt' });
+  assert.equal(h.calls.some(c => c.method === 'batch.output.choose'), false);
+});
+
+test('whole batch export ignores excluded unproduced materials but still reports genuine missing work', async () => {
+  const state = fixture(); state.projects[0].materialBatches[0].materials.push({ id: 'excluded', name: '不制作', selected: false });
+  const h = harness(method => method === 'asset.exportMany' ? { saved: true } : undefined, state); await h.batch.open('p');
+  await h.action('export-batch'); assert.deepEqual(h.calls.find(c => c.method === 'asset.exportMany')?.payload, { ids: ['a1'] });
+  state.projects[0].materialBatches[0].materials.push({ id: 'missing', name: '仍需制作', selected: true });
+  await h.action('export-batch'); assert.equal(h.calls.filter(c => c.method === 'asset.exportMany').length, 1); assert.match(h.notices.at(-1), /仍需制作/); assert.doesNotMatch(h.notices.at(-1), /不制作/);
+});

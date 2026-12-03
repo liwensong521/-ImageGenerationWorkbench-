@@ -41,7 +41,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     const p = project(); if (!p) return null;
     if (!state.drafts.has(draftKey())) {
       const confirmed = versions().find(v => v.id === p.confirmedVersionId);
-      state.drafts.set(draftKey(), { summary: p.summary || '', expectedCount: p.expectedCount ?? '', references: [...(p.referenceAssetIds || [])], chatPrompt: '', attachmentMode: 'new', selectionTouched: false, materialSearch: '', materialGroup: '', materialOnlySelected: false, mobileResults: false, attachments: [], documentIds: [], chatModel: models('chat').find(m => m.vision)?.id || models('chat')[0]?.id || '', sidebarOpen: true, sidebar: p.draftVersionId || p.confirmedVersionId ? 'document' : 'materials', seenVersionId: p.draftVersionId || p.confirmedVersionId || null, seenMaterialsRevision: p.materialsRevision || 0, materialSelected: new Set((p.materials || []).filter(m => m.selected !== false).map(m => m.id)), materialsDirty: false, imageModel: confirmed?.confirmedModelBindingId || '', runVersionId: confirmed?.id || '', quality: '', batchSize: 4, mode: 'batch', directory: '', authorizationId: '', documents: new Map(), requests: new Map(), runGrants: new Map(), selected: new Set(), force: new Set(), links: {}, prepared: null, runId: null, busy: false, notice: '', summaryDirty: false, candidateText: null });
+      state.drafts.set(draftKey(), { summary: p.summary || '', expectedCount: p.expectedCount ?? '', references: [...(p.referenceAssetIds || [])], chatPrompt: '', attachmentMode: 'new', selectionChoices: new Map(), materialSearch: '', materialGroup: '', materialOnlySelected: false, mobileResults: false, attachments: [], documentIds: [], chatModel: models('chat').find(m => m.vision)?.id || models('chat')[0]?.id || '', sidebarOpen: true, sidebar: p.draftVersionId || p.confirmedVersionId ? 'document' : 'materials', seenVersionId: p.draftVersionId || p.confirmedVersionId || null, seenMaterialsRevision: p.materialsRevision || 0, materialSelected: new Set((p.materials || []).filter(m => m.selected !== false).map(m => m.id)), materialsDirty: false, imageModel: confirmed?.confirmedModelBindingId || '', runVersionId: confirmed?.id || '', quality: '', batchSize: 4, mode: 'batch', directory: '', authorizationId: '', documents: new Map(), requests: new Map(), runGrants: new Map(), selected: new Set(), force: new Set(), links: {}, prepared: null, runId: null, busy: false, notice: '', summaryDirty: false, candidateText: null });
     }
     return state.drafts.get(draftKey());
   }
@@ -115,8 +115,12 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
       await open(p.id); await sync('创作项目已建立，来源快照独立保存。');
     } catch (error) { notice(`创建结果未确认：${error.message}；重试沿用同一请求标识。`); }
   }
+  function cancelPendingBatchFollow() {
+    for (const d of state.drafts.values()) for (const request of d.requests.values()) request.followNewBatch = false;
+  }
   async function open(id) {
     const p = projects().find(p => p.id === id); if (!p) return;
+    cancelPendingBatchFollow();
     state.projectId = id; state.batchId = p.activeBatchId || null;
     const d = current(), scoped = project();
     state.tab = (d.tab || p.lastTab) === 'run' ? 'run' : 'plan';
@@ -397,6 +401,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     if (state.switching || maintenance()) return;
     const p = rootProject(), old = current(), originProjectId = p.id;
     if (createNew && p.archived) return;
+    cancelPendingBatchFollow();
     state.switching = true;
     try {
       if (createNew) old.createBatchRequestId ||= crypto.randomUUID();
@@ -475,8 +480,8 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     }
     if (ds.batchEditPrompt && d.edit) { const item = d.edit.items.find(i => i.itemId === ds.batchEditPrompt); if (item) item.finalPrompt = target.value; }
     if (ds.batchOnlySelected) { d.materialOnlySelected = target.checked; render(); }
-    if (ds.batchSelect && !locked() && !d.busy) { d.selectionTouched = true; if (target.checked) d.selected.add(ds.batchSelect); else { d.selected.delete(ds.batchSelect); d.force.delete(ds.batchSelect); } render(); }
-    if (ds.batchForce && !locked() && !d.busy) { d.selectionTouched = true; if (target.checked) { d.force.add(ds.batchForce); d.selected.add(ds.batchForce); } else d.force.delete(ds.batchForce); render(); }
+    if (ds.batchSelect && !locked() && !d.busy) { d.selectionChoices.set(ds.batchSelect, target.checked); if (target.checked) d.selected.add(ds.batchSelect); else { d.selected.delete(ds.batchSelect); d.force.delete(ds.batchSelect); } render(); }
+    if (ds.batchForce && !locked() && !d.busy) { if (target.checked) { d.selectionChoices.set(ds.batchForce, true); d.force.add(ds.batchForce); d.selected.add(ds.batchForce); } else d.force.delete(ds.batchForce); render(); }
     if (ds.batchLink) d.links[ds.batchLink] = target.value;
     const dirty = $('batch-dirty'); if (dirty && documentDraft()?.dirty) dirty.textContent = '修改尚未保存；切换页面会保留当前会话草稿。';
     // Button state can update without replacing the input being typed into.
@@ -492,7 +497,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     const action = ds.batchAction;
     if (!action) return;
     if (action === 'new') { await create(); return; }
-    if (['list', 'list-active', 'list-archived'].includes(action)) { state.projectId = null; state.archived = action === 'list-archived'; showView('batch'); render(); return; }
+    if (['list', 'list-active', 'list-archived'].includes(action)) { cancelPendingBatchFollow(); state.projectId = null; state.archived = action === 'list-archived'; showView('batch'); render(); return; }
     const d = current(), p = project(); if (!d) return;
     if (action === 'tab') { state.tab = ds.tab === 'run' ? 'run' : 'plan'; d.tab = state.tab; if (ds.tab === 'doc') { d.sidebar = 'document'; d.sidebarOpen = true; } render(); api('project.update', { id: p.id, lastTab: state.tab }).catch(() => {}); return; }
     if (workspace.handles(action)) { await workspace.action(ds); return; }
@@ -504,7 +509,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     if (action === 'open-document') { if (!versions().some(v => v.id === ds.versionId)) return; state.versionId = ds.versionId; d.versionId = ds.versionId; state.tab = 'plan'; d.sidebar = 'document'; d.sidebarOpen = true; d.mobileResults = true; render(); return; }
     if (action === 'preview-document') { await previewDocument(ds.documentId); return; }
     if (action === 'starter-idea') { if (!d.chatPrompt && !p.archived) d.chatPrompt = '我想制作一套'; render(); $('batch-content').querySelector('[data-batch-field="chatPrompt"]')?.focus(); return; }
-    if (action === 'gallery') { ui.galleryProjectId = p.id; showView('gallery'); return; }
+    if (action === 'gallery') { cancelPendingBatchFollow(); ui.galleryProjectId = p.id; showView('gallery'); return; }
     if (action === 'export') { try { const result = await api('plan.exportMarkdown', { projectId: p.id, ...scope(p), versionId: version()?.id }); if (result?.saved) notice('此版本 Markdown 已导出。'); } catch (error) { notice(error.message); } return; }
     if (d.busy || maintenance()) return;
     if (['apply', 'save-document', 'confirm', 'fork', 'archive', 'save-summary', 'import-reference', 'add-reference', 'remove-reference', 'move-up', 'move-down'].includes(action) && (locked() || p.archived)) { notice('请先暂停并等待当前请求终态，或恢复归档项目，再修改文档。'); return; }

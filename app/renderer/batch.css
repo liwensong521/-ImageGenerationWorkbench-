@@ -119,6 +119,12 @@ body:has(#batch-view:not([hidden]) #batch-project-header:not([hidden])) .new-but
 .batch-settings-body { overflow: auto; min-height: 0; flex: 1; padding: 4px 16px 14px; }.batch-setting-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }.batch-panel-footer { padding: 12px 16px; border-top: 1px solid var(--line); flex: none; }
 .batch-directory { margin: 12px 0; font-size: 12px; }.batch-directory>span { color: #61708a; }.batch-directory p { background: var(--soft); border: 1px solid var(--line); border-radius: 8px; padding: 8px; font-size: 11px; }
 .batch-detail-image { height: 160px; display: grid; place-items: center; background: var(--soft); border-radius: 9px; margin-top: 10px; }.batch-detail-image img { max-width: 100%; height: 100%; object-fit: contain; }
+.batch-output-history { margin: 14px 0; border: 1px solid var(--line); border-radius: 9px; padding: 10px; font-size: 11px; }
+.batch-output-history article { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+.batch-output-history pre { max-height: 100px; overflow: auto; }
+.batch-output-history .button { margin: 3px 4px 3px 0; font-size: 11px; }
+.batch-history-image { height: 110px; display: grid; place-items: center; background: var(--soft); border-radius: 7px; }
+.batch-history-image img { width: 100%; height: 100%; object-fit: contain; min-height: 0; }
 .batch-original-group { border: 1px solid var(--line); border-radius: 9px; padding: 12px; margin: 12px 0; }
 .batch-execution-history { border: 1px solid var(--line); border-radius: 12px; overflow: auto; flex: none; max-height: 50%; }.batch-execution-history>summary { padding: 10px 13px; font-size: 11px; background: #f9fbff; }.batch-history-body { padding: 0 12px 10px; }.batch-history-body .batch-toolbar { gap: 5px; }.batch-history-body .button { font-size: 10px; padding: 5px 7px; }.batch-history-body .batch-item { padding: 10px; }
 .batch-compare-dialog { width: min(980px,94vw); max-height: 90dvh; padding: 0; overflow: hidden; }.batch-compare-dialog .modal-header { padding: 16px 22px; border-bottom: 1px solid var(--line); margin: 0; }

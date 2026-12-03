@@ -1,6 +1,17 @@
 'use strict';
 // UI-only Chromium checks. Isolated BrowserWindow and IPC fixtures, no provider calls.
-if (process.type === 'renderer') {
+if (!process.versions.electron) {
+  // Remove Chromium's profile only after the child process releases its file locks.
+  const fs = require('node:fs'), path = require('node:path');
+  const profile = fs.mkdtempSync(path.join(__dirname, '.material-ui-'));
+  const env = { ...process.env, MATERIAL_BATCH_UI_PROFILE: profile };
+  delete env.ELECTRON_RUN_AS_NODE;
+  try {
+    const child = require('node:child_process').spawnSync(require('electron'), ['--no-sandbox', __filename], { env, stdio: 'inherit', windowsHide: true, timeout: 30000 });
+    if (child.error) throw child.error;
+    process.exitCode = child.status ?? 1;
+  } finally { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+} else if (process.type === 'renderer') {
   const { contextBridge, ipcRenderer } = require('electron');
   contextBridge.exposeInMainWorld('workbench', { invoke: (method, payload) => ipcRenderer.invoke('ui-test', method, payload), subscribe: () => () => {} });
 } else {
@@ -8,7 +19,8 @@ if (process.type === 'renderer') {
   const fs = require('node:fs');
   const path = require('node:path');
   const assert = require('node:assert/strict');
-  const profile = fs.mkdtempSync(path.join(__dirname, '.material-ui-'));
+  const profile = process.env.MATERIAL_BATCH_UI_PROFILE;
+  if (!profile) throw Error('Run this UI check with Node so its parent can clean up Chromium after exit.');
   app.disableHardwareAcceleration();
   app.setPath('userData', profile);
   protocol.registerSchemesAsPrivileged([{ scheme: 'asset', privileges: { standard: true, secure: true, supportFetchAPI: true } }]);
@@ -32,14 +44,16 @@ if (process.type === 'renderer') {
     if (method === 'asset.exportMany') return { ok: true, data: { saved: true } };
     throw Error('Unexpected UI IPC ' + method);
   });
+  const watchdog = setTimeout(() => { console.error('UI DOM watchdog: Electron did not finish within 25s'); app.exit(1); }, 25000);
   app.whenReady().then(async () => {
+    console.log('UI DOM Electron ready');
     protocol.handle('asset', () => new Response('<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect x="36" y="36" width="184" height="184" rx="42" fill="#b5ddcc" stroke="#b99650" stroke-width="12"/><path d="M128 60 180 128 128 196 76 128Z" fill="#5a9a90" stroke="#f2dfad" stroke-width="6"/></svg>', { headers: { 'content-type': 'image/svg+xml' } }));
     const win = new BrowserWindow({ width: 1360, height: 900, show: false, webPreferences: { preload: __filename, contextIsolation: true, sandbox: false, offscreen: true, backgroundThrottling: false } });
     const run = expression => win.webContents.executeJavaScript(expression, true);
     const paint = () => run('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
     const click = selector => run(`document.querySelector(${JSON.stringify(selector)}).click()`);
     const checks = [];
-    const check = async (expression, label) => { const result = await run(expression); assert.ok(result, label); checks.push(label); };
+    const check = async (expression, label) => { const result = await run(expression); assert.ok(result, label); checks.push(label); console.log('PASS ' + label); };
     const output = path.resolve('.superpowers/sdd/2026-12-03-material-batches');
     const screenshot = async name => { await paint(); fs.writeFileSync(path.join(output, name + '.png'), (await win.webContents.capturePage()).toPNG()); };
     const visible = selector => `(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return r.height > 0 && r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; })()`;
@@ -73,6 +87,14 @@ if (process.type === 'renderer') {
       await click('[data-batch-action="choose-output"][data-choice="keep"]'); await paint();
       assert.equal(calls.find(c => c.method === 'batch.output.choose').payload.outputId, 'candidate-output'); checks.push('DOM keep action targets exact candidate output');
       await click('[data-batch-action="close-compare"]');
+      await click('.batch-output-history summary');
+      await click('.batch-output-history [data-batch-action="choose-output"][data-output-id="candidate-output"]'); await paint();
+      assert.equal(calls.filter(c => c.method === 'batch.output.choose').at(-1).payload.action, 'adopt');
+      await check('document.querySelector(".batch-detail-image img").src.endsWith("candidate-image")', 'kept result can be adopted from visible image history');
+      await click('.batch-output-history summary');
+      await click('.batch-output-history [data-batch-action="choose-output"][data-output-id="oi0"]'); await paint();
+      assert.equal(calls.filter(c => c.method === 'batch.output.choose').at(-1).payload.outputId, 'oi0');
+      await check('document.querySelector(".batch-detail-image img").src.endsWith("ai0")', 'previously adopted image can be restored from history');
       await click('[data-batch-action="run-settings"]');
       await run('batchUI.current().runPanelOpen = false; batchUI.render()'); win.setContentSize(900, 680); await paint();
       await check('document.documentElement.scrollWidth <= innerWidth', '900px results have no horizontal overflow');
@@ -93,7 +115,6 @@ if (process.type === 'renderer') {
       await check('document.querySelector(".sidebar").getBoundingClientRect().width > 64', 'other pages restore full navigation');
       console.log(JSON.stringify({ passed: checks.length, checks }, null, 2));
     } catch (error) { console.error(error); await screenshot('task-2-ui-failure'); process.exitCode = 1; }
-    finally { win.destroy(); app.exit(process.exitCode || 0); }
+    finally { clearTimeout(watchdog); win.destroy(); app.exit(process.exitCode || 0); }
   }).catch(error => { console.error(error); app.exit(1); });
-  app.on('quit', () => { fs.rmSync(profile, { recursive: true, force: true }); });
 }
