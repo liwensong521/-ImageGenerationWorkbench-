@@ -73,8 +73,13 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     catch (error) { putRun({ ...get('batchRuns', run.id), outputNeedsSelection: true, status: run.status === 'cancelled' ? 'cancelled' : 'paused', pauseReason: 'output-authorization' }); throw error; }
   }
   function executable(projectId, materialBatchId, versionId) {
-    materials.scoped(projectId, materialBatchId);
+    const project = materials.scoped(projectId, materialBatchId);
     if (get('planVersions', versionId).deletedAt) fail('图片指令文档已删除。');
+    return project;
+  }
+  function currentVersion(projectId, materialBatchId, version) {
+    const project = executable(projectId, materialBatchId, version.id);
+    if (Number.isInteger(version.materialsRevision) && version.materialsRevision !== project.materialsRevision) fail('素材清单已变化，当前文档已过期，请重新生成文档。');
   }
   function executableRun(run) {
     executable(run.projectId, run.materialBatchId, run.planVersionId);
@@ -84,7 +89,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     const project = materials.scoped(input.projectId, input.materialBatchId);
     if (project.archived) fail('请先恢复已归档项目。');
     const version = get('planVersions', input.versionId || project.confirmedVersionId);
-    executable(project.id, project.materialBatchId, version.id);
+    currentVersion(project.id, project.materialBatchId, version);
     if (version.projectId !== project.id || version.materialBatchId !== project.materialBatchId || !version.confirmedAt || planChecksum(version) !== version.contentChecksum) fail('请选择本项目已确认且内容完整的文档版本。');
     const model = get('models', input.modelBindingId), provider = get('providers', model.providerId);
     if (!model.enabled || !provider.enabled || model.kind !== 'image') fail('请选择启用的图片模型和供应商。');
@@ -109,6 +114,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     });
     assertResolved(project.id, project.materialBatchId, items.filter(item => item.selected && !item.reusable).map(item => item.itemId));
     if (input.outputDirectory) await authorize(input.outputDirectory, input.outputAuthorizationId);
+    currentVersion(project.id, project.materialBatchId, version);
     return { projectId: project.id, materialBatchId: project.materialBatchId, versionId: version.id, planVersion: version.version, modelBindingId: model.id,
       batchSize, mode, quality, items, reusableCount: items.filter(i => i.reusable).length,
       generationCount: items.filter(i => i.selected && !i.reusable).length, requestCount: items.filter(i => i.selected && !i.reusable).length,
@@ -198,7 +204,8 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
   }
   function createRun(input, preview, original) {
     const project = get('projects', preview.projectId), version = get('planVersions', preview.versionId);
-    executable(project.id, original?.materialBatchId || version.materialBatchId, version.id);
+    if (original) executable(project.id, original.materialBatchId || version.materialBatchId, version.id);
+    else currentVersion(project.id, version.materialBatchId, version);
     for (const item of preview.items) if (item.source) executable(project.id, item.source.materialBatchId, item.source.planVersionId);
     const model = original?.modelSnapshot || get('models', preview.modelBindingId);
     const provider = original?.providerSnapshot || get('providers', model.providerId);

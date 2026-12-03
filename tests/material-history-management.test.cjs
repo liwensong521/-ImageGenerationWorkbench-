@@ -177,6 +177,62 @@ test('canceled delayed planning replies cannot restore a deleted batch', async t
   }
 });
 
+async function currentDocument(f, twoItems = false) {
+  let p = f.seed();
+  if (twoItems) p = f.invoke('project.materials.update', { ...f.scope(p), revision: p.materialsRevision, selectedIds: ['cover', 'detail'] });
+  let version = f.create(p);
+  for (const item of version.items) version = f.invoke('plan.update', { ...f.scope(p), versionId: version.id, itemId: item.itemId, changes: { scene: '白桌', finalPrompt: `原始画面 ${item.itemId}` } });
+  version = f.invoke('plan.confirm', { ...f.scope(p), versionId: version.id, modelBindingId: f.image.id });
+  const authorization = await f.invoke('batch.pickDirectory', {});
+  return { p, version, input: { ...f.scope(p), versionId: version.id, modelBindingId: f.image.id, outputDirectory: authorization.directory, outputAuthorizationId: authorization.authorizationId } };
+}
+function changeSelection(f, p) {
+  return f.invoke('project.materials.update', { ...f.scope(p), revision: p.materialsRevision, selectedIds: p.expectedCount === 2 ? ['cover'] : ['cover', 'detail'] });
+}
+
+test('current prepare and start reject a confirmed document after materials revision changes', async t => {
+  const f = fixture(t), { p, version, input } = await currentDocument(f);
+  const changed = changeSelection(f, p); assert.ok(changed.materialsRevision > version.materialsRevision);
+  const before = f.store().exportData();
+  for (const method of ['batch.prepare', 'batch.start']) await assert.rejects(f.invoke(method, { ...input, requestId: requestId() }), /过期|素材清单已变化/);
+  assert.equal(f.calls.length, 0); assert.deepEqual(f.store().exportData(), before);
+});
+
+for (const [method, gateAt, mutation] of [
+  ['batch.prepare', 1, 'revision'], ['batch.start', 2, 'revision'], ['batch.prepare', 1, 'delete'],
+]) test(`${method} rechecks ${mutation} after output authorization`, async t => {
+  let count = 0, armed = false, release, entered;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const f = fixture(t, {}, { validateOutputDirectory: async () => {
+    if (!armed || ++count !== gateAt) return true;
+    entered(); return new Promise(resolve => { release = () => resolve(true); });
+  } });
+  const { p, version, input } = await currentDocument(f); armed = true;
+  const pending = f.invoke(method, { ...input, requestId: requestId() }); await waiting;
+  try {
+    if (mutation === 'delete') f.remove(p, version.id); else changeSelection(f, p);
+    const before = f.store().exportData(); release();
+    await assert.rejects(pending, mutation === 'delete' ? /删除/ : /过期|素材清单已变化/);
+    assert.equal(f.calls.length, 0); assert.deepEqual(f.store().exportData(), before);
+  } finally { release?.(); await f.idle(); }
+});
+
+test('changed materials do not invalidate frozen resume, historical redo or original replay', async t => {
+  const f = fixture(t), { p, input } = await currentDocument(f, true);
+  const run = await f.invoke('batch.start', { ...input, requestId: requestId(), batchSize: 1 }); await f.idle();
+  assert.equal(f.invoke('batch.get', { runId: run.id }).status, 'paused');
+  changeSelection(f, p);
+  await f.invoke('batch.resume', { runId: run.id, ...input }); await f.idle();
+  const finished = f.invoke('batch.get', { runId: run.id }); assert.equal(finished.status, 'completed');
+  const output = finished.outputs.find(row => row.itemId === 'cover');
+  const selection = { ...f.scope(p), selections: [{ itemId: 'cover', currentOutputId: output.id }] };
+  assert.equal((await f.invoke('batch.redoSelected.prepare', selection)).canStart, true);
+  await f.invoke('batch.redo', { runId: run.id, itemId: 'cover', requestId: requestId() }); await f.idle();
+  await f.invoke('batch.redoSelected.start', { ...selection, ...input, requestId: requestId() }); await f.idle();
+  assert.equal(f.calls.length, 4);
+  assert.deepEqual(f.calls.map(call => call.prompt), ['原始画面 cover', '原始画面 detail', '原始画面 cover', '原始画面 cover']);
+});
+
 function tamper(destination, edit) {
   const dataPath = path.join(destination, 'data.json'), manifestPath = path.join(destination, 'manifest.json');
   const data = JSON.parse(fs.readFileSync(dataPath, 'utf8')); edit(data.tables);
