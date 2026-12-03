@@ -49,22 +49,22 @@ function createBatchWorkspace({ data, project, rootProject, current, versions, r
   function sourceUpdate(row) {
     if (row.source?.type !== 'reuse') return null;
     const output = data.batchOutputs.find(o => o.id === row.source.outputId);
-    const origin = rootProject().materialBatches?.find(b => b.id === output?.materialBatchId);
+    const origin = rootProject().materialBatches?.find(b => !b.deletedAt && b.id === output?.materialBatchId);
     const next = origin?.resultSelections?.[output?.itemId];
     return next?.type === 'generated' && next.outputId !== output.id ? data.batchOutputs.find(o => o.id === next.outputId && o.generationStatus === 'succeeded' && safeAssetUrl(asset(o.assetId))) : null;
   }
   function reusableSources(row) {
-    return (rootProject().materialBatches || []).filter(b => b.id !== project().materialBatchId).flatMap(b => Object.entries(b.resultSelections || {}).flatMap(([itemId, choice]) => {
+    return (rootProject().materialBatches || []).filter(b => !b.deletedAt && b.id !== project().materialBatchId).flatMap(b => Object.entries(b.resultSelections || {}).flatMap(([itemId, choice]) => {
       const output = outputView(data.batchOutputs.find(o => o.id === choice.outputId));
       if (choice.type !== 'generated' || !output || output.missing || output.generationStatus !== 'succeeded' || output.snapshot.size !== row.instruction?.size) return [];
-      return [{ output, label: `V${b.number} · ${b.name} · ${b.materials?.find(m => m.id === itemId)?.name || itemId}` }];
+      return [{ output, label: `批次 ${b.number} · ${b.name} · ${b.materials?.find(m => m.id === itemId)?.name || itemId}` }];
     }));
   }
   function renderCard(row) {
     const d = current(), selected = d.selected.has(row.itemId), args = `data-item-id="${e(row.itemId)}"`;
     const source = row.source?.type === 'reuse' && data.batchOutputs.find(o => o.id === row.source.outputId);
     const origin = source && rootProject().materialBatches?.find(b => b.id === source.materialBatchId);
-    return `<article class="batch-result-card ${selected ? 'selected' : ''}"><label class="batch-card-check"><input type="checkbox" data-batch-select="${e(row.itemId)}" aria-label="选择${e(row.name)}" ${selected ? 'checked' : ''} ${locked() || d.busy ? 'disabled' : ''}></label><button type="button" class="batch-card-image" data-batch-action="result-detail" ${args} aria-label="查看${e(row.name)}详情">${image(row.currentOutput, row.name)}</button><span class="batch-card-status">${e(statusText(row))}</span><div class="batch-card-meta"><strong>${e(row.name)}</strong><small>${e(row.instruction?.size || row.currentOutput?.snapshot?.size || '暂无指令')} · ${origin ? '复用 V' + origin.number : row.currentOutput ? '当前采用' : '每项 1 张'}</small>${sourceUpdate(row) ? '<small class="batch-source-update">来源有新图 · 可明确更新</small>' : ''}</div></article>`;
+    return `<article class="batch-result-card ${selected ? 'selected' : ''}"><label class="batch-card-check"><input type="checkbox" data-batch-select="${e(row.itemId)}" aria-label="选择${e(row.name)}" ${selected ? 'checked' : ''} ${locked() || d.busy ? 'disabled' : ''}></label><button type="button" class="batch-card-image" data-batch-action="result-detail" ${args} aria-label="查看${e(row.name)}详情">${image(row.currentOutput, row.name)}</button><span class="batch-card-status">${e(statusText(row))}</span><div class="batch-card-meta"><strong>${e(row.name)}</strong><small>${e(row.instruction?.size || row.currentOutput?.snapshot?.size || '暂无指令')} · ${origin ? '复用批次 ' + origin.number : row.currentOutput ? '当前采用' : '每项 1 张'}</small>${sourceUpdate(row) ? '<small class="batch-source-update">来源有新图 · 可明确更新</small>' : ''}</div></article>`;
   }
   function renderSettings() {
     const d = current(), p = project(), disabled = locked() || d.busy || p.archived, v = versions().find(v => v.id === (d.runVersionId || p.confirmedVersionId));

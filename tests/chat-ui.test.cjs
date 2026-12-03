@@ -310,7 +310,7 @@ test('interrupted assistant replies expose escaped partial text only as an unfin
 test('document handoff is blocked by unsaved material selection without a confirmation gate', async () => {
   const h = harness({ projects: [project({ draftVersionId: 'v1', materialsConfirmedRevision: null })], planVersions: [version({ materialsRevision: 1 })] });
   await h.batch.open('p1'); h.input('imageModel', 'image'); h.batch.input({ dataset: { batchMaterial: 'mat1' }, checked: false }); await h.action('confirm');
-  assert.equal(h.calls.length, 0); assert.match(h.markup(), /素材清单已变化/);
+  assert.equal(h.calls.length, 0); assert.match(h.markup(), /素材选择尚未保存，请先保存选择/);
 });
 
 const documentMeta = (id = 'doc1', overrides = {}) => ({ id, fileName: '策划说明.docx', format: 'docx', bytes: 240, charCount: 42, createdAt: '2026-12-01T00:00:00.000Z', ...overrides });

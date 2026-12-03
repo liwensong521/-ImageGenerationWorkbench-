@@ -9,7 +9,7 @@ const { setup, candidate, PNG } = require('./helpers/batch.cjs');
 function renderer(f) {
   const data = f.invoke('state.get'), calls = [], nodes = new Map();
   const $ = id => {
-    if (!nodes.has(id)) nodes.set(id, { innerHTML: '', textContent: '', scrollTop: 0, querySelector: () => null, querySelectorAll: () => [] });
+    if (!nodes.has(id)) nodes.set(id, { innerHTML: '', textContent: '', scrollTop: 0, close() {}, querySelector: () => null, querySelectorAll: () => [] });
     return nodes.get(id);
   };
   const context = vm.createContext({ document: { activeElement: null, addEventListener() {} }, crypto: require('node:crypto'), console });
@@ -83,4 +83,32 @@ test('real material assistant persists screenshot direct plan, mixed edits, expl
   assert.equal(settled.planVersionId, v2.id); assert.equal(imageCalls, 1);
   const imageTask = f.invoke('state.get').tasks.find(task => task.purpose === 'batch');
   assert.match(imageTask.snapshot.prompt, /紫色晶石/); assert.doesNotMatch(imageTask.snapshot.prompt, /后来改成红色/);
+});
+
+test('history UI uses real service for two replies, old list, local document, deletion and restart', async t => {
+  let chatCalls = 0;
+  const f = setup(t, { chat: async () => {
+    chatCalls++;
+    return { text: JSON.stringify({ reply: '清单 ' + chatCalls, materials: [{ id: 'gem', name: chatCalls === 1 ? '蓝色晶石' : '紫色晶石', description: '透明独立素材', group: '图标', selected: true }] }) };
+  }, generate: async () => { throw Error('This flow must never generate images'); } });
+  const p = f.project(), batchId = p.activeBatchId, h = renderer(f); await h.batch.open(p.id);
+  h.input('chatPrompt', '列出素材'); await h.action('send'); await f.idle(); await h.refresh();
+  h.input('chatPrompt', '晶石改成紫色'); await h.action('send'); await f.idle(); await h.refresh();
+  const before = f.invoke('state.get').projects.find(row => row.id === p.id), lists = before.materialBatches.find(b => b.id === batchId).materialLists;
+  assert.equal(lists.length, 2); await h.input('materialListId', lists[0].id);
+  assert.equal(h.data.projects.find(row => row.id === p.id).materials[0].name, '蓝色晶石');
+  await h.action('results-tab', { tab: 'document' }); await h.action('new-document');
+  const localId = h.batch.state.versionId, local = h.data.planVersions.find(v => v.id === localId);
+  assert.ok(local); assert.equal(local.materialListId, lists[0].id); assert.equal(local.items[0].finalPrompt, ''); assert.equal(chatCalls, 2);
+  h.input('commonRequirements', '统一透明背景');
+  h.batch.input({ dataset: { batchItem: 'gem', itemField: 'finalPrompt' }, value: '蓝色晶石，透明背景' });
+  await h.action('save-document'); const savedId = h.batch.state.versionId; assert.notEqual(savedId, localId);
+  await h.action('delete-document'); assert.equal(h.data.planVersions.find(v => v.id === savedId).deletedAt != null, true);
+  assert.equal(h.batch.current().documents.has(savedId), false);
+  await h.action('delete-batch'); assert.notEqual(h.batch.state.batchId, batchId);
+  f.reopen(); const restarted = renderer(f); await restarted.batch.open(p.id);
+  const persisted = f.invoke('state.get'), root = persisted.projects.find(row => row.id === p.id), removed = root.materialBatches.find(b => b.id === batchId);
+  assert.ok(removed.deletedAt); assert.equal(removed.materialLists.length, 2); assert.ok(persisted.planVersions.find(v => v.id === savedId).deletedAt);
+  assert.equal(root.materialBatches.filter(b => !b.deletedAt).length, 1); assert.equal(chatCalls, 2); assert.equal(persisted.batchRuns.length, 0);
+  assert.doesNotMatch(restarted.markup(), /蓝色晶石/);
 });

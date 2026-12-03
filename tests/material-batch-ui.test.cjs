@@ -42,7 +42,7 @@ test('batch switch scopes messages, documents, execution and preserves per-batch
   assert.equal(h.batch.current().chatPrompt, ''); assert.equal(h.batch.current().selected.has('i1'), false);
   h.input('chatPrompt', 'V2 UNSENT'); await h.action('tab', { tab: 'run' });
   assert.match(h.markup(), /功法卡/); assert.doesNotMatch(h.markup(), /头像框/);
-  assert.match(h.$('material-batch-tabs').innerHTML, /V1/); assert.match(h.$('material-batch-tabs').innerHTML, /V2/);
+  assert.match(h.$('material-batch-tabs').innerHTML, /批次 1/); assert.match(h.$('material-batch-tabs').innerHTML, /批次 2/);
   await h.action('select-batch', { batchId: 'b1' }); assert.equal(h.batch.current().chatPrompt, 'V1 UNSENT'); assert.equal(h.batch.current().selected.has('i1'), true);
   assert.deepEqual(h.calls.filter(c => c.method === 'project.batch.select').map(c => c.payload), [{ projectId: 'p', batchId: 'b2' }, { projectId: 'p', batchId: 'b1' }]);
 });
@@ -350,4 +350,136 @@ test('whole batch export ignores excluded unproduced materials but still reports
   await h.action('export-batch'); assert.deepEqual(h.calls.find(c => c.method === 'asset.exportMany')?.payload, { ids: ['a1'] });
   state.projects[0].materialBatches[0].materials.push({ id: 'missing', name: '仍需制作', selected: true });
   await h.action('export-batch'); assert.equal(h.calls.filter(c => c.method === 'asset.exportMany').length, 1); assert.match(h.notices.at(-1), /仍需制作/); assert.doesNotMatch(h.notices.at(-1), /不制作/);
+});
+
+function historyFixture() {
+  const state = fixture(), p = state.projects[0], b = p.materialBatches[0];
+  b.materialLists = [{ id: 'list1', number: 1, materials: [{ ...b.materials[0], selected: false }], sourceTaskId: 'reply1', createdAt: '2026-12-01' }, { id: 'list2', number: 2, materials: copy(b.materials), sourceTaskId: 'reply2', createdAt: '2026-12-02' }];
+  b.activeMaterialListId = 'list2'; b.materialsRevision = 2;
+  Object.assign(p, copy(b), { id: 'p', name: '素材项目' });
+  Object.assign(state.planVersions[0], { confirmedAt: null, materialsRevision: 2, materialListId: 'list2' });
+  return state;
+}
+const disabled = (html, action) => new RegExp('data-batch-action="' + action + '"[^>]*disabled').test(html);
+
+test('history controls distinguish functional batches, material versions and generated selections', async () => {
+  const state = historyFixture(); state.projects[0].materialBatches.push({ id: 'gone', number: 3, deletedAt: 'now' });
+  const h = harness((method, payload, data) => {
+    if (method === 'project.materials.update') {
+      const p = copy(data.projects[0]), b = p.materialBatches[0]; b.materials[0].selected = payload.selectedIds.includes('i1'); b.materialsRevision++;
+      return { ...p, ...copy(b), id: p.id, name: p.name };
+    }
+  }, state);
+  await h.batch.open('p'); await h.action('results-tab', { tab: 'materials' });
+  const nav = h.$('material-batch-tabs').innerHTML;
+  for (const text of ['功能批次', '批次 1', '新建功能批次', '删除当前批次']) assert.ok(nav.includes(text), text);
+  assert.doesNotMatch(nav, /批次 3/); assert.match(h.markup(), /素材清单/); assert.match(h.markup(), /data-batch-field="materialListId"/);
+  assert.match(h.markup(), /value="list1"[^>]*>V1/); assert.match(h.markup(), /value="list2"[^>]*selected[^>]*>V2/);
+  // Successful current outputs are annotated; persisted service selection is authoritative.
+  state.projects[0].materialBatches[0].materials[0].selected = false; state.projects[0].materialBatches[0].materialsRevision++;
+  h.batch.render(); assert.match(h.markup(), /已生成/); assert.match(h.markup(), /data-batch-material="i1"(?![^>]*checked)/);
+  h.check('batchMaterial', 'i1', true); await h.action('save-materials');
+  assert.deepEqual(h.calls.find(c => c.method === 'project.materials.update').payload.selectedIds, ['i1']);
+  assert.match(h.markup(), /data-batch-material="i1"[^>]*checked/);
+});
+
+test('switching material history cancels without IPC then abandons only the captured batch edits', async () => {
+  let allow = false; const confirms = [], state = historyFixture();
+  const h = harness((method, payload, data) => {
+    if (method === 'project.materials.selectVersion') {
+      const p = copy(data.projects[0]), b = p.materialBatches[0]; b.activeMaterialListId = payload.materialListId; b.materials = copy(b.materialLists[0].materials); b.materialsRevision++;
+      return { ...p, ...copy(b), id: p.id, name: p.name };
+    }
+  }, state, async (...args) => { confirms.push(args); return allow; });
+  await h.batch.open('p'); h.input('commonRequirements', 'UNSAVED DOCUMENT'); h.check('batchMaterial', 'i1', false);
+  await h.input('materialListId', 'list1'); assert.equal(h.calls.some(c => c.method === 'project.materials.selectVersion'), false);
+  assert.equal(h.batch.current().materialsDirty, true); assert.equal(h.batch.current().documents.get('v1').commonRequirements, 'UNSAVED DOCUMENT');
+  allow = true; await h.input('materialListId', 'list1');
+  assert.deepEqual(h.calls.find(c => c.method === 'project.materials.selectVersion').payload, { projectId: 'p', materialBatchId: 'b1', materialListId: 'list1', revision: 2 });
+  assert.equal(h.batch.current().materialsDirty, false); assert.equal(h.batch.current().documents.get('v1')?.dirty || false, false);
+  assert.equal(h.state.projects[0].materialBatches[1].materialsRevision, 1); assert.equal(confirms.length, 2);
+});
+
+test('document create stays local, clean drafts show saved and dirty/empty/stale guards have priority', async () => {
+  const state = historyFixture(), h = harness(method => method === 'plan.create' ? { ...copy(state.planVersions[0]), id: 'local', version: 3, commonRequirements: '', items: [{ ...item('i1', '头像框'), finalPrompt: '' }] } : undefined, state);
+  await h.batch.open('p'); assert.match(h.markup(), /已自动保存/); assert.equal(disabled(h.markup(), 'save-document'), true);
+  h.input('commonRequirements', 'new style'); h.batch.render(); assert.match(h.markup(), /保存为新版本/); assert.equal(disabled(h.markup(), 'save-document'), false);
+  h.check('batchMaterial', 'i1', false); h.batch.render(); assert.match(h.markup(), /素材选择尚未保存，请先保存选择/); assert.equal(disabled(h.markup(), 'new-document'), true);
+  h.batch.current().materialsDirty = false; h.batch.render(); assert.match(h.markup(), /请至少选择一项素材/); assert.equal(disabled(h.markup(), 'confirm'), true);
+  h.batch.current().materialSelected.add('i1'); state.planVersions[0].materialsRevision = 1; h.batch.render();
+  assert.match(h.markup(), /这是历史清单对应的文档，请从当前清单新建或生成文档/); await h.action('confirm'); assert.equal(h.calls.some(c => c.method === 'plan.confirm'), false);
+  await h.action('new-document'); const call = h.calls.find(c => c.method === 'plan.create'); assert.ok(call); assert.equal(call.payload.materialBatchId, 'b1'); assert.ok(call.payload.requestId);
+  assert.equal(h.calls.some(c => c.method === 'plan.generate'), false); assert.equal(h.batch.state.versionId, 'local'); assert.match(h.markup(), /已自动保存/);
+});
+
+test('document and batch deletion require confirmation, hide tombstones and clear invalid pending drafts only', async () => {
+  let allow = false; const confirms = [], state = historyFixture();
+  const h = harness((method, payload, data) => {
+    if (method === 'plan.delete') { const p = copy(data.projects[0]); p.materialBatches[0].draftVersionId = null; p.materialBatches[0].confirmedVersionId = null; return { ...p, ...p.materialBatches[0], id: p.id, name: p.name }; }
+    if (method === 'project.batch.delete') { const p = copy(data.projects[0]); p.materialBatches[0].deletedAt = 'now'; return { ...p, ...p.materialBatches[1], id: p.id, name: p.name, activeBatchId: 'b2' }; }
+  }, state, async (...args) => { confirms.push(args.join(' ')); return allow; });
+  await h.batch.open('p'); await h.action('select-batch', { batchId: 'b2' }); h.input('chatPrompt', 'OTHER BATCH DRAFT'); await h.action('select-batch', { batchId: 'b1' });
+  h.input('commonRequirements', 'DELETE ME'); await h.action('delete-document'); await h.action('delete-batch');
+  assert.equal(h.calls.some(c => ['plan.delete', 'project.batch.delete'].includes(c.method)), false);
+  allow = true; await h.action('delete-document'); assert.deepEqual(h.calls.find(c => c.method === 'plan.delete').payload, { projectId: 'p', materialBatchId: 'b1', versionId: 'v1' });
+  assert.match(h.markup(), /还没有图片指令文档/); assert.match(h.markup(), /新建文档/); assert.equal(disabled(h.markup(), 'new-document'), false);
+  assert.equal(h.batch.current().documents.has('v1'), false);
+  // A stale refresh/pending snapshot cannot resurrect a removed document.
+  h.batch.state.pending.set('planVersions:v1', { table: 'planVersions', row: copy(state.planVersions[0]) }); h.batch.reconcile(); h.batch.render(); assert.doesNotMatch(h.markup(), /data-batch-field="versionId"/);
+  await h.action('delete-batch'); assert.deepEqual(h.calls.find(c => c.method === 'project.batch.delete').payload, { projectId: 'p', materialBatchId: 'b1' });
+  assert.equal(h.batch.state.batchId, 'b2'); assert.equal(h.batch.current().chatPrompt, 'OTHER BATCH DRAFT'); assert.equal(h.batch.state.drafts.has('p:b1'), false);
+  assert.doesNotMatch(h.$('material-batch-tabs').innerHTML, /data-batch-id="b1"/);
+  assert.ok(confirms.every(text => /保留/.test(text) && /图片/.test(text) && /历史/.test(text)));
+});
+
+test('late local document creation stays in origin batch and uncertain retry reuses requestId', async () => {
+  let resolve, attempts = 0; const state = historyFixture();
+  const h = harness(method => { if (method === 'plan.create') { attempts++; if (attempts === 1) throw Error('lost response'); return new Promise(done => { resolve = done; }); } }, state);
+  await h.batch.open('p'); await h.action('new-document'); const pending = h.action('new-document');
+  await h.action('select-batch', { batchId: 'b2' }); h.input('chatPrompt', 'KEEP');
+  resolve({ ...copy(state.planVersions[0]), id: 'late-doc', version: 3 }); await pending;
+  const calls = h.calls.filter(c => c.method === 'plan.create'); assert.equal(calls.length, 2); assert.equal(calls[0].payload.requestId, calls[1].payload.requestId);
+  assert.equal(h.batch.state.batchId, 'b2'); assert.notEqual(h.batch.state.versionId, 'late-doc'); assert.equal(h.batch.current().chatPrompt, 'KEEP');
+  assert.equal(state.projects[0].materialBatches[0].draftVersionId, 'late-doc');
+});
+
+test('history operations block active tasks, empty selection and duplicate in-flight IPC', async () => {
+  const state = historyFixture(); let resolve;
+  const h = harness(method => method === 'plan.create' ? new Promise(done => { resolve = done; }) : undefined, state);
+  await h.batch.open('p'); state.tasks.push({ id: 'active', projectId: 'p', conversationId: 'c', materialBatchId: 'b1', status: 'running' }); h.batch.render();
+  for (const action of ['new-document', 'delete-document', 'delete-batch']) await h.action(action);
+  await h.input('materialListId', 'list1'); assert.equal(h.calls.some(c => ['plan.create', 'plan.delete', 'project.batch.delete', 'project.materials.selectVersion'].includes(c.method)), false);
+  state.tasks = []; h.batch.current().materialSelected.clear(); await h.action('new-document'); assert.equal(h.calls.some(c => c.method === 'plan.create'), false);
+  h.batch.current().materialSelected.add('i1'); const pending = h.action('new-document');
+  await h.action('new-document'); await h.action('delete-batch'); await h.input('materialListId', 'list1');
+  assert.equal(h.calls.filter(c => c.method === 'plan.create').length, 1); assert.equal(h.calls.some(c => c.method === 'project.batch.delete'), false);
+  resolve({ ...copy(state.planVersions[0]), id: 'created', version: 3 }); await pending;
+});
+
+test('late history switch and deletion preserve the batch chosen while IPC was pending', async () => {
+  for (const action of ['switch', 'delete-document', 'delete-batch']) {
+    const state = historyFixture(); state.planVersions[1].confirmedAt = null; let resolve;
+    const method = action === 'switch' ? 'project.materials.selectVersion' : action === 'delete-document' ? 'plan.delete' : 'project.batch.delete';
+    const h = harness(name => name === method ? new Promise(done => { resolve = done; }) : undefined, state);
+    await h.batch.open('p'); const pending = action === 'switch' ? h.input('materialListId', 'list1') : h.action(action);
+    // Destructive actions await confirmation before sending IPC.
+    await Promise.resolve(); await Promise.resolve();
+    await h.action('select-batch', { batchId: 'b2' }); h.input('chatPrompt', 'KEEP OTHER'); h.input('commonRequirements', 'OTHER EDIT');
+    const next = copy(state.projects[0]), b1 = next.materialBatches[0];
+    if (action === 'switch') { b1.activeMaterialListId = 'list1'; b1.materialsRevision++; b1.materials = copy(b1.materialLists[0].materials); }
+    if (action === 'delete-document') { b1.draftVersionId = null; b1.confirmedVersionId = null; }
+    if (action === 'delete-batch') b1.deletedAt = 'now';
+    resolve({ ...next, ...next.materialBatches[1], id: 'p', name: next.name, activeBatchId: 'b2' }); await pending;
+    assert.equal(h.batch.state.batchId, 'b2', action); assert.equal(h.batch.current().chatPrompt, 'KEEP OTHER', action);
+    assert.equal(h.batch.current().documents.get('v2').commonRequirements, 'OTHER EDIT', action);
+    assert.notEqual(h.batch.state.versionId, 'v1', action);
+  }
+});
+
+test('deleted batches cannot reappear as reuse sources or source-update prompts', async () => {
+  const state = fixture(), removed = copy(state.projects[0].materialBatches[1]); removed.deletedAt = 'now'; removed.resultSelections = { i2: { type: 'generated', outputId: 'other' } };
+  state.projects[0].materialBatches[1] = removed;
+  state.batchOutputs.push({ ...copy(state.batchOutputs[0]), id: 'other', materialBatchId: 'b2', itemId: 'i2', snapshot: { size: '1024x1024', prompt: 'other prompt' } });
+  const h = harness(null, state); await h.batch.open('p'); await h.action('tab', { tab: 'run' }); await h.action('result-detail', { itemId: 'i1' });
+  assert.doesNotMatch(h.markup(), /value="other"/);
 });
