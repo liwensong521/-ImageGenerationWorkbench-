@@ -166,6 +166,28 @@ test('stale/foreign/archive/active switch is rejected atomically; delayed reply 
   assert.match(f.store().get('messages', task.assistantMessageId).content, /回复期间已变化/);
 });
 
+test('an existing foreign list and running/pausing runs reject switching without changing state', async t => {
+  const f = fixture(t), p = f.project(); await generateCover(f, p);
+  const original = f.get(p.id);
+  f.invoke('project.batch.create', { projectId: p.id, requestId: crypto.randomUUID() });
+  await f.reply(p.id, { reply: '另一批次', materials: rows(['另一封面']) });
+  const other = f.get(p.id);
+  assert.notEqual(other.activeBatchId, original.activeBatchId);
+  assert.ok(other.materialLists.some(list => list.id === other.activeMaterialListId));
+  const before = f.store().exportData();
+  assert.throws(() => f.select(original, other.activeMaterialListId), /不属于此批次/);
+  assert.deepEqual(f.store().exportData(), before);
+
+  const run = f.store().list('batchRuns').find(row => row.materialBatchId === original.activeBatchId);
+  assert.ok(run);
+  for (const status of ['running', 'pausing']) {
+    f.store().put('batchRuns', { ...run, status });
+    const active = f.store().exportData();
+    assert.throws(() => f.select(other, other.activeMaterialListId), /活动请求/);
+    assert.deepEqual(f.store().exportData(), active);
+  }
+});
+
 function tamper(destination, edit) {
   const dataPath = path.join(destination, 'data.json'), manifestPath = path.join(destination, 'manifest.json');
   const data = JSON.parse(fs.readFileSync(dataPath, 'utf8')); edit(data.tables);
@@ -196,4 +218,30 @@ test('backup roundtrip retains history and rejects forged history relations befo
     await assert.rejects(restoreBackup({ store: f.store(), source: dest }), /清单|素材|恢复未完成/);
     assert.deepEqual(f.store().exportData(), before);
   }
+});
+
+for (const [name, mutate] of [
+  ['matching top-level and batch count still disagrees with selected rows', batch => { batch.expectedCount = 2; }],
+  ['all unselected materials cannot retain a positive count', batch => {
+    batch.materials.forEach(row => { row.selected = false; });
+    batch.materialLists.find(list => list.id === batch.activeMaterialListId).materials.forEach(row => { row.selected = false; });
+    batch.expectedCount = 1;
+  }],
+  ['history must begin at version one even when numbers remain increasing', batch => {
+    batch.materialLists.forEach(list => { list.number += 1; });
+  }],
+]) test(`backup rejects ${name} atomically`, async t => {
+  const f = fixture(t), p = f.project();
+  await f.reply(p.id, { reply: '一', materials: rows(['封面', '细节']) });
+  await f.reply(p.id, { reply: '二', materials: rows(['新封面']) });
+  const before = f.store().exportData(), destination = path.join(f.outputDirectory, 'forged-history');
+  await createBackup({ store: f.store(), destination });
+  tamper(destination, tables => {
+    const project = tables.projects.find(row => row.id === p.id);
+    const batch = project.materialBatches.find(row => row.id === project.activeBatchId);
+    mutate(batch);
+    Object.assign(project, { materials: batch.materials, materialLists: batch.materialLists, expectedCount: batch.expectedCount });
+  });
+  await assert.rejects(restoreBackup({ store: f.store(), source: destination }), /清单|素材|恢复未完成/);
+  assert.deepEqual(f.store().exportData(), before);
 });

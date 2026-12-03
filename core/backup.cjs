@@ -269,7 +269,7 @@ function checkMaterialBatchRelations(maps) {
         for (const list of batch.materialLists) {
           if (!object(list)) fail('备份素材清单版本格式无效。');
           checkId(list.id);
-          if (listIds.has(list.id) || !Number.isSafeInteger(list.number) || list.number <= previousNumber) fail('备份素材清单标识或编号重复无效。');
+          if (listIds.has(list.id) || !Number.isSafeInteger(list.number) || list.number <= previousNumber || previousNumber === 0 && list.number !== 1) fail('备份素材清单标识或编号重复无效。');
           listIds.add(list.id); previousNumber = list.number;
           if (typeof list.createdAt !== 'string' || !Number.isFinite(Date.parse(list.createdAt)) || !Array.isArray(list.materials)) fail('备份素材清单版本字段无效。');
           checkMaterials({ materials: list.materials, materialsRevision: 0, materialsConfirmedRevision: null });
@@ -281,6 +281,8 @@ function checkMaterialBatchRelations(maps) {
         const activeList = batch.materialLists.find(list => list.id === batch.activeMaterialListId);
         if (batch.materialLists.length ? !activeList || JSON.stringify(activeList.materials) !== JSON.stringify(batch.materials)
           : batch.activeMaterialListId !== null || batch.materials.length) fail('备份素材清单当前版本投影不一致。');
+        const selectedCount = batch.materials.filter(row => row.selected).length || null;
+        if (batch.materialLists.length && batch.expectedCount !== selectedCount) fail('备份素材清单选择数量与预期数量不一致。');
       }
       if (!(batch.expectedCount === null || Number.isInteger(batch.expectedCount) && batch.expectedCount >= 1 && batch.expectedCount <= 200) || typeof batch.summary !== 'string') fail('备份素材批次数量或摘要无效。');
       idArray(batch.referenceAssetIds);
