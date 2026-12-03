@@ -4,11 +4,11 @@ const crypto = require('node:crypto');
 const now = () => new Date().toISOString();
 const fail = message => { throw Object.assign(new Error(message), { safe: true }); };
 const checkId = value => { if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(value)) fail('素材批次或结果 ID 无效。'); return value; };
-const FIELDS = ['materials', 'materialsRevision', 'materialsConfirmedRevision', 'draftVersionId', 'confirmedVersionId', 'candidate',
+const FIELDS = ['materials', 'materialsRevision', 'materialsConfirmedRevision', 'materialLists', 'activeMaterialListId', 'draftVersionId', 'confirmedVersionId', 'candidate',
   'referenceAssetIds', 'summary', 'expectedCount', 'sourceSnapshot', 'resultSelections', 'outputChoices'];
 const fields = value => Object.fromEntries(FIELDS.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 function emptyBatch(number, name = `V${number}`) {
-  return { id: crypto.randomUUID(), number, name, materials: [], materialsRevision: 0, materialsConfirmedRevision: null,
+  return { id: crypto.randomUUID(), number, name, materials: [], materialLists: [], activeMaterialListId: null, materialsRevision: 0, materialsConfirmedRevision: null,
     draftVersionId: null, confirmedVersionId: null, candidate: null, referenceAssetIds: [], summary: '', expectedCount: null,
     sourceSnapshot: [], resultSelections: {}, outputChoices: {}, createdAt: now() };
 }
@@ -29,17 +29,22 @@ function createMaterialBatches({ store, changed, assetValid }) {
     if (!project) fail('项目已不存在。');
     return project;
   }
+  function withHistory(batch) {
+    if (Array.isArray(batch.materialLists) && (batch.materialLists.length || !batch.materials?.length)) return batch;
+    const entry = batch.materials?.length ? { id: crypto.randomUUID(), number: 1, materials: structuredClone(batch.materials), sourceTaskId: null, createdAt: now() } : null;
+    return { ...batch, materialLists: entry ? [entry] : [], activeMaterialListId: entry?.id || null };
+  }
   function ensure(project) {
     if (Array.isArray(project.materialBatches) && project.materialBatches.length) {
       // Compatibility writers may still persist only the old active projection.
-      // Reconcile that projection before changing tabs or reading a scoped copy.
       const active = project.materialBatches.find(row => row.id === project.activeBatchId);
       if (!active) fail('当前素材批次不存在。');
-      const merged = { ...active, ...fields(project) };
-      if (JSON.stringify(merged) === JSON.stringify(active)) return project;
-      return store.put('projects', { ...project, materialBatches: project.materialBatches.map(row => row.id === active.id ? merged : row) });
+      const materialBatches = project.materialBatches.map(row => withHistory(row.id === active.id ? { ...row, ...fields(project) } : row));
+      const next = projectProjection({ ...project, materialBatches });
+      if (JSON.stringify(next) === JSON.stringify(project)) return project;
+      return store.put('projects', next);
     }
-    const first = { ...emptyBatch(1), ...fields(project) };
+    const first = withHistory({ ...emptyBatch(1), ...fields(project) });
     return store.put('projects', projectProjection({ ...project, materialBatches: [first], activeBatchId: first.id }));
   }
   function scoped(projectId, batchId) {
@@ -55,7 +60,11 @@ function createMaterialBatches({ store, changed, assetValid }) {
     const batchId = value.materialBatchId || project.activeBatchId;
     if (!project.materialBatches.some(row => row.id === batchId)) fail('素材批次已不存在。');
     const metadata = Object.fromEntries(Object.entries(value).filter(([key]) => !FIELDS.includes(key) && !['materialBatches', 'activeBatchId', 'materialBatchId'].includes(key)));
-    const materialBatches = project.materialBatches.map(row => row.id === batchId ? { ...row, ...fields(value) } : row);
+    const materialBatches = project.materialBatches.map(row => {
+      if (row.id !== batchId) return row;
+      const next = withHistory({ ...row, ...fields(value) });
+      return { ...next, materialLists: next.materialLists.map(list => list.id === next.activeMaterialListId ? { ...list, materials: structuredClone(next.materials) } : list) };
+    });
     return store.put('projects', projectProjection({ ...project, ...metadata, materialBatches }));
   }
   function create(input) {
@@ -161,6 +170,18 @@ function createMaterialBatches({ store, changed, assetValid }) {
     if (store.list('tasks').some(task => (task.projectId === project.id || task.conversationId === project.conversationId) && ['queued', 'running'].includes(task.status)) ||
         store.list('batchRuns').some(run => run.projectId === project.id && ['running', 'pausing'].includes(run.status))) fail('项目还有活动请求，请结束后再选择结果。');
   }
+  function selectVersion(input) {
+    const saved = store.transaction(() => {
+      const project = scoped(input.projectId, input.materialBatchId); editable(project);
+      if (input.revision !== project.materialsRevision) fail('素材清单已更新，请刷新后重新选择。');
+      const list = project.materialLists.find(row => row.id === checkId(input.materialListId));
+      if (!list) fail('素材清单版本不属于此批次。');
+      const rows = list.materials.map(row => ({ ...structuredClone(row), selected: current(project, row.id).valid ? false : row.selected }));
+      return save({ ...project, activeMaterialListId: list.id, materials: rows, materialsRevision: project.materialsRevision + 1,
+        materialsConfirmedRevision: null, expectedCount: rows.filter(row => row.selected).length || null, updatedAt: now() });
+    });
+    changed(); return saved;
+  }
   function choose(input) {
     const project = scoped(input.projectId, input.materialBatchId); editable(project);
     const output = store.get('batchOutputs', checkId(input.outputId));
@@ -189,6 +210,7 @@ function createMaterialBatches({ store, changed, assetValid }) {
     changed(); return results(input);
   }
   return { ensure, scoped, save, migrate, current, original, snapshot, recordSuccess, results, handlers: {
+    'project.materials.selectVersion': selectVersion,
     'project.batch.create': create, 'project.batch.select': select, 'batch.results': results, 'batch.output.choose': choose, 'project.material.reuse': reuse,
   } };
 }

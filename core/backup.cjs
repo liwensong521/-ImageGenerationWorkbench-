@@ -246,7 +246,7 @@ function checkMaterialBatchRelations(maps) {
   const sameBatch = (record, other, project) => {
     if (batchOf(record, project)?.id !== batchOf(other, project)?.id) fail('备份记录素材批次关联不一致。');
   };
-  const allIds = new Set(), requests = new Set();
+  const allIds = new Set(), requests = new Set(), listIds = new Set();
   for (const project of maps.projects.values()) {
     if (!own(project, 'materialBatches')) {
       if (project.activeBatchId || project.resultSelections || project.outputChoices) fail('备份项目缺少素材批次。');
@@ -263,6 +263,25 @@ function checkMaterialBatchRelations(maps) {
       if (batch.requestId !== undefined) { checkId(batch.requestId); if (requests.has(batch.requestId)) fail('备份素材批次请求标识重复。'); requests.add(batch.requestId); }
       if (!Array.isArray(batch.materials)) fail('备份素材清单缺失。');
       checkMaterials(batch);
+      if (own(batch, 'materialLists') || own(batch, 'activeMaterialListId')) {
+        if (!Array.isArray(batch.materialLists) || batch.materialLists.length > MAX_ENTRIES) fail('备份素材清单历史无效。');
+        let previousNumber = 0;
+        for (const list of batch.materialLists) {
+          if (!object(list)) fail('备份素材清单版本格式无效。');
+          checkId(list.id);
+          if (listIds.has(list.id) || !Number.isSafeInteger(list.number) || list.number <= previousNumber) fail('备份素材清单标识或编号重复无效。');
+          listIds.add(list.id); previousNumber = list.number;
+          if (typeof list.createdAt !== 'string' || !Number.isFinite(Date.parse(list.createdAt)) || !Array.isArray(list.materials)) fail('备份素材清单版本字段无效。');
+          checkMaterials({ materials: list.materials, materialsRevision: 0, materialsConfirmedRevision: null });
+          if (list.sourceTaskId !== null) {
+            const source = required('tasks', list.sourceTaskId);
+            if (source.projectId !== project.id || batchOf(source, project)?.id !== batch.id) fail('备份素材清单来源任务不属于此批次。');
+          }
+        }
+        const activeList = batch.materialLists.find(list => list.id === batch.activeMaterialListId);
+        if (batch.materialLists.length ? !activeList || JSON.stringify(activeList.materials) !== JSON.stringify(batch.materials)
+          : batch.activeMaterialListId !== null || batch.materials.length) fail('备份素材清单当前版本投影不一致。');
+      }
       if (!(batch.expectedCount === null || Number.isInteger(batch.expectedCount) && batch.expectedCount >= 1 && batch.expectedCount <= 200) || typeof batch.summary !== 'string') fail('备份素材批次数量或摘要无效。');
       idArray(batch.referenceAssetIds);
       if (batch.referenceAssetIds.length > 4 || !Array.isArray(batch.sourceSnapshot)) fail('备份素材批次来源无效。');
@@ -320,7 +339,11 @@ function checkMaterialBatchRelations(maps) {
     const projectId = row.projectId || conversation?.projectId;
     if (!projectId) { if (row.materialBatchId) fail('备份素材批次缺少项目关联。'); continue; }
     const project = required('projects', projectId);
-    batchOf(row, project);
+    const batch = batchOf(row, project);
+    if (table === 'planVersions' && row.materialListId !== undefined) {
+      checkId(row.materialListId);
+      if (!batch?.materialLists?.some(list => list.id === row.materialListId)) fail('备份文档素材清单版本不属于此批次。');
+    }
     if (row.requestedMaterialBatchId) batchOf({ materialBatchId: row.requestedMaterialBatchId }, project);
     for (const [field, parentTable] of [['runId', 'batchRuns'], ['planVersionId', 'planVersions'], ['taskId', 'tasks']]) {
       // Copy-only outputs refer to the source generation task, possibly from another batch.

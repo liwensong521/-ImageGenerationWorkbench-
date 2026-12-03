@@ -321,7 +321,8 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     const validated = validatePlan(candidateIds(candidate), planOptions(project, { preserveFinalPrompts }));
     if (validated.structuralErrors.length) validationFailure(validated.structuralErrors);
     const versions = store.list('planVersions').filter(version => version.projectId === project.id);
-    const version = { ...validated.plan, id: uid(), projectId: project.id, materialBatchId: project.materialBatchId || project.activeBatchId, version: Math.max(0, ...versions.map(row => row.version)) + 1,
+    const version = { ...validated.plan, id: uid(), projectId: project.id, materialBatchId: project.materialBatchId || project.activeBatchId,
+      ...(project.activeMaterialListId ? { materialListId: project.activeMaterialListId } : {}), version: Math.max(0, ...versions.map(row => row.version)) + 1,
       validationErrors: validated.errors, contentChecksum: planChecksum(validated.plan), createdAt: now(), confirmedAt: null, confirmedModelBindingId: null, ...metadata };
     store.transaction(() => { store.put('planVersions', version); materials.save({ ...project, draftVersionId: version.id, updatedAt: now() }); });
     changed(); return version;
@@ -385,7 +386,10 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
         return typeof body === 'string' ? { ...item, finalPrompt: buildFinalPrompt(commonRequirements, { finalPrompt: body }) } : item;
       });
     }
-    return writeVersion(project, { ...previous, commonRequirements, items }, true, Number.isInteger(previous.materialsRevision) ? { materialsRevision: previous.materialsRevision } : {});
+    return writeVersion(project, { ...previous, commonRequirements, items }, true, {
+      ...(Number.isInteger(previous.materialsRevision) ? { materialsRevision: previous.materialsRevision } : {}),
+      ...(typeof previous.materialListId === 'string' ? { materialListId: previous.materialListId } : {}),
+    });
   }
   function confirmPlan(input) {
     const project = getProject(input.projectId, input.materialBatchId); projectUnlocked(project);
@@ -500,6 +504,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       try { const plan = parsePlanReply(rawReply); if (Array.isArray(plan.items)) parsed = { reply: '已整理图片指令文档。', plan }; } catch { /* Keep the readable protocol error. */ }
     }
     let next = project, result, planRaw;
+    const generated = new Set();
     try {
       if (parsed.materials !== undefined || planRequested && parsed.plan !== undefined) {
         projectUnlocked(project);
@@ -507,18 +512,33 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
         if ((project.materialsRevision || 0) !== task.materialsRevision) fail('清单在回复期间已变化，建议未覆盖当前选择。');
       }
       if (parsed.materials !== undefined) {
-        const materials = normalizeMaterials(parsed.materials, project.materials || [], task.snapshot.analysisAssetIds || []);
-        const changedList = materialSignature(materials) !== materialSignature(project.materials || []);
-        next = { ...project, materials, materialsRevision: (project.materialsRevision || 0) + (changedList ? 1 : 0),
+        const rows = normalizeMaterials(parsed.materials, project.materials || [], task.snapshot.analysisAssetIds || []);
+        for (const row of rows) if (materials.current(project, row.id).valid) generated.add(row.id);
+        const normalized = rows.map(row => ({ ...row, selected: generated.has(row.id) ? false : row.selected }));
+        const changedList = materialSignature(normalized) !== materialSignature(project.materials || []);
+        const list = { id: uid(), number: Math.max(0, ...project.materialLists.map(row => row.number)) + 1,
+          materials: structuredClone(normalized), sourceTaskId: task.id, createdAt: now() };
+        next = { ...project, materials: normalized, materialLists: [...project.materialLists, list], activeMaterialListId: list.id,
+          materialsRevision: (project.materialsRevision || 0) + (changedList ? 1 : 0),
           materialsConfirmedRevision: changedList ? null : project.materialsConfirmedRevision ?? null,
-          expectedCount: materials.filter(row => row.selected).length || null, updatedAt: now() };
+          expectedCount: normalized.filter(row => row.selected).length || null, updatedAt: now() };
       }
       if (planRequested && parsed.plan !== undefined) {
-        planRaw = JSON.stringify(bindMaterialPlan(parsed.plan, parsed.materials, next.materials || []));
+        const boundPlan = bindMaterialPlan(parsed.plan, parsed.materials, next.materials || []);
+        planRaw = JSON.stringify(boundPlan);
+        // Validate every supplied item before excluding successful results. Only
+        // generated rows may be omitted from, or added to, the default selection.
+        const supplied = new Set((Array.isArray(boundPlan.items) ? boundPlan.items : []).map(row => row?.itemId));
+        const validationRows = (next.materials || []).map(row => ({ ...row, selected: row.selected || generated.has(row.id) && supplied.has(row.id) }));
+        const validationProject = { ...next, materials: validationRows, expectedCount: validationRows.filter(row => row.selected).length || null };
         const validationTask = { ...task, materialsRevision: next.materialsRevision || 0,
-          snapshot: { ...task.snapshot, planContext: { ...task.snapshot.planContext, materials: next.materials || [] } } };
-        result = validateCandidate(next, validationTask, planRaw, true);
+          snapshot: { ...task.snapshot, planContext: { ...task.snapshot.planContext, materials: validationRows } } };
+        result = validateCandidate(validationProject, validationTask, planRaw, true);
         if (!result.plan) validationFailure(result.errors);
+        if (generated.size) {
+          const items = result.plan.items.filter(row => !generated.has(row.itemId));
+          result = { ...result, plan: { ...result.plan, items, expectedCount: items.length } };
+        }
       }
     } catch (error) {
       if (planRaw !== undefined) materials.save({ ...project, candidate: { taskId: task.id, rawReply: planRaw,
@@ -526,6 +546,10 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       return { content: `${parsed.reply}\n\n素材与指令未更新：${error.safe ? error.message : '回复格式无效，请继续说明需要的素材。'}` };
     }
     // Validate both outputs before writing either; execute() owns the transaction.
+    if (result && !result.plan.items.length) {
+      materials.save(next);
+      return { content: `${parsed.reply}\n\n暂无选中项，已保存完整素材清单；可手动选择需要重新生成的素材。` };
+    }
     if (result) {
       const version = writeVersion(next, result.plan, false, { materialsRevision: next.materialsRevision || 0, sourceTaskId: task.id });
       materials.save({ ...getProject(project.id, project.materialBatchId), candidate: { taskId: task.id, rawReply: planRaw, ...result,
@@ -533,7 +557,8 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       return { content: `${parsed.reply}\n\n${draftMessage(version)}`, planVersionId: version.id };
     }
     if (next !== project) materials.save(next);
-    return { content: parsed.reply };
+    return { content: next !== project && !next.materials.some(row => row.selected)
+      ? `${parsed.reply}\n\n暂无选中项，已保存完整素材清单；可手动选择需要重新生成的素材。` : parsed.reply };
   }
   function validateCandidate(project, task, rawReply, bindMaterials = task.autoApply === true) {
     try {
