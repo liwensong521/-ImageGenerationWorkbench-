@@ -296,12 +296,13 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       return { ...project, instructionCount: version?.items?.length || 0, docVersion: version?.version || 0, progress };
     }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
-  function projectVersion(project, versionId) {
+  function projectVersion(project, versionId, allowDeleted = false) {
     const value = versionId || project.draftVersionId || project.confirmedVersionId;
     if (!value) fail('项目尚无图片指令文档，请先应用候选。');
     const version = get('planVersions', value);
     if (version.projectId !== project.id) fail('文档版本不属于此项目。');
     if (version.materialBatchId !== (project.materialBatchId || project.activeBatchId)) fail('文档版本不属于此素材批次。');
+    if (version.deletedAt && !allowDeleted) fail('图片指令文档已删除。');
     return version;
   }
   function planOptions(project, extra = {}) {
@@ -317,8 +318,8 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     const description = errors.map(error => `${error.itemIndex === null ? '文档' : `第 ${error.itemIndex + 1} 条`} ${error.field}：${error.message}`).join('\n');
     throw Object.assign(new Error(description || '计划无效。'), { safe: true, validationErrors: errors });
   }
-  function writeVersion(project, candidate, preserveFinalPrompts = false, metadata = {}) {
-    const validated = validatePlan(candidateIds(candidate), planOptions(project, { preserveFinalPrompts }));
+  function writeVersion(project, candidate, preserveFinalPrompts = false, metadata = {}, allowIncomplete = false) {
+    const validated = validatePlan(candidateIds(candidate), planOptions(project, { preserveFinalPrompts, allowIncomplete }));
     if (validated.structuralErrors.length) validationFailure(validated.structuralErrors);
     const versions = store.list('planVersions').filter(version => version.projectId === project.id);
     const version = { ...validated.plan, id: uid(), projectId: project.id, materialBatchId: project.materialBatchId || project.activeBatchId,
@@ -326,6 +327,45 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       validationErrors: validated.errors, contentChecksum: planChecksum(validated.plan), createdAt: now(), confirmedAt: null, confirmedModelBindingId: null, ...metadata };
     store.transaction(() => { store.put('planVersions', version); materials.save({ ...project, draftVersionId: version.id, updatedAt: now() }); });
     changed(); return version;
+  }
+  function createPlan(input) {
+    return store.transaction(() => {
+      const project = getProject(input.projectId, input.materialBatchId);
+      const requestId = id(input.requestId, '请求标识');
+      const previous = store.list('planVersions').find(row => row.requestId === requestId);
+      if (previous) {
+        if (previous.projectId !== project.id || previous.materialBatchId !== project.materialBatchId) fail('请求标识已被其他项目或批次使用。');
+        if (previous.deletedAt) fail('图片指令文档已删除，请使用新的请求标识。');
+        return previous;
+      }
+      materials.editable(project);
+      const rows = selectedMaterials(project);
+      const size = planOptions(project).models.find(row => row.kind === 'image' && row.enabled && row.sizes?.length)?.sizes[0] || '1024x1024';
+      return writeVersion(project, { title: project.name, commonRequirements: '', expectedCount: rows.length, questions: [],
+        items: rows.map((row, index) => ({ itemId: row.id, number: index + 1, name: row.name, group: row.group || '',
+          description: row.description || '', scene: row.description || '', baseInstruction: '', finalPrompt: '', size, count: 1 })) },
+      true, { requestId, materialsRevision: project.materialsRevision }, true);
+    });
+  }
+  function deletePlan(input) {
+    const saved = store.transaction(() => {
+      const project = getProject(input.projectId, input.materialBatchId);
+      const version = projectVersion(project, input.versionId, true);
+      if (version.deletedAt) return materials.ensure(get('projects', project.id));
+      materials.editable(project);
+      store.put('planVersions', { ...version, deletedAt: now() });
+      const remaining = store.list('planVersions').filter(row => row.projectId === project.id && row.materialBatchId === project.materialBatchId && !row.deletedAt).sort((a, b) => b.version - a.version);
+      const confirmed = remaining.find(row => row.confirmedAt);
+      const confirmedVersionId = project.confirmedVersionId === version.id ? confirmed?.id || null : project.confirmedVersionId;
+      const confirmedDocument = confirmedVersionId && store.get('planVersions', confirmedVersionId);
+      return materials.save({ ...project,
+        draftVersionId: project.draftVersionId === version.id ? remaining[0]?.id || null : project.draftVersionId,
+        confirmedVersionId,
+        materialsConfirmedRevision: project.confirmedVersionId !== version.id ? project.materialsConfirmedRevision
+          : confirmedDocument && confirmedDocument.materialsRevision === project.materialsRevision ? project.materialsConfirmedRevision : null,
+        updatedAt: now() });
+    });
+    changed(); return saved;
   }
   function applyPlan(input) {
     const project = getProject(input.projectId, input.materialBatchId); projectUnlocked(project);
@@ -346,7 +386,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     // Older auto-applied records may only have the message-to-version link.
     const applied = store.list('planVersions').find(row => row.projectId === project.id && row.materialBatchId === project.materialBatchId &&
       (row.id === candidate.appliedVersionId || row.sourceTaskId === task.id || row.id === message?.planVersionId));
-    if (applied) return applied;
+    if (applied) { if (applied.deletedAt) fail('图片指令文档已删除。'); return applied; }
     const draft = project.draftVersionId && store.get('planVersions', project.draftVersionId);
     if (draft && !draft.confirmedAt && draft.id !== task.snapshot?.planContext?.currentPlan?.id) fail('项目已有后续草稿，不能用旧回复覆盖；请先审阅当前草稿。');
     let version;
@@ -375,7 +415,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       if (index < 0) fail('要修改的条目不存在。');
       if (!input.changes || typeof input.changes !== 'object' || Array.isArray(input.changes)) fail('条目修改参数无效。');
       if (Object.hasOwn(input.changes, 'itemId') && input.changes.itemId !== input.itemId) fail('条目 ID 不可更改。');
-      const allowed = ['number', 'name', 'group', 'scene', 'finalPrompt', 'size', 'count', 'referenceAssetIds'];
+      const allowed = ['number', 'name', 'group', 'description', 'baseInstruction', 'scene', 'finalPrompt', 'size', 'count', 'referenceAssetIds'];
       items[index] = { ...items[index], ...Object.fromEntries(Object.entries(input.changes).filter(([key]) => allowed.includes(key))) };
     }
     const commonRequirements = Object.hasOwn(input, 'commonRequirements') ? input.commonRequirements : previous.commonRequirements;
@@ -389,7 +429,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     return writeVersion(project, { ...previous, commonRequirements, items }, true, {
       ...(Number.isInteger(previous.materialsRevision) ? { materialsRevision: previous.materialsRevision } : {}),
       ...(typeof previous.materialListId === 'string' ? { materialListId: previous.materialListId } : {}),
-    });
+    }, true);
   }
   function confirmPlan(input) {
     const project = getProject(input.projectId, input.materialBatchId); projectUnlocked(project);
@@ -496,6 +536,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     }) };
   }
   function recordDiscussion(task, rawReply) {
+    if (targetDeleted(task)) return { content: rawReply };
     const project = getProject(task.projectId, task.materialBatchId);
     const planRequested = task.snapshot.planContext?.planRequested === true;
     let parsed = parseDiscussionReply(rawReply);
@@ -593,7 +634,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       : `已整理好图片指令文档 v${version.version}，共 ${version.items.length} 项。可打开文档查看，或将此版本送入批量生成。`;
   }
   function recordCandidate(task, rawReply, failure) {
-    if (task.purpose !== 'plan') return;
+    if (task.purpose !== 'plan' || targetDeleted(task)) return;
     if (!store.get('projects', task.projectId)) return;
     const project = getProject(task.projectId, task.materialBatchId);
     const result = failure ? { plan: null, errors: [{ itemIndex: null, field: 'reply', message: failure }], questions: [] } : validateCandidate(project, task, rawReply);
@@ -784,6 +825,14 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     return task;
   }
 
+  function targetDeleted(task) {
+    const project = task.projectId && store.get('projects', task.projectId);
+    const run = task.runId && store.get('batchRuns', task.runId);
+    const item = run?.items?.find(row => row.itemId === task.itemId);
+    const versionIds = [task.planVersionId, item?.source?.planVersionId, task.snapshot?.planContext?.currentPlan?.id];
+    return Boolean(project?.materialBatches?.find(row => row.id === task.materialBatchId)?.deletedAt ||
+      versionIds.some(versionId => versionId && store.get('planVersions', versionId)?.deletedAt));
+  }
   async function execute(taskId, request) {
     if (closed) return;
     let task = store.get('tasks', taskId);
@@ -792,8 +841,8 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     const currentProvider = store.get('providers', task.snapshot.providerId);
     const currentModel = store.get('models', task.snapshot.modelBindingId);
     const credentialChanged = task.purpose === 'batch' && (request.provider.credentialRevision || null) !== (currentProvider?.credentialRevision || null);
-    if (!currentProvider?.enabled || !currentModel?.enabled || currentModel.providerId !== currentProvider.id || credentialChanged) {
-      const error = credentialChanged ? '等待期间供应商凭证被更换，此任务未发送。' : '等待期间供应商或模型被停用或删除，此任务未发送。';
+    if (targetDeleted(task) || !currentProvider?.enabled || !currentModel?.enabled || currentModel.providerId !== currentProvider.id || credentialChanged) {
+      const error = targetDeleted(task) ? '素材批次或图片指令文档已删除，此任务未发送。' : credentialChanged ? '等待期间供应商凭证被更换，此任务未发送。' : '等待期间供应商或模型被停用或删除，此任务未发送。';
       store.transaction(() => {
         store.put('tasks', { ...task, status: 'failed', error, updatedAt: now() });
         store.put('messages', { ...reply, status: 'failed' });
@@ -909,14 +958,16 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       return saveProject({ ...project, archived: true });
     },
     'project.restore': input => saveProject({ ...get('projects', input.id), archived: false }),
+    'plan.create': createPlan,
+    'plan.delete': deletePlan,
     'plan.generate': generatePlan,
     'plan.apply': applyPlan,
     'plan.update': updatePlan,
     'plan.confirm': confirmPlan,
-    'plan.get': input => projectVersion(getProject(input.projectId, input.materialBatchId), input.versionId),
+    'plan.get': input => projectVersion(materials.scoped(input.projectId, input.materialBatchId, true), input.versionId, true),
     'plan.list': input => {
       const project = getProject(input.projectId, input.materialBatchId);
-      return store.list('planVersions').filter(version => version.projectId === project.id && version.materialBatchId === project.materialBatchId).sort((a, b) => a.version - b.version);
+      return store.list('planVersions').filter(version => version.projectId === project.id && version.materialBatchId === project.materialBatchId && !version.deletedAt).sort((a, b) => a.version - b.version);
     },
     'plan.exportMarkdown': input => {
       const project = getProject(input.projectId, input.materialBatchId), version = projectVersion(project, input.versionId);

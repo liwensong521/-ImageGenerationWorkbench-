@@ -14,7 +14,7 @@ function emptyBatch(number, name = `V${number}`) {
 }
 function projectProjection(project) {
   const active = project.materialBatches.find(batch => batch.id === project.activeBatchId);
-  if (!active) fail('素材批次不存在，请刷新后重新选择。');
+  if (!active || active.deletedAt) fail('素材批次已删除或不存在，请刷新后重新选择。');
   const result = { ...project, ...fields(active) };
   delete result.materialBatchId;
   return result;
@@ -47,18 +47,20 @@ function createMaterialBatches({ store, changed, assetValid }) {
     const first = withHistory({ ...emptyBatch(1), ...fields(project) });
     return store.put('projects', projectProjection({ ...project, materialBatches: [first], activeBatchId: first.id }));
   }
-  function scoped(projectId, batchId) {
+  function scoped(projectId, batchId, allowDeleted = false) {
     const project = ensure(get(projectId));
     const targetId = batchId === undefined ? project.activeBatchId : checkId(batchId);
     const batch = project.materialBatches.find(row => row.id === targetId);
     if (!batch) fail('素材批次不属于此项目。');
+    if (batch.deletedAt && !allowDeleted) fail('素材批次已删除。');
     return { ...project, ...fields(batch), materialBatchId: batch.id };
   }
   function save(value) {
     if (!store.get('projects', value.id)) return ensure(value);
     const project = ensure(get(value.id));
     const batchId = value.materialBatchId || project.activeBatchId;
-    if (!project.materialBatches.some(row => row.id === batchId)) fail('素材批次已不存在。');
+    const target = project.materialBatches.find(row => row.id === batchId);
+    if (!target || target.deletedAt) fail('素材批次已删除或不存在。');
     const metadata = Object.fromEntries(Object.entries(value).filter(([key]) => !FIELDS.includes(key) && !['materialBatches', 'activeBatchId', 'materialBatchId'].includes(key)));
     const materialBatches = project.materialBatches.map(row => {
       if (row.id !== batchId) return row;
@@ -79,6 +81,24 @@ function createMaterialBatches({ store, changed, assetValid }) {
     if (input.name !== undefined && (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 100)) fail('批次名称不能为空且最多 100 个字符。');
     const next = { ...emptyBatch(Math.max(...project.materialBatches.map(row => row.number)) + 1, input.name?.trim()), requestId: input.requestId };
     const saved = store.put('projects', projectProjection({ ...project, materialBatches: [...project.materialBatches, next], activeBatchId: next.id, updatedAt: now() }));
+    changed(); return saved;
+  }
+  function remove(input) {
+    const saved = store.transaction(() => {
+      const project = ensure(get(input.projectId));
+      const batch = project.materialBatches.find(row => row.id === checkId(input.materialBatchId));
+      if (!batch) fail('素材批次不属于此项目。');
+      if (batch.deletedAt) return project;
+      editable(project);
+      const materialBatches = project.materialBatches.map(row => row.id === batch.id ? { ...row, deletedAt: now() } : row);
+      let activeBatchId = project.activeBatchId;
+      if (activeBatchId === batch.id) {
+        let next = materialBatches.filter(row => !row.deletedAt).sort((a, b) => b.number - a.number)[0];
+        if (!next) { next = emptyBatch(Math.max(...materialBatches.map(row => row.number)) + 1); materialBatches.push(next); }
+        activeBatchId = next.id;
+      }
+      return store.put('projects', projectProjection({ ...project, materialBatches, activeBatchId, updatedAt: now() }));
+    });
     changed(); return saved;
   }
   function select(input) {
@@ -139,13 +159,17 @@ function createMaterialBatches({ store, changed, assetValid }) {
   function recordSuccess(output) {
     if (output.generationStatus !== 'succeeded' || !output.assetId || !assetValid(output.assetId)) return;
     if (!store.get('projects', output.projectId)) return;
-    const project = scoped(output.projectId, output.materialBatchId);
+    const project = scoped(output.projectId, output.materialBatchId, true);
+    const batch = project.materialBatches.find(row => row.id === project.materialBatchId);
+    const run = store.get('batchRuns', output.runId), item = run?.items?.find(row => row.itemId === output.itemId);
+    const version = store.get('planVersions', item?.source?.planVersionId || run?.planVersionId);
+    if (batch.deletedAt || version?.deletedAt) return;
     if (project.resultSelections?.[output.itemId]) return;
     save({ ...project, resultSelections: { ...project.resultSelections, [output.itemId]: { outputId: output.id, type: 'generated', chosenAt: now() } },
       outputChoices: { ...project.outputChoices, [output.id]: 'adopt' } });
   }
   function results(input) {
-    const project = scoped(input.projectId, input.materialBatchId);
+    const project = scoped(input.projectId, input.materialBatchId, true);
     const versionId = project.draftVersionId || project.confirmedVersionId;
     const version = versionId && store.get('planVersions', versionId);
     const outputs = store.list('batchOutputs').filter(row => row.projectId === project.id && row.materialBatchId === project.materialBatchId);
@@ -199,7 +223,7 @@ function createMaterialBatches({ store, changed, assetValid }) {
     const project = scoped(input.projectId, input.materialBatchId); editable(project); checkId(input.itemId);
     const source = store.get('batchOutputs', checkId(input.sourceOutputId));
     if (!source || source.projectId !== project.id || source.generationStatus !== 'succeeded' || !source.assetId || !assetValid(source.assetId)) fail('来源必须是本项目成功且有效的图片。');
-    const origin = scoped(project.id, source.materialBatchId);
+    const origin = scoped(project.id, source.materialBatchId, true);
     if (origin.resultSelections?.[source.itemId]?.outputId !== source.id || origin.resultSelections[source.itemId].type !== 'generated') fail('来源图片尚未被采用，请先在来源批次采用。');
     const versionId = project.draftVersionId || project.confirmedVersionId;
     const version = versionId && store.get('planVersions', versionId);
@@ -209,9 +233,9 @@ function createMaterialBatches({ store, changed, assetValid }) {
     save({ ...project, resultSelections: { ...project.resultSelections, [input.itemId]: { outputId: source.id, type: 'reuse', chosenAt: now(), targetPlanVersionId: version.id, targetSize: item.size } } });
     changed(); return results(input);
   }
-  return { ensure, scoped, save, migrate, current, original, snapshot, recordSuccess, results, handlers: {
+  return { ensure, scoped, save, migrate, editable, current, original, snapshot, recordSuccess, results, handlers: {
     'project.materials.selectVersion': selectVersion,
-    'project.batch.create': create, 'project.batch.select': select, 'batch.results': results, 'batch.output.choose': choose, 'project.material.reuse': reuse,
+    'project.batch.delete': remove, 'project.batch.create': create, 'project.batch.select': select, 'batch.results': results, 'batch.output.choose': choose, 'project.material.reuse': reuse,
   } };
 }
 module.exports = { createMaterialBatches, FIELDS };

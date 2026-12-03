@@ -63,6 +63,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     const directory = input.outputDirectory ?? old?.directory ?? run.outputDirectory;
     const authorizationId = input.outputAuthorizationId ?? old?.authorizationId;
     const canonical = await authorize(directory, authorizationId);
+    executableRun(get('batchRuns', run.id));
     authorizations.set(run.id, { directory, authorizationId });
     return putRun({ ...get('batchRuns', run.id), outputDirectory: canonical, outputNeedsSelection: false });
   }
@@ -71,10 +72,19 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     try { await authorize(capability?.directory ?? run.outputDirectory, capability?.authorizationId); }
     catch (error) { putRun({ ...get('batchRuns', run.id), outputNeedsSelection: true, status: run.status === 'cancelled' ? 'cancelled' : 'paused', pauseReason: 'output-authorization' }); throw error; }
   }
+  function executable(projectId, materialBatchId, versionId) {
+    materials.scoped(projectId, materialBatchId);
+    if (get('planVersions', versionId).deletedAt) fail('图片指令文档已删除。');
+  }
+  function executableRun(run) {
+    executable(run.projectId, run.materialBatchId, run.planVersionId);
+    for (const item of run.items) if (item.source) executable(run.projectId, item.source.materialBatchId, item.source.planVersionId);
+  }
   async function prepare(input) {
     const project = materials.scoped(input.projectId, input.materialBatchId);
     if (project.archived) fail('请先恢复已归档项目。');
     const version = get('planVersions', input.versionId || project.confirmedVersionId);
+    executable(project.id, project.materialBatchId, version.id);
     if (version.projectId !== project.id || version.materialBatchId !== project.materialBatchId || !version.confirmedAt || planChecksum(version) !== version.contentChecksum) fail('请选择本项目已确认且内容完整的文档版本。');
     const model = get('models', input.modelBindingId), provider = get('providers', model.providerId);
     if (!model.enabled || !provider.enabled || model.kind !== 'image') fail('请选择启用的图片模型和供应商。');
@@ -141,6 +151,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
         model: { id: run.modelBindingId, name: run.modelSnapshot.name, modelId: run.modelSnapshot.modelId }, quality: run.quality, itemIds: [] });
       groups.get(groupKey).itemIds.push(selected.itemId);
       const snapshot = materials.snapshot(output);
+      executable(project.id, output.materialBatchId, snapshot.planVersionId);
       const source = { currentOutputId: current.output.id, outputId: output.id, runId: run.id, itemId: output.itemId,
         materialBatchId: output.materialBatchId, planVersionId: snapshot.planVersionId, planVersion: snapshot.planVersion };
       const target = { ...item, itemId: selected.itemId, source, modelSnapshot: item.modelSnapshot || run.modelSnapshot, reusable: false, selected: true,
@@ -159,7 +170,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     const previous = store.list('batchRuns').find(run => run.requestId === input.requestId);
     if (previous) {
       if (previous.sourceMode !== 'original' || redoSelectionKey(previous.projectId, previous.materialBatchId, previous.items.map(item => ({ itemId: item.itemId, currentOutputId: item.source.currentOutputId }))) !== selectionKey) fail('请求标识已被其他选择使用。');
-      return view(previous.id);
+      executableRun(previous); return view(previous.id);
     }
     const pending = starting.get(input.requestId);
     if (pending) { if (pending.selectionKey !== selectionKey) fail('请求标识已被其他选择使用。'); return pending.work; }
@@ -187,6 +198,8 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
   }
   function createRun(input, preview, original) {
     const project = get('projects', preview.projectId), version = get('planVersions', preview.versionId);
+    executable(project.id, original?.materialBatchId || version.materialBatchId, version.id);
+    for (const item of preview.items) if (item.source) executable(project.id, item.source.materialBatchId, item.source.planVersionId);
     const model = original?.modelSnapshot || get('models', preview.modelBindingId);
     const provider = original?.providerSnapshot || get('providers', model.providerId);
     const createdAt = now();
@@ -202,7 +215,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
   async function start(input) {
     checkId(input.requestId);
     const previous = store.list('batchRuns').find(run => run.requestId === input.requestId);
-    if (previous) { if (previous.projectId !== input.projectId || input.materialBatchId !== undefined && previous.materialBatchId !== input.materialBatchId) fail('请求标识已被其他项目使用。'); return view(previous.id); }
+    if (previous) { if (previous.projectId !== input.projectId || input.materialBatchId !== undefined && previous.materialBatchId !== input.materialBatchId) fail('请求标识已被其他项目使用。'); executableRun(previous); return view(previous.id); }
     if (starting.has(input.requestId)) {
       const result = await starting.get(input.requestId).work;
       if (result.projectId !== input.projectId || input.materialBatchId !== undefined && result.materialBatchId !== input.materialBatchId) fail('请求标识已被其他项目使用。');
@@ -318,6 +331,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     try {
       await validateRunDirectory(run);
       const current = get('batchRuns', runId); if (current.status !== 'running' || isClosed()) return;
+      executableRun(current);
       if (item.reusable) {
         assetDigest(item.sourceAssetId);
         const output = newOutput(run, item, { generationStatus: 'succeeded', assetId: item.sourceAssetId, taskId: item.sourceTaskId, reusedFrom: item.sourceOutputId });
@@ -383,12 +397,14 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
   async function resume(input) {
     return serial(input.runId, async () => {
       let run = get('batchRuns', input.runId);
+      executableRun(run);
       if (run.status === 'running') return view(run.id);
       if (run.status !== 'paused') fail('只有暂停批次可以继续。');
       if (busy(run.projectId, run.id)) fail('项目已有活动请求。');
       if (run.items.some(i => ['failed', 'uncertain'].includes(i.status))) fail('请先处理失败或待核对条目。');
       if (hasUnsavedOutput(run)) fail('请先重试保存已生成的图片。');
       run = await bind(run, input);
+      executableRun(run);
       run = putRun({ ...run, status: 'running', pauseReason: null, completedSinceResume: 0 }); await initialDocuments(run); await pump(run.id); return view(run.id);
     });
   }
@@ -412,10 +428,12 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
   async function resolveUncertain(input) {
     return serial(input.runId, async () => {
       let run = get('batchRuns', input.runId), item = run.items.find(i => i.itemId === input.itemId);
+      executableRun(run);
       if (!item || item.status !== 'uncertain' || !['retry', 'skip', 'link'].includes(input.action) || RUNNING.has(run.status)) fail('请选择待核对条目和明确处理方式。');
       if (input.action === 'retry' && busy(run.projectId, run.id)) fail('项目已有活动请求。');
       if (input.action === 'link') assetDigest(input.assetId);
       if (input.action !== 'skip') run = await bind(run, input);
+      executableRun(run);
       const resolution = { action: input.action, at: now(), ...(input.assetId ? { assetId: input.assetId } : {}) };
       const old = get('batchOutputs', item.outputId); store.put('batchOutputs', { ...old, resolution, updatedAt: now() });
       if (input.action === 'skip') { updateItem(run.id, item.itemId, { status: 'skipped', resolution }); await finish(run.id); }
@@ -448,9 +466,10 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
   async function redoLocked(input) {
     checkId(input.requestId);
     const old = get('batchRuns', input.runId), item = old.items.find(i => i.itemId === input.itemId);
+    executableRun(old);
     if (!item || item.status === 'uncertain') fail('请先核对状态不明的请求。');
     const previous = store.list('batchRuns').find(run => run.requestId === input.requestId);
-    if (previous) { if (previous.redoneFrom !== old.id || previous.items[0]?.itemId !== input.itemId) fail('请求标识已被使用。'); return view(previous.id); }
+    if (previous) { if (previous.redoneFrom !== old.id || previous.items[0]?.itemId !== input.itemId) fail('请求标识已被使用。'); executableRun(previous); return view(previous.id); }
     if (RUNNING.has(old.status) || busy(old.projectId)) fail('请先暂停并等待活动请求结束。');
     assertResolved(old.projectId, old.materialBatchId, [input.itemId]);
     const capability = authorizations.get(old.id);
@@ -511,7 +530,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
       if (input.outputId) { get('batchOutputs', input.outputId); return native.openOutputDirectory({ outputId: input.outputId }); }
       get('batchRuns', input.runId); return native.openOutputDirectory({ runId: input.runId });
     },
-    'batch.list': input => { const project = materials.scoped(input.projectId, input.materialBatchId); return store.list('batchRuns').filter(run => run.projectId === input.projectId && run.materialBatchId === project.materialBatchId).map(run => view(run.id)); },
+    'batch.list': input => { const project = materials.scoped(input.projectId, input.materialBatchId, true); return store.list('batchRuns').filter(run => run.projectId === input.projectId && run.materialBatchId === project.materialBatchId).map(run => view(run.id)); },
   } };
 }
 module.exports = { createBatch };

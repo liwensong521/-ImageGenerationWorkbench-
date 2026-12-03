@@ -214,6 +214,8 @@ function checkRecord(record, table) {
     checkMaterials(record);
   }
   if (table === 'planVersions') {
+    if (own(record, 'deletedAt') && (typeof record.deletedAt !== 'string' || !Number.isFinite(Date.parse(record.deletedAt)))) fail('备份文档删除时间无效。');
+    if (own(record, 'requestId')) checkId(record.requestId);
     if (own(record, 'materialsRevision') && (!Number.isSafeInteger(record.materialsRevision) || record.materialsRevision < 0)) fail('备份文档素材修订无效。');
     checkId(record.projectId);
     if (!Number.isInteger(record.version) || record.version < 1) fail('备份计划版本号无效。');
@@ -257,6 +259,7 @@ function checkMaterialBatchRelations(maps) {
     for (const batch of project.materialBatches) {
       if (!object(batch)) fail('备份素材批次格式无效。');
       checkId(batch.id);
+      if (own(batch, 'deletedAt') && (typeof batch.deletedAt !== 'string' || !Number.isFinite(Date.parse(batch.deletedAt)))) fail('备份素材批次删除时间无效。');
       if (allIds.has(batch.id) || !Number.isSafeInteger(batch.number) || batch.number < 1 || numbers.has(batch.number)) fail('备份素材批次标识或编号重复无效。');
       allIds.add(batch.id); numbers.add(batch.number);
       if (typeof batch.name !== 'string' || !batch.name.trim() || batch.name.length > 100 || !Number.isFinite(Date.parse(batch.createdAt))) fail('备份素材批次名称或时间无效。');
@@ -293,7 +296,7 @@ function checkMaterialBatchRelations(maps) {
       }
       for (const field of ['draftVersionId', 'confirmedVersionId']) if (batch[field] !== null) {
         const version = required('planVersions', batch[field]);
-        if (version.projectId !== project.id || batchOf(version, project).id !== batch.id || field === 'confirmedVersionId' && !version.confirmedAt) fail('备份素材批次文档关联无效。');
+        if (version.projectId !== project.id || batchOf(version, project).id !== batch.id || !batch.deletedAt && version.deletedAt || field === 'confirmedVersionId' && !version.confirmedAt) fail('备份素材批次文档关联无效。');
       }
       if (batch.candidate !== null) {
         if (!object(batch.candidate)) fail('备份素材批次候选格式无效。');
@@ -333,7 +336,7 @@ function checkMaterialBatchRelations(maps) {
       }
     }
     const active = project.materialBatches.find(batch => batch.id === project.activeBatchId);
-    if (!active) fail('备份当前素材批次不存在。');
+    if (!active || active.deletedAt) fail('备份当前素材批次已删除或不存在。');
     if (MATERIAL_FIELDS.some(field => JSON.stringify(project[field]) !== JSON.stringify(active[field]))) fail('备份当前素材批次投影不一致。');
   }
   for (const table of ['planVersions', 'batchRuns', 'batchOutputs', 'tasks', 'messages', 'assets']) for (const row of maps[table].values()) {
@@ -383,13 +386,14 @@ function checkBatchRelations(tables) {
     if (project.sourceChecksum !== null && !validHash(project.sourceChecksum)) fail('备份来源校验值无效。');
     for (const field of ['draftVersionId', 'confirmedVersionId']) if (project[field] !== null) {
       const version = required('planVersions', project[field]);
-      if (version.projectId !== project.id || field === 'confirmedVersionId' && !version.confirmedAt) fail('备份项目文档关联无效。');
+      if (version.projectId !== project.id || version.deletedAt || field === 'confirmedVersionId' && !version.confirmedAt) fail('备份项目文档关联无效。');
     }
   }
-  const versions = new Set();
+  const versions = new Set(), planRequests = new Set();
   for (const version of maps.planVersions.values()) {
     required('projects', version.projectId);
-    const check = validatePlan(version, { preserveFinalPrompts: true });
+    if (version.requestId !== undefined) { if (planRequests.has(version.requestId)) fail('备份文档请求标识重复。'); planRequests.add(version.requestId); }
+    const check = validatePlan(version, { preserveFinalPrompts: true, allowIncomplete: !version.confirmedAt });
     if (version.schemaVersion !== 1 || check.structuralErrors.length || version.items.some(item => !item.itemId) || !validHash(version.contentChecksum) || planChecksum(version) !== version.contentChecksum || !Array.isArray(version.validationErrors)) fail('备份计划结构或内容校验无效。');
     const key = `${version.projectId}:${version.version}`;
     if (versions.has(key)) fail('备份包含重复文档版本。'); versions.add(key);
