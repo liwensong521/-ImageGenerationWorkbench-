@@ -45,8 +45,9 @@ test('real material assistant persists screenshot direct plan, mixed edits, expl
   assert.equal(current.materialsConfirmedRevision, null);
   assert.deepEqual(state.messages.find(m => m.role === 'user').assetIds, [assetId]);
   assert.ok(state.messages.find(m => m.role === 'assistant').planVersionId);
-  assert.equal((h.markup().match(/class="material-current-card"/g) || []).length, 1);
-  assert.doesNotMatch(h.markup(), /confirm-materials|class="chat-results"/);
+  assert.match(h.markup(), /class="chat-results"/);
+  assert.match(h.markup(), /class="material-document-panel"/);
+  assert.doesNotMatch(h.markup(), /confirm-materials|class="material-current-card"/);
   assert.equal(imageCalls, 0);
 
   const revisedPlan = candidate({ title: '紫色晶石', commonRequirements: '紫金游戏风格，透明背景', expectedCount: 1,
@@ -57,7 +58,10 @@ test('real material assistant persists screenshot direct plan, mixed edits, expl
   const v2 = state.planVersions.find(v => v.id === current.draftVersionId);
   assert.equal(chatCalls.length, 2); assert.equal(state.planVersions.length, 2); assert.equal(current.materials.length, 1);
   assert.match(v2.items[0].finalPrompt, /紫色晶石/); assert.equal(v2.materialsRevision, current.materialsRevision);
-  assert.equal((h.markup().match(/class="material-current-card"/g) || []).length, 1);
+  await h.action('results-tab', { tab: 'materials' });
+  assert.equal((h.markup().match(/class="material-row"/g) || []).length, 1);
+  assert.match(h.markup(), /class="chat-results"/);
+  await h.action('results-tab', { tab: 'document' });
   h.input('imageModel', f.image.id);
   const beforeHandoff = h.calls.length;
   await h.action('confirm');

@@ -96,6 +96,15 @@ D:/software/nodejs/node.exe --test tests/backup.test.cjs tests/batch.test.cjs te
 
 主代理独立 Electron/真实 IPC 初轮验证已完成；已读取 `test-results/material-batches-initial/report.json`：passed=true、checkCount=7、errors=[]，覆盖 V1 生成/默认不选、V2 截图/固定复用、单项改指令重做 requestId 幂等、候选采用不改变 V2，以及 renderer 启动与最小宽度。验证脚本和结果由主代理拥有，不在本次后端提交中。
 
+## 补充交付与复核（acc8477）
+
+- 新增 `batch.redoSelected.prepare({projectId,materialBatchId,selections:[{itemId,currentOutputId}]})` 和 `batch.redoSelected.start({...input,requestId,outputDirectory,outputAuthorizationId,batchSize,mode})`。prepare 返回逐项原始快照及兼容请求配置分组；start 只接受同组，验证当前输出仍匹配确认快照，目录授权后再次验证，按一个串行运行执行。每项保留来源文档和输出，不用当前文档参数冒充原图。
+- 普通 force、旧单项重做、新多选重做和实际派发共用未解决 uncertain 门禁，不能换 requestId 绕过。
+- 默认截图分批的非空判定包括来源会话快照、摘要和参考图。
+- 固定复用记录接受时目标指令版本与尺寸；备份按接受时契约校验，不误伤之后修改目标指令的合法历史引用。
+- 新增原图多选重做和三项审查回归后，指定测试 30/30、后端分层 350/350。独立 reviewer 复核三个 Important 全部关闭；另验证重启后只补存不重发及四类原图来源快照篡改拒绝，未发现新的 Important / Critical。
+- 全部模块的最终回归与桌面证据见 `docs/material-batches-validation.md`，以下较早计数保留为历史验证过程。
+
 ## 自审与剩余注意点
 
 - 已逐项核对任务 1、全局约束和审查重点，并阅读最终后端 diff。按用户约束未再派子代理；独立全分支审查和 Electron 真实 UI 验证由主代理执行。

@@ -167,7 +167,7 @@ async function runRendererSmoke(window, store) {
   await invoke('project.rename', { id: project.id, title: 'Smoke 批量创作' });
 
   await evaluate('refresh()');
-  await waitFor("document.querySelector('.chat-welcome') && !document.querySelector('.chat-results')", 'new project opens welcome without a forced result sidebar');
+  await waitFor("document.querySelector('.chat-welcome') && document.querySelector('.chat-composer') && !document.querySelector('#batch-messages .material-row')", 'new project opens welcome and composer with no materials inside chat');
   await screenshot('chat-welcome');
   // Presentation-only data exercises Chromium layout; no task is sent or stored.
   const preview = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="560" height="340"><rect width="560" height="340" fill="#192a53"/><rect x="22" y="22" width="516" height="62" rx="14" fill="#354e86"/><rect x="22" y="110" width="240" height="206" rx="16" fill="#637ee4"/><rect x="286" y="110" width="252" height="90" rx="14" fill="#f1b970"/><rect x="286" y="224" width="252" height="92" rx="14" fill="#6bc9bb"/></svg>');
@@ -180,12 +180,12 @@ async function runRendererSmoke(window, store) {
     await evaluate('(() => { const p = data.projects.find(p => p.id === ' + JSON.stringify(project.id) + ');' +
       "data.assets.push({id:'smoke-shot-one',url:'asset://local/smoke-shot-one',fileName:'游戏首页.png'}, {id:'smoke-shot-two',url:'asset://local/smoke-shot-two',fileName:'背包界面.png'});" +
       "p.materials = [{id:'ui-cover',name:'游戏首页背景',description:'保留清晰的操作区，统一蓝紫色调。',group:'场景',sourceAssetIds:['smoke-shot-one'],selected:true}, {id:'ui-button',name:'开始游戏按钮',description:'圆角主按钮，强调可点击状态。',group:'界面',sourceAssetIds:['smoke-shot-one','smoke-shot-two'],selected:true}];" +
-      "p.materialsRevision=1; p.materialsConfirmedRevision=null;" +
-      "data.messages.push({id:'smoke-chat-user',conversationId:p.conversationId,role:'user',content:'请分析这两张截图，整理需要制作的游戏素材。',assetIds:['smoke-shot-one','smoke-shot-two']},{id:'smoke-chat-assistant',conversationId:p.conversationId,role:'assistant',content:'我整理了场景背景和主要界面按钮。可在下方查看当前素材，直接继续修改或生成图片指令。'});" +
+      "p.materialsRevision=1; p.materialsConfirmedRevision=null; const materialBatch=p.materialBatches?.find(b=>b.id===p.activeBatchId); if(materialBatch) Object.assign(materialBatch,{materials:p.materials,materialsRevision:1,materialsConfirmedRevision:null});" +
+      "data.messages.push({id:'smoke-chat-user',materialBatchId:p.activeBatchId,conversationId:p.conversationId,role:'user',content:'请分析这两张截图，整理需要制作的游戏素材。',assetIds:['smoke-shot-one','smoke-shot-two']},{id:'smoke-chat-assistant',materialBatchId:p.activeBatchId,conversationId:p.conversationId,role:'assistant',content:'我整理了场景背景和主要界面按钮。可在侧栏查看当前素材，直接继续修改或生成图片指令。'});" +
       "batchUI.current().attachments=['smoke-shot-one','smoke-shot-two']; batchUI.current().chatPrompt='背景更柔和，按钮保留明亮的重点色。'; batchUI.render(); })()");
     await paintPreviews();
     await assert("document.querySelectorAll('.chat-composer .chat-attachment').length === 2 && document.querySelectorAll('.message.user .chat-attachment').length === 2", 'multiple thumbnails appear in history and unsent composer');
-    await assert("document.querySelectorAll('.material-row').length === 2 && !document.querySelector('[data-batch-action=generate]').disabled && document.querySelectorAll('.material-current-card').length === 1 && !document.querySelector('[data-batch-action=confirm-materials]')", 'single inline card allows generation without material confirmation');
+    await assert("document.querySelectorAll('.chat-results .material-row').length === 2 && !document.querySelector('[data-batch-action=generate]').disabled && !document.querySelector('#batch-messages .material-row') && !document.querySelector('[data-batch-action=confirm-materials]')", 'sidebar lists materials and allows generation while chat contains no material cards');
     await screenshot('chat-discussion');
     await screenshot('chat-materials');
     // Match post-acceptance shape: attachments live in message.assetIds once the composer clears.
@@ -195,9 +195,9 @@ async function runRendererSmoke(window, store) {
     await screenshot('chat-accepted-images');
     window.setSize(900,680);
     await waitFor('innerWidth === 900', 'chat narrow desktop viewport applied');
-    await assert("document.querySelector('#batch-messages .material-current-card') && document.querySelector('.chat-main').getBoundingClientRect().width <= innerWidth", 'narrow chat retains card in conversation without a side panel');
+    await assert("!document.querySelector('#batch-messages .material-row') && document.querySelector('.chat-main').getBoundingClientRect().width <= innerWidth && document.documentElement.scrollWidth <= innerWidth", 'narrow chat has no embedded material cards or horizontal overflow');
     await screenshot('chat-discussion-900');
-    await assert("!document.querySelector('.chat-results') && document.querySelector('.chat-composer').getBoundingClientRect().bottom <= innerHeight", 'current materials stay inline with the composer visible');
+    await assert("document.querySelector('.chat-results') && document.querySelector('.chat-composer').getBoundingClientRect().bottom <= innerHeight", 'separate material workspace preserves the visible composer at minimum desktop size');
   } finally {
     window.setSize(...presentationSize);
     await waitFor('innerWidth === ' + presentationSize[0], 'chat desktop viewport restored');
@@ -314,13 +314,14 @@ async function runRendererSmoke(window, store) {
     { itemId: 'recover-cover', number: '01', name: '宣纸底板', group: '框架', scene: '完整宣纸', finalPrompt: '暖色宣纸主底板', size: '1024x1024', count: 1, referenceAssetIds: [] },
     { itemId: 'recover-icon', number: '02', name: '角色图标', group: '图标', scene: '角色半身', finalPrompt: '人物半身图标', size: '1024x1024', count: 1, referenceAssetIds: [] },
   ] };
-  const recoveryTask = { id: 'smoke-recovery-task', projectId: recoveryProject.id, conversationId: recoveryProject.conversationId, assistantMessageId: 'smoke-recovery-assistant', userMessageId: 'smoke-recovery-user', purpose: 'plan', status: 'succeeded', autoApply: true, materialsRevision: 1, snapshot: { kind: 'chat', planContext: { referenceAssetIds: [], materialsConfirmed: true, materials: recoveryReply.items.map(item => ({ id: item.itemId, selected: true })) }, modelBindingId: modelA.id }, createdAt: recoveryTime };
+  const recoveryTask = { id: 'smoke-recovery-task', projectId: recoveryProject.id, materialBatchId: recoveryProject.activeBatchId, conversationId: recoveryProject.conversationId, assistantMessageId: 'smoke-recovery-assistant', userMessageId: 'smoke-recovery-user', purpose: 'plan', status: 'succeeded', autoApply: true, materialsRevision: 1, snapshot: { kind: 'chat', planContext: { referenceAssetIds: [], materialsConfirmed: true, materials: recoveryReply.items.map(item => ({ id: item.itemId, selected: true })) }, modelBindingId: modelA.id }, createdAt: recoveryTime };
   store.put('tasks', recoveryTask);
-  store.put('projects', { ...recoveryProject, expectedCount: 2, materialsRevision: 1, materialsConfirmedRevision: 1,
+  const recoveryFields = { expectedCount: 2, materialsRevision: 1, materialsConfirmedRevision: 1,
     materials: recoveryReply.items.map(item => ({ id: item.itemId, name: item.name, description: item.scene, group: item.group, selected: true, sourceAssetIds: [] })),
-    candidate: { taskId: recoveryTask.id, rawReply: JSON.stringify(recoveryReply), plan: null, questions: recoveryReply.questions, errors: [{ itemIndex: null, field: 'commonRequirements', message: '公共要求必须是文本。' }, { itemIndex: 0, field: 'number', message: '显示编号必须是不同的正整数。' }], createdAt: recoveryTime } });
-  store.put('messages', { id: recoveryTask.userMessageId, conversationId: recoveryProject.conversationId, taskId: recoveryTask.id, role: 'user', content: '请生成图片指令文档。', createdAt: recoveryTime });
-  store.put('messages', { id: recoveryTask.assistantMessageId, conversationId: recoveryProject.conversationId, taskId: recoveryTask.id, role: 'assistant', content: '图片指令文档尚需完善。', createdAt: recoveryTime });
+    candidate: { taskId: recoveryTask.id, rawReply: JSON.stringify(recoveryReply), plan: null, questions: recoveryReply.questions, errors: [{ itemIndex: null, field: 'commonRequirements', message: '公共要求必须是文本。' }, { itemIndex: 0, field: 'number', message: '显示编号必须是不同的正整数。' }], createdAt: recoveryTime } };
+  store.put('projects', { ...recoveryProject, ...recoveryFields, materialBatches: recoveryProject.materialBatches.map(batch => batch.id === recoveryProject.activeBatchId ? { ...batch, ...recoveryFields } : batch) });
+  store.put('messages', { id: recoveryTask.userMessageId, materialBatchId: recoveryProject.activeBatchId, conversationId: recoveryProject.conversationId, taskId: recoveryTask.id, role: 'user', content: '请生成图片指令文档。', createdAt: recoveryTime });
+  store.put('messages', { id: recoveryTask.assistantMessageId, materialBatchId: recoveryProject.activeBatchId, conversationId: recoveryProject.conversationId, taskId: recoveryTask.id, role: 'assistant', content: '图片指令文档尚需完善。', createdAt: recoveryTime });
   const recoverySize = window.getSize();
   try {
     await evaluate('refresh()'); await evaluate('batchUI.open(' + JSON.stringify(recoveryProject.id) + ')');
@@ -372,7 +373,11 @@ async function runRendererSmoke(window, store) {
   await click('[data-batch-action="tab"][data-tab="plan"]');
   await evaluate("(() => { const control = document.querySelector('[data-batch-field=chatPrompt]'); control.value = 'Smoke 未提交草稿'; control.dispatchEvent(new Event('input', {bubbles:true})); })()");
   await click('[data-batch-action="tab"][data-tab="run"]');
-  await assert("document.querySelector('[data-batch-action=start]').disabled && document.getElementById('batch-content').textContent.includes('同时请求数')", 'batch start requires native directory authorization and prepared selection');
+  await assert("Boolean(document.querySelector('.batch-result-grid')) && document.getElementById('batch-content').textContent.includes('同时请求')", 'batch image grid and serial request settings are visible');
+  await click('[data-batch-action="select-new"]');
+  await click('[data-batch-action="redo-selected"]');
+  await waitFor("document.getElementById('batch-notice').textContent.includes('请先通过系统选择器选择输出目录')", 'missing native directory authorization is explained');
+  await assert("!(await window.workbench.invoke('state.get')).batchRuns.length", 'generation without native directory authorization sends no request');
   await screenshot('batch-run');
   const originalSize = window.getSize();
   window.setSize(900, 680);
