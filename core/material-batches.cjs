@@ -99,21 +99,25 @@ function createMaterialBatches({ store, changed, assetValid }) {
       }
     });
   }
-  function snapshot(output) {
+  function original(output) {
     const seen = new Set();
     while (output.reusedFrom) {
-      if (seen.has(output.id)) return null;
+      if (seen.has(output.id)) fail('图片来源存在循环。');
       seen.add(output.id);
       output = store.get('batchOutputs', output.reusedFrom);
-      if (!output) return null;
+      if (!output) fail('图片原始输出不存在。');
     }
     const run = store.get('batchRuns', output.runId), item = run?.items?.find(row => row.itemId === output.itemId);
-    if (!run || !item) return null;
+    if (!run || !item) fail('图片原始快照不存在。');
+    return { output, run, item };
+  }
+  function snapshot(output) {
+    const { run, item } = original(output);
     return { prompt: item.finalPrompt, size: item.size, quality: run.quality, referenceAssetIds: item.referenceAssetIds,
       referenceHashes: item.referenceHashes, modelBindingId: run.modelBindingId, modelId: run.modelSnapshot?.modelId,
       modelName: run.modelSnapshot?.name, providerId: run.providerSnapshot?.id, providerName: run.providerSnapshot?.name,
-      baseUrl: run.providerSnapshot?.baseUrl, planVersionId: run.planVersionId, planVersion: run.planVersion,
-      materialBatchId: run.materialBatchId, runId: run.id };
+      baseUrl: run.providerSnapshot?.baseUrl, planVersionId: item.source?.planVersionId || run.planVersionId, planVersion: item.source?.planVersion || run.planVersion,
+      materialBatchId: run.materialBatchId, runId: run.id, ...(item.source ? { source: item.source } : {}) };
   }
   function outputView(output) {
     return output ? { ...output, snapshot: snapshot(output), missing: !output.assetId || !assetValid(output.assetId) } : null;
@@ -181,10 +185,10 @@ function createMaterialBatches({ store, changed, assetValid }) {
     const item = version?.items?.find(row => row.itemId === input.itemId);
     if (!item) fail('目标素材需要已有指令以核对尺寸与关联。');
     if (snapshot(source)?.size !== item.size) fail('来源与目标素材尺寸不兼容。');
-    save({ ...project, resultSelections: { ...project.resultSelections, [input.itemId]: { outputId: source.id, type: 'reuse', chosenAt: now() } } });
+    save({ ...project, resultSelections: { ...project.resultSelections, [input.itemId]: { outputId: source.id, type: 'reuse', chosenAt: now(), targetPlanVersionId: version.id, targetSize: item.size } } });
     changed(); return results(input);
   }
-  return { ensure, scoped, save, migrate, current, recordSuccess, results, handlers: {
+  return { ensure, scoped, save, migrate, current, original, snapshot, recordSuccess, results, handlers: {
     'project.batch.create': create, 'project.batch.select': select, 'batch.results': results, 'batch.output.choose': choose, 'project.material.reuse': reuse,
   } };
 }

@@ -297,8 +297,17 @@ function checkMaterialBatchRelations(maps) {
           if (origin.id !== batch.id || output.itemId !== itemId || batch.outputChoices[output.id] !== 'adopt') fail('备份素材批次当前输出关联无效。');
         } else {
           if (origin.outputChoices[output.id] !== 'adopt') fail('备份素材复用来源尚未采用。');
-          const targetExists = batch.materials.some(row => row.id === itemId) || [...maps.planVersions.values()].some(v => v.projectId === project.id && batchOf(v, project).id === batch.id && v.items.some(row => row.itemId === itemId));
-          if (!targetExists) fail('备份素材复用目标关联不存在。');
+          let generated = output; const seen = new Set();
+          while (generated.reusedFrom) {
+            if (seen.has(generated.id)) fail('备份素材复用来源循环。'); seen.add(generated.id);
+            generated = required('batchOutputs', generated.reusedFrom);
+          }
+          const originRun = required('batchRuns', generated.runId), originItem = originRun.items.find(row => row.itemId === generated.itemId);
+          // New choices carry the immutable acceptance version. For pre-field data,
+          // only a compatible target version that existed when chosen is evidence.
+          const targetVersions = selection.targetPlanVersionId ? [required('planVersions', selection.targetPlanVersionId)] : [...maps.planVersions.values()].filter(v => Date.parse(v.createdAt) <= Date.parse(selection.chosenAt));
+          const target = targetVersions.find(v => v.projectId === project.id && batchOf(v, project).id === batch.id && v.items.some(row => row.itemId === itemId && row.size === originItem?.size));
+          if (!target || selection.targetPlanVersionId && selection.targetSize !== originItem?.size || selection.targetSize !== undefined && selection.targetSize !== originItem?.size) fail('备份素材复用接受时的目标尺寸不兼容或关联无效。');
         }
       }
     }
@@ -319,7 +328,8 @@ function checkMaterialBatchRelations(maps) {
         const parent = required(parentTable, row[field]);
         const parentProject = parent.projectId || maps.conversations.get(parent.conversationId)?.projectId;
         if (parentProject !== projectId) fail('备份素材批次父记录项目关联无效。');
-        sameBatch(row, parent, project);
+        const originalRun = row.sourceMode === 'original' ? row : row.runId && maps.batchRuns.get(row.runId);
+        if (!(field === 'planVersionId' && originalRun?.sourceMode === 'original')) sameBatch(row, parent, project);
       }
     }
     for (const context of [row.snapshot?.planContext, row.snapshot?.projectContext]) if (context?.materialBatchId) sameBatch(row, context, project);
@@ -361,7 +371,38 @@ function checkBatchRelations(tables) {
     if (version.confirmedAt !== null && (typeof version.confirmedAt !== 'string' || !Number.isFinite(Date.parse(version.confirmedAt)))) fail('备份计划确认时间无效。');
     if (version.confirmedAt) { checkId(version.confirmedModelBindingId); if (version.questions.length || !Number.isInteger(version.expectedCount)) fail('备份已确认计划仍有待澄清项。'); }
   }
+  const sourceEdges = new Map();
+  function originalItem(run, item) {
+    if (!object(item.source)) fail('备份原快照重做缺少逐项来源。');
+    const source = item.source, output = required('batchOutputs', source.outputId), origin = required('batchRuns', source.runId);
+    const original = origin.items.find(row => row.itemId === source.itemId);
+    const current = required('batchOutputs', source.currentOutputId);
+    let generated = current; const seen = new Set();
+    while (generated.reusedFrom) {
+      if (seen.has(generated.id)) fail('备份原快照来源循环。'); seen.add(generated.id);
+      generated = required('batchOutputs', generated.reusedFrom);
+    }
+    const version = required('planVersions', source.planVersionId);
+    if (origin.id === run.id || generated.id !== output.id || output.reusedFrom || output.runId !== origin.id || output.itemId !== source.itemId ||
+        output.materialBatchId !== source.materialBatchId || output.projectId !== run.projectId || current.projectId !== run.projectId ||
+        output.generationStatus !== 'succeeded' || current.generationStatus !== 'succeeded' || !original ||
+        source.planVersionId !== (original.source?.planVersionId || origin.planVersionId) || source.planVersion !== version.version) fail('备份原快照逐项来源关联无效。');
+    const project = required('projects', run.projectId), batch = project.materialBatches?.find(row => row.id === run.materialBatchId);
+    if (!batch || !batch.materials.some(row => row.id === item.itemId) && ![...maps.planVersions.values()].some(v => v.projectId === project.id && v.materialBatchId === batch.id && v.items.some(row => row.itemId === item.itemId))) fail('备份原快照目标素材关联无效。');
+    const originBatch = project.materialBatches.find(row => row.id === current.materialBatchId);
+    if (originBatch?.outputChoices[current.id] !== 'adopt') fail('备份原快照来源从未采用。');
+    const configuration = value => [value.providerSnapshot.id, value.providerSnapshot.baseUrl, value.providerSnapshot.protocol,
+      value.providerSnapshot.credentialRevision || null, value.modelBindingId, value.modelSnapshot.modelId, value.quality];
+    if (JSON.stringify(configuration(run)) !== JSON.stringify(configuration(origin)) || JSON.stringify(item.referenceHashes) !== JSON.stringify(original.referenceHashes) || item.reusable) fail('备份原快照请求参数不一致。');
+    if (JSON.stringify(item.modelSnapshot) !== JSON.stringify(original.modelSnapshot || origin.modelSnapshot)) fail('备份原快照逐项模型能力不一致。');
+    const expectedKey = crypto.createHash('sha256').update(JSON.stringify([item.itemId, item.finalPrompt, run.providerSnapshot.id,
+      run.providerSnapshot.baseUrl, run.providerSnapshot.protocol, run.modelBindingId, run.modelSnapshot.modelId, item.size, run.quality || null, item.referenceHashes])).digest('hex');
+    if (item.executionKey !== expectedKey) fail('备份原快照执行校验无效。');
+    sourceEdges.set(run.id, [...(sourceEdges.get(run.id) || []), origin.id]);
+    return original;
+  }
   for (const run of maps.batchRuns.values()) {
+    if (run.sourceMode !== undefined && run.sourceMode !== 'original') fail('备份批次来源模式无效。');
     const project = required('projects', run.projectId), version = required('planVersions', run.planVersionId);
     checkId(run.requestId); checkId(run.modelBindingId);
     if (run.conversationId !== project.conversationId || version.projectId !== project.id || !version.confirmedAt || run.planVersion !== version.version || run.planChecksum !== version.contentChecksum) fail('备份批次版本或项目关联无效。');
@@ -372,7 +413,7 @@ function checkBatchRelations(tables) {
     const itemIds = new Set(), attempts = new Set(), requests = new Set();
     for (const item of run.items) {
       checkId(item.itemId); checkId(item.attemptId); checkId(item.requestId); optionalId(item.taskId); optionalId(item.outputId);
-      const source = version.items.find(row => row.itemId === item.itemId);
+      const source = run.sourceMode === 'original' ? originalItem(run, item) : version.items.find(row => row.itemId === item.itemId);
       if (!source || item.finalPrompt !== source.finalPrompt || item.size !== source.size || item.count !== 1 || JSON.stringify(item.referenceAssetIds) !== JSON.stringify(source.referenceAssetIds) || !status(item.status) || !validHash(item.executionKey) || !Array.isArray(item.referenceHashes) || item.referenceHashes.length !== item.referenceAssetIds.length || item.referenceHashes.some(hash => !validHash(hash))) fail('备份批次条目快照无效。');
       if (itemIds.has(item.itemId) || attempts.has(item.attemptId) || requests.has(item.requestId)) fail('备份批次条目或尝试标识重复。');
       itemIds.add(item.itemId); attempts.add(item.attemptId); requests.add(item.requestId);
@@ -380,6 +421,15 @@ function checkBatchRelations(tables) {
       if (item.taskId) required('tasks', item.taskId);
     }
   }
+  const checked = new Set(), visiting = new Set();
+  function checkSources(runId) {
+    if (visiting.has(runId)) fail('备份原快照来源循环。');
+    if (checked.has(runId)) return;
+    visiting.add(runId);
+    for (const sourceId of sourceEdges.get(runId) || []) checkSources(sourceId);
+    visiting.delete(runId); checked.add(runId);
+  }
+  for (const runId of sourceEdges.keys()) checkSources(runId);
   for (const output of maps.batchOutputs.values()) {
     const run = required('batchRuns', output.runId);
     checkId(output.itemId); checkId(output.attemptId); checkId(output.requestId); optionalId(output.taskId); optionalId(output.assetId);

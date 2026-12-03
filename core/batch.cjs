@@ -35,6 +35,10 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     return store.list('batchRuns').some(run => run.projectId === projectId && run.id !== exceptId && RUNNING.has(run.status)) ||
       store.list('tasks').some(task => (task.projectId === projectId || task.conversationId === conversationId) && (!exceptId || task.runId !== exceptId) && ACTIVE.has(task.status));
   }
+  function assertResolved(projectId, materialBatchId, itemIds) {
+    if (store.list('batchOutputs').some(output => output.projectId === projectId && output.materialBatchId === materialBatchId &&
+        itemIds.includes(output.itemId) && output.generationStatus === 'uncertain' && !output.resolution)) fail('所选素材有待核对请求，请先明确处理状态不明的结果。');
+  }
   function assetDigest(assetId) {
     const asset = get('assets', assetId);
     let bytes;
@@ -93,11 +97,90 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
         sourceTaskId: source?.taskId || null, sourceOutputId: source?.id || null, selectedByDefault: !current.valid,
         selected: input.itemIds ? input.itemIds.includes(item.itemId) || force.has(item.itemId) : !source || force.has(item.itemId) };
     });
+    assertResolved(project.id, project.materialBatchId, items.filter(item => item.selected && !item.reusable).map(item => item.itemId));
     if (input.outputDirectory) await authorize(input.outputDirectory, input.outputAuthorizationId);
     return { projectId: project.id, materialBatchId: project.materialBatchId, versionId: version.id, planVersion: version.version, modelBindingId: model.id,
       batchSize, mode, quality, items, reusableCount: items.filter(i => i.reusable).length,
       generationCount: items.filter(i => i.selected && !i.reusable).length, requestCount: items.filter(i => i.selected && !i.reusable).length,
       selectedCount: items.filter(i => i.selected).length };
+  }
+  function redoSelectionKey(projectId, materialBatchId, selections) {
+    if (!Array.isArray(selections) || !selections.length || selections.length > 200 || selections.some(row => !row || typeof row !== 'object')) fail('请选择 1 到 200 个当前图片。');
+    const pairs = selections.map(row => [checkId(row.itemId), checkId(row.currentOutputId)]).sort((a, b) => a[0].localeCompare(b[0]));
+    if (new Set(pairs.map(row => row[0])).size !== pairs.length) fail('不能重复选择同一素材。');
+    return hash(JSON.stringify([projectId, materialBatchId, pairs]));
+  }
+  function originalConfiguration(run) {
+    const model = get('models', run.modelBindingId), provider = get('providers', run.providerSnapshot.id);
+    if (!model.enabled || !provider.enabled || model.kind !== 'image' || model.providerId !== provider.id) fail('原图片的模型或供应商已停用、删除或归属改变。');
+    if ((provider.credentialRevision || null) !== (run.providerSnapshot.credentialRevision || null)) fail('供应商凭证已更换，不能沿用原请求快照。');
+    apiKeyFor(provider.id);
+    return hash(JSON.stringify([run.providerSnapshot.id, run.providerSnapshot.baseUrl, run.providerSnapshot.protocol,
+      run.providerSnapshot.credentialRevision || null, run.modelBindingId, run.modelSnapshot.modelId, run.quality]));
+  }
+  function prepareOriginal(input) {
+    const project = materials.scoped(input.projectId, input.materialBatchId);
+    if (project.archived) fail('请先恢复已归档项目。');
+    redoSelectionKey(project.id, project.materialBatchId, input.selections);
+    assertResolved(project.id, project.materialBatchId, input.selections.map(row => row.itemId));
+    if (busy(project.id)) fail('项目已有活动批次或请求，请先暂停并等待当前请求结束。');
+    const batchSize = input.batchSize ?? 4, mode = input.mode ?? 'batch';
+    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 200 || !['batch', 'continuous'].includes(mode)) fail('批次大小或运行模式无效。');
+    const groups = new Map();
+    const entries = input.selections.map(selected => {
+      const current = materials.current(project, selected.itemId);
+      if (!current.valid || current.output.id !== selected.currentOutputId) fail('当前采用图片已变化或文件缺失，请刷新后重新选择。');
+      const { output, run, item } = materials.original(current.output);
+      if (output.projectId !== project.id || output.generationStatus !== 'succeeded') fail('原图片不属于此项目或尚未成功。');
+      assetDigest(output.assetId);
+      const referenceHashes = item.referenceAssetIds.map(assetDigest);
+      if (JSON.stringify(referenceHashes) !== JSON.stringify(item.referenceHashes)) fail('参考图内容已变化，不能改变旧请求快照。');
+      const groupKey = originalConfiguration(run);
+      if (!groups.has(groupKey)) groups.set(groupKey, { key: groupKey,
+        provider: { id: run.providerSnapshot.id, name: run.providerSnapshot.name, baseUrl: run.providerSnapshot.baseUrl, protocol: run.providerSnapshot.protocol },
+        model: { id: run.modelBindingId, name: run.modelSnapshot.name, modelId: run.modelSnapshot.modelId }, quality: run.quality, itemIds: [] });
+      groups.get(groupKey).itemIds.push(selected.itemId);
+      const snapshot = materials.snapshot(output);
+      const source = { currentOutputId: current.output.id, outputId: output.id, runId: run.id, itemId: output.itemId,
+        materialBatchId: output.materialBatchId, planVersionId: snapshot.planVersionId, planVersion: snapshot.planVersion };
+      const target = { ...item, itemId: selected.itemId, source, modelSnapshot: item.modelSnapshot || run.modelSnapshot, reusable: false, selected: true,
+        executionKey: executionKey({ ...item, itemId: selected.itemId }, run.modelSnapshot, run.providerSnapshot, run.quality, referenceHashes) };
+      // An old run's attempt, reuse and resolution fields must not leak into a new request.
+      for (const field of ['resolution', 'sourceAssetId', 'sourceTaskId', 'sourceOutputId']) delete target[field];
+      return { target, run, view: { itemId: selected.itemId, name: item.name, currentOutputId: current.output.id, sourceOutputId: output.id, snapshot, groupKey } };
+    });
+    return { project, entries, batchSize, mode, preview: { projectId: project.id, materialBatchId: project.materialBatchId,
+      selectedCount: entries.length, newImageCount: entries.length, canStart: groups.size === 1, groups: [...groups.values()], items: entries.map(entry => entry.view) } };
+  }
+  async function startOriginal(input) {
+    checkId(input.requestId);
+    const project = materials.scoped(input.projectId, input.materialBatchId);
+    const selectionKey = redoSelectionKey(project.id, project.materialBatchId, input.selections);
+    const previous = store.list('batchRuns').find(run => run.requestId === input.requestId);
+    if (previous) {
+      if (previous.sourceMode !== 'original' || redoSelectionKey(previous.projectId, previous.materialBatchId, previous.items.map(item => ({ itemId: item.itemId, currentOutputId: item.source.currentOutputId }))) !== selectionKey) fail('请求标识已被其他选择使用。');
+      return view(previous.id);
+    }
+    const pending = starting.get(input.requestId);
+    if (pending) { if (pending.selectionKey !== selectionKey) fail('请求标识已被其他选择使用。'); return pending.work; }
+    const work = Promise.resolve().then(async () => {
+      if (!prepareOriginal(input).preview.canStart) fail('原图片来自不同供应商、模型或画质，请按分组分别选择。');
+      const directory = await authorize(input.outputDirectory, input.outputAuthorizationId);
+      // Directory selection yields to other actions. Recheck selections/configuration
+      // before persisting one run so an adopted image cannot change under confirmation.
+      const prepared = prepareOriginal({ ...input, materialBatchId: project.materialBatchId });
+      if (!prepared.preview.canStart) fail('原图片配置已变化，请按分组分别选择。');
+      const first = prepared.entries[0];
+      const run = { ...createRun({ ...input, outputDirectory: directory }, { projectId: project.id,
+        versionId: first.target.source.planVersionId, modelBindingId: first.run.modelBindingId, batchSize: prepared.batchSize,
+        mode: prepared.mode, quality: first.run.quality, items: prepared.entries.map(entry => entry.target) }, first.run),
+        materialBatchId: project.materialBatchId, sourceMode: 'original' };
+      delete run.redoneFrom;
+      store.put('batchRuns', run); authorizations.set(run.id, { directory: input.outputDirectory, authorizationId: input.outputAuthorizationId }); changed();
+      await serial(run.id, async () => { await initialDocuments(run); await pump(run.id); }); return view(run.id);
+    });
+    starting.set(input.requestId, { projectId: project.id, selectionKey, work });
+    try { return await work; } finally { starting.delete(input.requestId); }
   }
   function freshItem(item) {
     return { ...item, status: 'pending', attemptId: uid(), requestId: uid(), taskId: null, outputId: null };
@@ -108,7 +191,8 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     const provider = original?.providerSnapshot || get('providers', model.providerId);
     const createdAt = now();
     return { id: uid(), requestId: input.requestId, projectId: project.id, conversationId: project.conversationId, projectName: original?.projectName || project.name,
-      materialBatchId: version.materialBatchId, planVersionId: version.id, planVersion: version.version, planChecksum: version.contentChecksum,
+      materialBatchId: original?.materialBatchId || version.materialBatchId, planVersionId: version.id, planVersion: version.version, planChecksum: version.contentChecksum,
+      ...(original?.sourceMode === 'original' ? { sourceMode: 'original' } : {}),
       modelBindingId: model.id, modelSnapshot: model, providerSnapshot: provider,
       outputDirectory: input.outputDirectory || null, outputNeedsSelection: false,
       batchSize: preview.batchSize, mode: preview.mode, quality: preview.quality, status: 'running', pauseReason: null,
@@ -146,17 +230,22 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
   }
   async function documents(run) {
     const version = get('planVersions', run.planVersionId);
+    const executionVersion = run.sourceMode === 'original' ? { ...version, title: '原快照重做（逐项文档来源见清单）',
+      commonRequirements: '每项完整提示词独立冻结，文档版本号仅作为首项来源索引。', expectedCount: run.items.length,
+      questions: [], validationErrors: [], items: run.items } : version;
     const manifest = { runId: run.id, projectId: run.projectId, planVersionId: version.id, planVersion: version.version,
+      ...(run.sourceMode === 'original' ? { sourceMode: 'original', materialBatchId: run.materialBatchId, executionChecksum: planChecksum(executionVersion) } : {}),
       contentChecksum: run.planChecksum, model: { id: run.modelSnapshot.id, modelId: run.modelSnapshot.modelId },
       provider: { id: run.providerSnapshot.id, baseUrl: run.providerSnapshot.baseUrl }, status: run.status,
-      items: run.items.map(i => ({ itemId: i.itemId, attemptId: i.attemptId, requestId: i.requestId, executionKey: i.executionKey, status: i.status })),
+      items: run.items.map(i => ({ itemId: i.itemId, attemptId: i.attemptId, requestId: i.requestId, executionKey: i.executionKey, status: i.status,
+        ...(run.sourceMode === 'original' ? { source: i.source, finalPrompt: i.finalPrompt, size: i.size, quality: run.quality, referenceAssetIds: i.referenceAssetIds, referenceHashes: i.referenceHashes } : {}) })),
       outputs: outputs(run.id).map(o => ({ id: o.id, itemId: o.itemId, attemptId: o.attemptId, requestId: o.requestId, taskId: o.taskId,
         assetId: o.assetId, generationStatus: o.generationStatus, saveStatus: o.saveStatus, outputDirectory: o.outputDirectory, actualPath: o.actualPath,
         saveHistory: o.saveHistory || [],
         sha256: o.sha256 || null, reusedFrom: o.reusedFrom || null, resolution: o.resolution || null })) };
     await validateRunDirectory(run);
     return writeRunDocuments({ directory: run.outputDirectory, projectName: run.projectName, runId: run.id, version: run.planVersion,
-      markdown: planToMarkdown(version, { name: run.projectName }), manifest, safety });
+      markdown: planToMarkdown(executionVersion, { name: run.projectName }), manifest, safety });
   }
   async function initialDocuments(run) {
     try { await documents(run); }
@@ -237,6 +326,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
         run = get('batchRuns', runId); putRun({ ...run, completedSinceResume: run.completedSinceResume + 1 });
         await finish(runId); return pump(runId);
       }
+      assertResolved(run.projectId, run.materialBatchId, [item.itemId]);
       const hashes = item.referenceAssetIds.map(assetDigest);
       if (JSON.stringify(hashes) !== JSON.stringify(item.referenceHashes)) fail('参考图内容已变化，不能改变旧请求快照。');
       const output = newOutput(run, item);
@@ -244,7 +334,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
       const task = submit({ requestId: item.requestId, conversationId: run.conversationId, providerId: run.providerSnapshot.id,
         modelBindingId: run.modelBindingId, kind: 'image', prompt: item.finalPrompt, params: { n: 1, size: item.size, ...(run.quality ? { quality: run.quality } : {}) }, referenceAssetIds: item.referenceAssetIds },
       { purpose: 'batch', projectId: run.projectId, materialBatchId: run.materialBatchId, runId: run.id, itemId: item.itemId, attemptId: item.attemptId,
-        planVersionId: run.planVersionId, planVersion: run.planVersion, model: run.modelSnapshot, provider: run.providerSnapshot, referenceHashes: item.referenceHashes });
+        planVersionId: run.planVersionId, planVersion: run.planVersion, model: run.sourceMode === 'original' ? item.modelSnapshot : run.modelSnapshot, provider: run.providerSnapshot, referenceHashes: item.referenceHashes });
       store.put('batchOutputs', { ...output, generationStatus: 'queued', taskId: task.id });
       updateItem(runId, item.itemId, { taskId: task.id });
     } catch (error) {
@@ -362,11 +452,12 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     const previous = store.list('batchRuns').find(run => run.requestId === input.requestId);
     if (previous) { if (previous.redoneFrom !== old.id || previous.items[0]?.itemId !== input.itemId) fail('请求标识已被使用。'); return view(previous.id); }
     if (RUNNING.has(old.status) || busy(old.projectId)) fail('请先暂停并等待活动请求结束。');
+    assertResolved(old.projectId, old.materialBatchId, [input.itemId]);
     const capability = authorizations.get(old.id);
     const directory = input.outputDirectory || capability?.directory || old.outputDirectory;
     const authorizationId = input.outputAuthorizationId || capability?.authorizationId;
     await authorize(directory, authorizationId);
-    const run = createRun({ requestId: input.requestId, outputDirectory: directory }, { projectId: old.projectId, versionId: old.planVersionId,
+    const run = createRun({ requestId: input.requestId, outputDirectory: directory }, { projectId: old.projectId, versionId: old.sourceMode === 'original' ? item.source.planVersionId : old.planVersionId,
       modelBindingId: old.modelBindingId, batchSize: 1, mode: 'batch', quality: old.quality, items: [{ ...item, reusable: false, selected: true }] }, old);
     store.put('batchRuns', run); authorizations.set(run.id, { directory, authorizationId }); await serial(run.id, async () => { await initialDocuments(run); await pump(run.id); }); return view(run.id);
   }
@@ -411,6 +502,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     for (const runId of runIds) authorizations.delete(runId);
   }
   return { settle, wake, recover, assertProjectIdle, forgetRuns, handlers: {
+    'batch.redoSelected.prepare': async input => prepareOriginal(input).preview, 'batch.redoSelected.start': startOriginal,
     'batch.prepare': prepare, 'batch.start': start, 'batch.pause': async input => pause(input), 'batch.resume': resume, 'batch.cancel': cancel,
     'batch.skip': skip, 'batch.resolveUncertain': resolveUncertain, 'batch.redo': redo, 'batch.retrySave': retrySave,
     'batch.pickDirectory': pickDirectory, 'batch.get': input => view(input.runId),

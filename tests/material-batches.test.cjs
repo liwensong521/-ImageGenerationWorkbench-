@@ -216,6 +216,68 @@ test('candidate adoption validates output ownership, item identity and missing f
   assert.equal(results(x, input.projectId, first).items[0].currentOutputId, before.items[0].currentOutputId);
 });
 
+test('unresolved uncertain attempts block paid force and original redo across fresh request IDs until explicitly resolved', async t => {
+  let calls = 0;
+  const x = setup(t, { generate: async () => { calls++; if (calls === 2) throw Object.assign(new Error('controlled unknown outcome'), { uncertain: true, safe: true }); return { images: [{ bytes: PNG }] }; } });
+  const input = await x.ready(1);
+  const first = await x.invoke('batch.start', { ...input, requestId: 'uncertain-gate-first' }); await x.idle();
+  const current = results(x, input.projectId).items[0].currentOutputId;
+  const uncertain = await x.invoke('batch.start', { ...input, forceItemIds: ['item-1'], requestId: 'uncertain-gate-second' }); await x.idle();
+  await assert.rejects(x.invoke('batch.redo', { runId: uncertain.id, itemId: 'item-1', requestId: 'old-redo-blocked' }), /核对/);
+  await assert.rejects(x.invoke('batch.start', { ...input, forceItemIds: ['item-1'], requestId: 'force-must-be-blocked' }), /核对/);
+  await assert.rejects(x.invoke('batch.redo', { runId: first.id, itemId: 'item-1', requestId: 'older-run-must-be-blocked' }), /核对/);
+  await assert.rejects(x.invoke('batch.redoSelected.start', { ...input, selections: [{ itemId: 'item-1', currentOutputId: current }], requestId: 'selected-must-be-blocked' }), /核对/);
+  assert.equal(calls, 2); assert.equal(results(x, input.projectId).items[0].currentOutputId, current);
+  await x.invoke('batch.resolveUncertain', { runId: uncertain.id, itemId: 'item-1', action: 'retry' }); await x.idle();
+  assert.equal(calls, 3);
+  await x.invoke('batch.redoSelected.start', { ...input, selections: [{ itemId: 'item-1', currentOutputId: current }], requestId: 'resolved-selected' }); await x.idle();
+  assert.equal(calls, 4);
+});
+
+test('a new screenshot starts a new batch when V1 already contains source conversation requirements', async t => {
+  const x = setup(t), source = x.invoke('conversation.create', { title: 'source' });
+  x.send(source.id, { prompt: 'OLD_SOURCE_ONLY_SENTINEL' }); await x.idle();
+  const p = x.invoke('project.create', { sourceConversationId: source.id });
+  assert.equal(p.sourceSnapshot.length, 2);
+  x.invoke('model.save', { ...x.chat, vision: true }); const [asset] = await x.invoke('asset.import');
+  const task = chat(x, p.id, { attachmentAssetIds: [asset.id] }); await x.idle();
+  assert.equal(project(x, p.id).materialBatches.length, 2); assert.notEqual(task.materialBatchId, p.activeBatchId);
+  assert(!JSON.stringify(x.calls.at(-1).messages).includes('OLD_SOURCE_ONLY_SENTINEL'));
+  const same = x.invoke('project.batch.select', { projectId: p.id, batchId: p.activeBatchId });
+  const supplement = chat(x, same.id, { attachmentAssetIds: [asset.id], attachmentMode: 'current' }); await x.idle();
+  assert.equal(supplement.materialBatchId, same.activeBatchId);
+  assert(JSON.stringify(x.calls.at(-1).messages).includes('OLD_SOURCE_ONLY_SENTINEL'));
+});
+
+test('backup refuses forged incompatible reuse and preserves legitimate reuse after target size changes', async t => {
+  const x = setup(t), input = await x.ready(1);
+  await x.invoke('batch.start', { ...input, requestId: 'size-source' }); await x.idle();
+  const outputId = results(x, input.projectId).items[0].currentOutputId;
+  const second = create(x, input.projectId).activeBatchId;
+  x.invoke('project.update', { id: input.projectId, expectedCount: 1 });
+  x.invoke('model.save', { ...x.image, sizes: ['1024x1024', '1536x1024'] });
+  const bad = x.apply(input.projectId, candidate({ expectedCount: 1, items: [{ ...candidate().items[0], size: '1536x1024' }] }));
+  x.invoke('plan.confirm', { projectId: input.projectId, versionId: bad.id, modelBindingId: x.image.id });
+  assert.throws(() => x.invoke('project.material.reuse', { projectId: input.projectId, itemId: 'cover', sourceOutputId: outputId }), /尺寸/);
+  const destination = path.join(x.outputDirectory, 'forged-size'); await createBackup({ store: x.store(), destination });
+  tamperBackup(destination, tables => {
+    const p = tables.projects[0], batch = p.materialBatches.find(row => row.id === second);
+    batch.resultSelections.cover = { outputId, type: 'reuse', chosenAt: new Date().toISOString() };
+    p.resultSelections = batch.resultSelections;
+  });
+  const before = x.store().exportData();
+  await assert.rejects(restoreBackup({ store: x.store(), source: destination }), /尺寸|兼容|复用|关联/);
+  assert.deepEqual(x.store().exportData(), before);
+  const compatible = x.invoke('plan.update', { projectId: input.projectId, itemId: 'cover', changes: { size: '1024x1024' } });
+  x.invoke('project.material.reuse', { projectId: input.projectId, itemId: 'cover', sourceOutputId: outputId });
+  const pinned = results(x, input.projectId).items[0];
+  assert.equal(pinned.source.targetPlanVersionId, compatible.id); assert.equal(pinned.source.targetSize, '1024x1024');
+  x.invoke('plan.update', { projectId: input.projectId, itemId: 'cover', changes: { size: '1536x1024' } });
+  const valid = path.join(x.outputDirectory, 'edited-after-reuse'); await createBackup({ store: x.store(), destination: valid });
+  await restoreBackup({ store: x.store(), source: valid }); x.reopen();
+  assert.equal(results(x, input.projectId).items[0].currentOutputId, outputId);
+});
+
 const rows = [{ id: 'cover', name: '封面', group: '介绍', description: '花瓶', sourceAssetIds: [] }, { id: 'detail', name: '细节', group: '介绍', description: '瓶口', sourceAssetIds: [] }];
 
 test('legacy document revisions migrate to one durable material V1, not multiple batches', async t => {

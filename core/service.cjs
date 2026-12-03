@@ -438,6 +438,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     if (input.attachmentMode !== undefined && !['new', 'current'].includes(input.attachmentMode)) fail('截图附件模式无效。');
     const attachments = attachmentIds(input.attachmentAssetIds), documents = documentIds(input.documentIds);
     if (attachments.length && input.attachmentMode !== 'current' && (project.materials.length || project.draftVersionId ||
+        project.sourceSnapshot?.length || project.summary?.trim() || project.referenceAssetIds?.length ||
         store.list('messages').some(message => message.conversationId === project.conversationId && message.materialBatchId === project.materialBatchId))) {
       const created = materials.handlers['project.batch.create']({ projectId: project.id, requestId });
       project = getProject(project.id, created.activeBatchId);
