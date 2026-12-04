@@ -83,6 +83,83 @@ test('legacy nonempty material batches migrate once; empty batches stay without 
   assert.deepEqual(f.project().materialLists, []);
 });
 
+// A stale project draft must not overwrite the selected-row count or make its backup invalid.
+for (const scenario of [
+  { name: 'null draft count after a one-item AI list', requested: null, selectedIds: ['cover'], expected: 1 },
+  { name: 'external positive count after a one-item AI list', requested: 7, selectedIds: ['cover'], expected: 1 },
+  { name: 'positive draft count after deselecting every material', requested: 2, selectedIds: [], expected: null },
+]) test(`shared requirement/reference updates preserve the derived count: ${scenario.name}`, async t => {
+  const f = fixture(t), p = f.invoke('project.create');
+  assert.equal(p.expectedCount, null);
+  await f.reply(p.id, { reply: '一项清单', materials: rows(['封面']) });
+  let listed = f.get(p.id);
+  listed = f.invoke('project.materials.update', { projectId: p.id, revision: listed.materialsRevision, selectedIds: scenario.selectedIds });
+  const [asset] = await f.invoke('asset.import');
+  const updated = f.invoke('project.update', { id: p.id, summary: '更新共享需求', referenceAssetIds: [asset.id], expectedCount: scenario.requested });
+  assert.equal(updated.summary, '更新共享需求');
+  assert.deepEqual(updated.referenceAssetIds, [asset.id]);
+  assert.deepEqual(updated.materialLists, listed.materialLists);
+  const destination = path.join(f.outputDirectory, 'updated-count-backup');
+  await createBackup({ store: f.store(), destination });
+  const beforeRestore = f.store().exportData();
+  await restoreBackup({ store: f.store(), source: destination });
+  assert.deepEqual(f.store().exportData(), beforeRestore);
+  assert.equal(updated.expectedCount, scenario.expected);
+  assert.equal(f.get(p.id).expectedCount, scenario.expected);
+  assert.equal(f.get(p.id).materialBatches[0].expectedCount, scenario.expected);
+});
+
+// Migrating a previously valid legacy backup must not introduce a count/history mismatch.
+for (const scenario of [
+  { name: 'pre-batch materials with a null count', count: null, hasBatch: false },
+  { name: 'legacy batch materials with an outdated positive count', count: 2, hasBatch: true },
+]) test(`reading legacy data keeps backup/restore valid: ${scenario.name}`, async t => {
+  const f = fixture(t), p = f.project(), legacy = f.store().get('projects', p.id);
+  legacy.materials = rows(['旧封面']).map(row => ({ ...row, selected: true }));
+  legacy.materialsRevision = 4; legacy.expectedCount = scenario.count;
+  delete legacy.materialLists; delete legacy.activeMaterialListId;
+  if (scenario.hasBatch) {
+    const batch = legacy.materialBatches[0];
+    batch.materials = structuredClone(legacy.materials); batch.materialsRevision = 4; batch.expectedCount = scenario.count;
+    delete batch.materialLists; delete batch.activeMaterialListId;
+  } else {
+    delete legacy.materialBatches; delete legacy.activeBatchId;
+    delete legacy.resultSelections; delete legacy.outputChoices;
+  }
+  f.store().put('projects', legacy);
+  await createBackup({ store: f.store(), destination: path.join(f.outputDirectory, 'before-migration') });
+  const migrated = f.get(p.id);
+  assert.equal(migrated.materialLists.length, 1);
+  assert.equal(migrated.materialLists[0].number, 1);
+  assert.equal(migrated.materialLists[0].sourceTaskId, null);
+  assert.deepEqual(migrated.materialLists[0].materials, legacy.materials);
+  const destination = path.join(f.outputDirectory, 'after-migration');
+  await createBackup({ store: f.store(), destination });
+  const beforeRestore = f.store().exportData();
+  await restoreBackup({ store: f.store(), source: destination });
+  assert.deepEqual(f.store().exportData(), beforeRestore);
+  assert.equal(migrated.expectedCount, 1);
+  assert.equal(migrated.materialBatches[0].expectedCount, 1);
+  f.reopen();
+  assert.deepEqual(f.get(p.id).materialLists, migrated.materialLists);
+  assert.equal(f.get(p.id).expectedCount, 1);
+});
+
+test('a project without a material list retains its legal manual count through updates and backup/restore', async t => {
+  const f = fixture(t), p = f.invoke('project.create');
+  const manual = f.invoke('project.update', { id: p.id, expectedCount: 3, summary: '手动规划三张图' });
+  assert.equal(manual.expectedCount, 3);
+  assert.deepEqual(manual.materialLists, []);
+  const destination = path.join(f.outputDirectory, 'manual-count-backup');
+  await createBackup({ store: f.store(), destination });
+  const beforeRestore = f.store().exportData();
+  await restoreBackup({ store: f.store(), source: destination });
+  assert.deepEqual(f.store().exportData(), beforeRestore);
+  f.reopen();
+  assert.equal(f.get(p.id).expectedCount, 3);
+  assert.deepEqual(f.get(p.id).materialLists, []);
+});
+
 async function generateCover(f, p) {
   await f.reply(p.id, { reply: '清单文档', materials: rows(['封面', '细节']), plan: candidate() });
   const v = f.get(p.id).draftVersionId;

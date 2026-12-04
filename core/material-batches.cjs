@@ -30,9 +30,13 @@ function createMaterialBatches({ store, changed, assetValid }) {
     return project;
   }
   function withHistory(batch) {
-    if (Array.isArray(batch.materialLists) && (batch.materialLists.length || !batch.materials?.length)) return batch;
-    const entry = batch.materials?.length ? { id: crypto.randomUUID(), number: 1, materials: structuredClone(batch.materials), sourceTaskId: null, createdAt: now() } : null;
-    return { ...batch, materialLists: entry ? [entry] : [], activeMaterialListId: entry?.id || null };
+    let next = batch;
+    if (!Array.isArray(batch.materialLists) || !batch.materialLists.length && batch.materials?.length) {
+      const entry = batch.materials?.length ? { id: crypto.randomUUID(), number: 1, materials: structuredClone(batch.materials), sourceTaskId: null, createdAt: now() } : null;
+      next = { ...batch, materialLists: entry ? [entry] : [], activeMaterialListId: entry?.id || null };
+    }
+    // A list owns its count; projects without a list still support manual planning.
+    return next.materialLists.length ? { ...next, expectedCount: next.materials.filter(row => row.selected).length || null } : next;
   }
   function ensure(project) {
     if (Array.isArray(project.materialBatches) && project.materialBatches.length) {
