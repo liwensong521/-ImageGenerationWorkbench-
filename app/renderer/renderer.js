@@ -74,7 +74,7 @@ async function refresh() {
       if (epoch !== ui.dataEpoch) { ui.refreshPending = true; continue; }
       for (const key of ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets', 'documents', 'projects', 'planVersions', 'batchRuns', 'batchOutputs']) data[key] = Array.isArray(next[key]) ? [...next[key]] : [];
       data.settings = next.settings || {};
-      batchUI.reconcile();
+      batchUI.reconcile({ snapshot: true });
       // A state event may have started before task.submit returned. Keep each
       // accepted task until a snapshot actually contains it, even across failure.
       for (const [id, task] of ui.acceptedTasks) {

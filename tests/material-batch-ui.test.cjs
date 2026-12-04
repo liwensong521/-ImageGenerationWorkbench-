@@ -16,7 +16,7 @@ function fixture() {
     batchOutputs: [{ id: 'old', projectId: 'p', materialBatchId: 'b1', runId: 'r1', itemId: 'i1', assetId: 'a1', generationStatus: 'succeeded', saveStatus: 'saved' }, { id: 'candidate', projectId: 'p', materialBatchId: 'b1', runId: 'r1', itemId: 'i1', assetId: 'a2', generationStatus: 'succeeded', saveStatus: 'saved' }],
     messages: [{ conversationId: 'c', materialBatchId: 'b1', role: 'user', content: 'FIRST BATCH ONLY' }, { conversationId: 'c', materialBatchId: 'b2', role: 'user', content: 'SECOND BATCH ONLY' }], tasks: [], assets: [{ id: 'a1', url: 'asset://local/a1' }, { id: 'a2', url: 'asset://local/a2' }], documents: [], providers: [{ id: 'provider', enabled: true, name: '供应商' }], models: [{ id: 'vision', kind: 'chat', vision: true, enabled: true, providerId: 'provider', name: '视觉' }, { id: 'image', kind: 'image', sizes: ['1024x1024'], qualities: ['hd'], enabled: true, providerId: 'provider', name: '图片' }], settings: {} };
 }
-function harness(invoke, state = fixture(), confirm = async () => true) {
+function harness(invoke, state = fixture(), confirm = async () => true, refreshSnapshot = async () => {}) {
   const nodes = new Map();
   const $ = id => { if (!nodes.has(id)) nodes.set(id, { innerHTML: '', textContent: '', hidden: false, scrollTop: 0, open: false, showModal() { this.open = true; }, close() { this.open = false; }, querySelector: () => null, querySelectorAll: () => [], focus() {} }); return nodes.get(id); };
   const calls = [], notices = [], ui = { view: 'batch', acceptedTasks: new Map() }; let seq = 0;
@@ -31,7 +31,7 @@ function harness(invoke, state = fixture(), confirm = async () => true) {
     if (method === 'batch.prepare') return { materialBatchId: payload.materialBatchId, versionId: payload.versionId, items: state.planVersions.find(v => v.id === payload.versionId).items.map(i => ({ ...i, selectedByDefault: payload.materialBatchId === 'b2', reusable: payload.materialBatchId === 'b1', currentOutputId: payload.materialBatchId === 'b1' ? 'old' : null })) };
     throw Error('Unexpected IPC ' + method);
   };
-  const batch = context.createBatchUI({ $, data: state, ui, api, refresh: async () => { batch.reconcile(); batch.render(); }, showView: view => { ui.view = view; }, escapeHtml: esc, toast: text => notices.push(text), confirmAction: confirm, renderTask: () => '', safeAssetUrl: a => a?.missing ? '' : a?.url || '', formatTime: t => t || '' });
+  const batch = context.createBatchUI({ $, data: state, ui, api, refresh: async () => { await refreshSnapshot(state); batch.reconcile(); batch.render(); }, showView: view => { ui.view = view; }, escapeHtml: esc, toast: text => notices.push(text), confirmAction: confirm, renderTask: () => '', safeAssetUrl: a => a?.missing ? '' : a?.url || '', formatTime: t => t || '' });
   return { batch, $, calls, notices, state, action: (action, extra = {}) => batch.click({ batchAction: action, ...extra }), input: (key, value) => batch.input({ dataset: { batchField: key }, value }), check: (key, id, checked) => batch.input({ dataset: { [key]: id }, checked }), markup: () => $('batch-content').innerHTML };
 }
 
@@ -474,6 +474,69 @@ test('late history switch and deletion preserve the batch chosen while IPC was p
     assert.equal(h.batch.current().documents.get('v2').commonRequirements, 'OTHER EDIT', action);
     assert.notEqual(h.batch.state.versionId, 'v1', action);
   }
+});
+
+test('summary and reference saves omit the hidden count from a stale draft', async () => {
+  const state = fixture(), h = harness(async (method, payload) => {
+    if (method === 'asset.import') return [{ id: 'new-reference' }];
+    if (method === 'project.update') return { ...copy(state.projects[0]), ...payload };
+  }, state);
+  await h.batch.open('p'); assert.equal(h.batch.current().expectedCount, '');
+  state.projects[0].expectedCount = 1; state.projects[0].materialBatches[0].expectedCount = 1;
+  h.batch.reconcile(); h.batch.render();
+  h.input('summary', '只改共享需求'); await h.action('save-summary');
+  await h.action('import-reference');
+  const saves = h.calls.filter(c => c.method === 'project.update');
+  assert.equal(saves.length, 2);
+  for (const { payload } of saves) {
+    assert.equal(Object.hasOwn(payload, 'expectedCount'), false);
+    assert.equal(payload.materialBatchId, 'b1'); assert.equal(payload.summary, '只改共享需求');
+  }
+  assert.deepEqual(saves[1].payload.referenceAssetIds, ['new-reference']);
+});
+
+test('a rejected chat in another project cannot acknowledge a replacement batch before a stale refresh arrives', async () => {
+  const state = fixture(), p = state.projects[0];
+  p.materialBatches = [p.materialBatches[0]]; p.updatedAt = '2026-12-03T10:00:00.000Z';
+  const qBatch = { ...copy(p.materialBatches[0]), id: 'q1', draftVersionId: null, confirmedVersionId: null, resultSelections: {}, outputChoices: {} };
+  const q = { ...copy(p), ...qBatch, id: 'q', name: 'OTHER PROJECT', conversationId: 'qc', activeBatchId: 'q1', materialBatches: [qBatch] };
+  state.projects.push(q);
+  // Capture state.get before deletion, then deliver it only after the local Q submission.
+  const oldSnapshot = copy(state);
+  let deliverSnapshot, reachedRefresh;
+  const delayedSnapshot = new Promise(resolve => { deliverSnapshot = resolve; });
+  const refreshing = new Promise(resolve => { reachedRefresh = resolve; });
+  const replacement = { ...copy(p.materialBatches[0]), id: 'b3', number: 3, name: '补建批次', draftVersionId: null, confirmedVersionId: null, materials: [], materialsRevision: 0, resultSelections: {}, outputChoices: {} };
+  const deleted = { ...copy(p), ...replacement, id: 'p', name: p.name, activeBatchId: 'b3', updatedAt: '2026-12-03T10:01:00.000Z', materialBatches: [{ ...copy(p.materialBatches[0]), deletedAt: '2026-12-03T10:01:00.000Z' }, replacement] };
+  const h = harness(async method => {
+    if (method === 'project.batch.delete') return copy(deleted);
+    if (method === 'project.chat') throw Object.assign(new Error('isolated rejection'), { code: 'PROJECT_CONTEXT_LIMIT' });
+  }, state, async () => true, async target => {
+    reachedRefresh();
+    const snapshot = await delayedSnapshot;
+    // Match renderer.refresh: replace the arrays, rather than merging into remembered rows.
+    for (const key of Object.keys(snapshot)) target[key] = copy(snapshot[key]);
+  });
+  await h.batch.open('p'); const deleting = h.action('delete-batch'); await refreshing;
+  await h.batch.open('q'); const qDraft = h.batch.current();
+  h.input('chatPrompt', 'Q UNSENT'); h.check('batchSelect', 'i1', false);
+  await h.action('send');
+  assert.equal(h.calls.filter(c => c.method === 'project.chat').length, 1);
+  deliverSnapshot(oldSnapshot); await deleting;
+  const recovered = state.projects.find(row => row.id === 'p');
+  assert.deepEqual(recovered.materialBatches.filter(b => !b.deletedAt).map(b => b.id), ['b3']);
+  assert.equal(recovered.activeBatchId, 'b3');
+  assert.equal(h.batch.state.projectId, 'q'); assert.equal(h.batch.state.batchId, 'q1');
+  assert.equal(h.batch.current(), qDraft); assert.equal(qDraft.chatPrompt, 'Q UNSENT');
+  assert.equal(qDraft.selected.has('i1'), false); assert.equal(qDraft.selectionChoices.get('i1'), false);
+  assert.deepEqual(state.projects.find(row => row.id === 'q').materialBatches.map(b => b.id), ['q1']);
+  await assert.doesNotReject(h.batch.open('p'));
+  assert.equal(h.batch.state.batchId, 'b3'); assert.ok(h.batch.current());
+  assert.doesNotMatch(h.$('material-batch-tabs').innerHTML, /data-batch-id="b1"/);
+  await h.batch.open('q'); assert.equal(h.batch.current(), qDraft); assert.equal(qDraft.chatPrompt, 'Q UNSENT');
+  // The existing no-argument snapshot API must still retire an acknowledged row.
+  state.projects = copy(state.projects); h.batch.reconcile();
+  assert.equal(h.batch.state.pending.has('projects:p'), false);
 });
 
 test('deleted batches cannot reappear as reuse sources or source-update prompts', async () => {

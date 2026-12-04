@@ -104,13 +104,14 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     }
     if (removedVersions.has(state.versionId)) state.versionId = null;
   }
-  function reconcile() {
+  function reconcile({ snapshot = true } = {}) {
     purgeDeleted(); pruneHistory();
     for (const [key, { table, row }] of state.pending) {
       const found = (data[table] || []).find(r => r.id === row.id);
       if (!found) data[table].push(row);
       else if (row.updatedAt && (!found.updatedAt || found.updatedAt < row.updatedAt)) data[table] = data[table].map(r => r.id === row.id ? row : r);
-      else state.pending.delete(key);
+      // Local reconciliation sees remembered rows too; only a fresh snapshot can acknowledge them.
+      else if (snapshot) state.pending.delete(key);
     }
     pruneHistory();
     for (const d of state.drafts.values()) {
@@ -164,7 +165,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     current(); showView('batch'); render();
   }
   async function saveSummary(p = project(), d = current()) {
-    const updated = await api('project.update', { id: p.id, ...scope(p), summary: d.summary, expectedCount: d.expectedCount === '' ? null : Number(d.expectedCount), referenceAssetIds: d.references });
+    const updated = await api('project.update', { id: p.id, ...scope(p), summary: d.summary, referenceAssetIds: d.references });
     remember('projects', updated); d.summaryDirty = false;
   }
   function planFingerprint(payload) {
@@ -176,7 +177,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
   }
   async function submit(method, payload, key, table, newIntent = false) {
     const d = current();
-    reconcile();
+    reconcile({ snapshot: false });
     const fingerprint = key === 'plan' ? planFingerprint(payload) : JSON.stringify(payload);
     let request = d.requests.get(key);
     if (request?.accepted && !request.finished) { notice('请求已受理，可能产生费用，请勿重复发送；请刷新任务记录。'); return null; }

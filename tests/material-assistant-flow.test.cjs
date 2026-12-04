@@ -85,6 +85,32 @@ test('real material assistant persists screenshot direct plan, mixed edits, expl
   assert.match(imageTask.snapshot.prompt, /紫色晶石/); assert.doesNotMatch(imageTask.snapshot.prompt, /后来改成红色/);
 });
 
+for (const action of ['save-summary', 'import-reference']) test(`real history count survives ${action} from a draft opened before the material reply and remains backupable`, async t => {
+  const { createBackup, restoreBackup } = require('../core/backup.cjs');
+  let chatCalls = 0;
+  const f = setup(t, { chat: async () => {
+    chatCalls++;
+    return { text: JSON.stringify({ reply: '已列出晶石', materials: [{ id: 'gem', name: '晶石', description: '透明独立素材', group: '图标', selected: true }] }) };
+  }, generate: async () => { throw Error('This flow must never generate images'); } });
+  const p = f.invoke('project.create', {}), h = renderer(f); await h.batch.open(p.id);
+  assert.equal(h.batch.current().expectedCount, '');
+  h.input('chatPrompt', '列出一个晶石'); await h.action('send'); await f.idle(); await h.refresh();
+  const before = f.invoke('state.get').projects.find(row => row.id === p.id);
+  assert.equal(before.expectedCount, 1); assert.equal(before.materials.filter(m => m.selected !== false).length, 1);
+  if (action === 'save-summary') h.input('summary', '共享需求改为透明背景');
+  await h.action(action);
+  const destination = path.join(f.outputDirectory, action + '-history-backup');
+  await createBackup({ store: f.store(), destination });
+  await restoreBackup({ store: f.store(), source: destination });
+  f.reopen();
+  const after = f.invoke('state.get').projects.find(row => row.id === p.id);
+  assert.equal(after.expectedCount, 1); assert.equal(after.materialBatches[0].expectedCount, 1);
+  assert.equal(after.materialsRevision, before.materialsRevision); assert.equal(after.activeMaterialListId, before.activeMaterialListId);
+  assert.deepEqual(after.materials, before.materials); assert.equal(chatCalls, 1);
+  if (action === 'save-summary') assert.equal(after.summary, '共享需求改为透明背景');
+  else assert.equal(after.referenceAssetIds.length, 1);
+});
+
 test('history UI uses real service for two replies, old list, local document, deletion and restart', async t => {
   let chatCalls = 0;
   const f = setup(t, { chat: async () => {
