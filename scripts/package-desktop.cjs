@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { packageLayout } = require('./package-layout.cjs');
 
 const root = path.resolve(__dirname, '..');
 
@@ -40,14 +41,14 @@ if (args.length > 1 || (args.length && !/^--name=[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$
   throw new Error('用法：npm run package -- --name=ImagineWorkbench-win32-x64-批次标识（标识仅用英文字母、数字、下划线或连字符）。');
 }
 const releaseName = args.length ? args[0].slice('--name='.length) : 'ImagineWorkbench-win32-x64';
-const target = path.join(root, 'ImagineWorkbench-builds', releaseName);
+const { target, stagingParent } = packageLayout(root, releaseName);
 if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('当前便携版打包脚本仅支持 Windows x64。');
 if (fs.existsSync(target)) throw new Error(`发布目录已存在，请先归档或移走 ${target} 后重新打包。`);
 
-// A workspace can carry Low integrity and restricted inherited permissions.
-// Create files beside the workspace, then move on the same volume so the
-// published runtime keeps ordinary Windows permissions without changing ACLs.
-const staging = fs.mkdtempSync(path.join(path.dirname(root), '.imagine-package-'));
+// Stage outside the entire main repository, including when source is a linked
+// worktree. A same-volume move preserves ordinary inherited permissions without
+// changing ACLs or weakening Electron's sandbox.
+const staging = fs.mkdtempSync(path.join(stagingParent, '.imagine-package-'));
 try {
   fs.cpSync(path.join(root, 'node_modules', 'electron', 'dist'), staging, { recursive: true });
   fs.renameSync(path.join(staging, 'electron.exe'), path.join(staging, 'ImagineWorkbench.exe'));
