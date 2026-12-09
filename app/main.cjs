@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, protocol, dialog, shell, safeStorage, nativeImage, session } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, dialog, shell, safeStorage, nativeImage, session, Menu, Tray } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -9,6 +9,7 @@ const { createService } = require('../core/service.cjs');
 const { createBackup, restoreBackup } = require('../core/backup.cjs');
 const { createNativeOutput } = require('./native-output.cjs');
 const { createDocumentImporter } = require('./native-documents.cjs');
+const { createWindowLifecycle } = require('./window-lifecycle.cjs');
 const { exportAssets } = require('../core/export.cjs');
 const { randomUUID } = require('node:crypto');
 const outputDirectory = (parent, prefix) => path.join(parent, `${prefix}-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`);
@@ -27,6 +28,19 @@ let window;
 let store;
 let service;
 let closing = false;
+const lifecycle = createWindowLifecycle({
+  app, Menu, Tray, nativeImage, smoke,
+  getWindow: () => window,
+  isMaintaining: () => Boolean(service?.isMaintaining?.()),
+  onQuit: () => {
+    closing = true;
+    service?.close?.();
+    try { store?.close(); } catch { /* Already closed. */ }
+  },
+  onTrayError: () => {
+    dialog.showErrorBox('无法隐藏到系统托盘', '托盘创建失败，窗口已保持打开。请稍后重试。');
+  },
+});
 
 function resolveAsset(assetId) {
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(assetId)) throw safeError('素材 ID 无效。');
@@ -167,7 +181,7 @@ async function start() {
       ...(error.safe === true && error.code === 'PROJECT_CONTEXT_LIMIT' ? { code: error.code } : {}) }; }
   });
   window = new BrowserWindow({ width: 1360, height: 900, minWidth: 900, minHeight: 680, show: !smoke, backgroundColor: '#f7f9fd', autoHideMenuBar: true, title: '绘境 · 个人 AI 创作工作台', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, offscreen: smoke, backgroundThrottling: !smoke } });
-  window.on('close', event => { if (service?.isMaintaining()) event.preventDefault(); });
+  lifecycle.attachWindow(window);
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
   window.webContents.on('will-attach-webview', event => event.preventDefault());
@@ -190,16 +204,8 @@ async function start() {
   }
 }
 
-app.on('window-all-closed', () => app.quit());
-app.on('before-quit', event => {
-  if (service?.isMaintaining()) { event.preventDefault(); return; }
-  closing = true;
-  service?.close?.();
-  try { store?.close(); } catch { /* Already closed. */ }
-});
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', () => { if (window) { if (window.isMinimized()) window.restore(); window.focus(); } });
   app.whenReady().then(start).catch(error => {
     if (smoke) {
       console.error('Desktop smoke failed:', error.name, error.code || '', String(error.message).replace(/(?:Bearer\s+|sk-)[^\s]+/g, '[redacted]'));
