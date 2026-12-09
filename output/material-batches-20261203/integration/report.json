@@ -1,0 +1,90 @@
+{
+  "passed": true,
+  "checkCount": 19,
+  "checks": [
+    "renderer has isolated preload and no startup error",
+    "first screenshot populates V1 and its own instruction document",
+    "first generation adopts outputs and existing images default to unselected",
+    "second screenshot creates V2; explicitly reused result is pinned and unselected",
+    "edited single-item redo is idempotent and remains a candidate until adopted",
+    "material inventory lives in the independent side workspace, outside chat",
+    "instruction document is displayed in the side workspace",
+    "image grid shows current batch results without preselecting existing images",
+    "comparison shows both image assets and the candidate prompt snapshot",
+    "adopting V1 through the comparison dialog preserves V2 fixed reuse and original history",
+    "export entire batch writes both current adopted image files and manifest",
+    "multi-item original redo confirms cost and uses each original model and prompt despite changed current settings",
+    "keep-original comparison resolves candidates without changing adopted outputs",
+    "history allows adopting a kept candidate and restoring the prior image without a model request",
+    "edit-selected saves a new instruction revision and generates only that item with explicitly chosen current model",
+    "batch tab scopes the grid and exposes pinned-source update without applying it",
+    "new V2 material is selected initially while the pinned reused image remains unselected",
+    "minimum desktop width has no horizontal page overflow",
+    "fresh service/store and renderer preserve batch selection, adopted image and fixed reuse without a model call"
+  ],
+  "requests": [
+    {
+      "kind": "chat",
+      "modelId": "verify-chat"
+    },
+    {
+      "kind": "image",
+      "modelId": "verify-image",
+      "prompt": "暖白宣纸、淡金描边、浅青玉色，透明背景，游戏界面素材。\n\n圆形头像框，浅金细线，四周完整留白。",
+      "params": {
+        "size": "1024x1024",
+        "n": 1
+      }
+    },
+    {
+      "kind": "image",
+      "modelId": "verify-image",
+      "prompt": "暖白宣纸、淡金描边、浅青玉色，透明背景，游戏界面素材。\n\n角色信息底板，浅金细线，四周完整留白。",
+      "params": {
+        "size": "1024x1024",
+        "n": 1
+      }
+    },
+    {
+      "kind": "chat",
+      "modelId": "verify-chat"
+    },
+    {
+      "kind": "image",
+      "modelId": "verify-image",
+      "prompt": "浅金极细描边的圆形头像框，中央浅青玉石，边缘完整，透明背景。",
+      "params": {
+        "size": "1024x1024",
+        "n": 1
+      }
+    },
+    {
+      "kind": "image",
+      "modelId": "verify-image",
+      "prompt": "浅金极细描边的圆形头像框，中央浅青玉石，边缘完整，透明背景。",
+      "params": {
+        "size": "1024x1024",
+        "n": 1
+      }
+    },
+    {
+      "kind": "image",
+      "modelId": "verify-image",
+      "prompt": "暖白宣纸、淡金描边、浅青玉色，透明背景，游戏界面素材。\n\n角色信息底板，浅金细线，四周完整留白。",
+      "params": {
+        "size": "1024x1024",
+        "n": 1
+      }
+    },
+    {
+      "kind": "image",
+      "modelId": "verify-alternate",
+      "prompt": "仅调整此头像框：银白细线、浅青中心，透明背景。",
+      "params": {
+        "size": "1024x1024",
+        "n": 1
+      }
+    }
+  ],
+  "errors": []
+}
