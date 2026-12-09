@@ -21,3 +21,6 @@ acl-recovery/
 .claude/
 .codebuddy/
 .codex/
+.baseline/
+output/Unity6Launcher/
+/_*.json
