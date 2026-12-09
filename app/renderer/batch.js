@@ -3,33 +3,49 @@
 // Plain-JS feature boundary: IPC and shared presentation helpers are injected.
 // Drafts, picker capabilities and uncertain submission IDs stay in session memory.
 function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toast, confirmAction, renderTask, safeAssetUrl, formatTime }) {
-  const state = { projectId: null, batchId: null, switching: false, tab: 'plan', versionId: null, archived: false, drafts: new Map(), createIds: new Map(), pending: new Map(), deleted: new Map(), notice: '' };
+  const state = { projectId: null, batchId: null, switching: false, tab: 'plan', versionId: null, archived: false, drafts: new Map(), conversations: new Map(), createIds: new Map(), pending: new Map(), deleted: new Map(), notice: '' };
   let renderedProjectId = null;
   const projects = () => data.projects || [];
   const rootProject = () => projects().find(p => p.id === state.projectId);
+  const liveLists = () => (rootProject()?.materialBatches || []).filter(b => !b.deleted);
+  const documentFields = ['draftVersionId', 'confirmedVersionId', 'generationVersionId'];
+  const independent = () => Boolean(rootProject()?.functionBatches?.length);
   const project = () => {
     const p = rootProject(); if (!p?.materialBatches?.length) return p;
-    const b = p.materialBatches.find(b => b.id === state.batchId) || p.materialBatches.find(b => b.id === p.activeBatchId) || p.materialBatches[0];
-    return { ...p, ...b, id: p.id, name: p.name, materialBatchId: b.id, batchName: b.name };
+    const b = liveLists().find(b => b.id === state.batchId) || liveLists().find(b => b.id === p.activeBatchId) || liveLists()[0];
+    if (!b) return p;
+    const owner = p.functionBatches?.find(f => f.id === b.functionBatchId);
+    const docs = owner ? Object.fromEntries(documentFields.map(key => [key, owner[key] ?? null])) : {};
+    return { ...p, ...b, ...docs, id: p.id, name: p.name, materialBatchId: b.id, batchName: b.name };
   };
+  const functionId = (p = project()) => p?.functionBatchId || p?.materialBatchId;
+  const sameFunction = row => {
+    if (!rootProject()?.functionBatches?.length) return sameBatch(row);
+    const owner = row.functionBatchId || rootProject().materialBatches.find(b => b.id === row.materialBatchId)?.functionBatchId;
+    return owner === functionId();
+  };
+  const functionLists = () => liveLists().filter(b => !rootProject()?.functionBatches?.length || b.functionBatchId === functionId());
   const scope = (p = project()) => p?.materialBatchId ? { materialBatchId: p.materialBatchId } : {};
   const draftKey = () => project()?.materialBatchId ? state.projectId + ':' + project().materialBatchId : state.projectId;
   const sameBatch = row => !project()?.materialBatches?.length || (row.materialBatchId || rootProject().materialBatches[0].id) === project().materialBatchId;
   function patchProject(p, patch) {
     const root = projects().find(row => row.id === p.id); if (!root) return;
     const b = root.materialBatches?.find(b => b.id === p.materialBatchId);
-    if (b) Object.assign(b, patch);
+    const owner = root.functionBatches?.find(f => f.id === p.functionBatchId);
+    if (owner) for (const key of documentFields) if (key in patch) owner[key] = patch[key];
+    if (b) Object.assign(b, Object.fromEntries(Object.entries(patch).filter(([key]) => !owner || !documentFields.includes(key))));
     if (!b || root.activeBatchId === b.id) Object.assign(root, patch);
     Object.assign(p, patch);
   }
-  const versions = () => (data.planVersions || []).filter(v => v.projectId === state.projectId && sameBatch(v)).sort((a, b) => b.version - a.version);
-  const runs = () => (data.batchRuns || []).filter(r => r.projectId === state.projectId && sameBatch(r)).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  const versions = () => (data.planVersions || []).filter(v => v.projectId === state.projectId && sameFunction(v) && !v.deletedAt).sort((a, b) => b.version - a.version);
+  const runs = () => (data.batchRuns || []).filter(r => r.projectId === state.projectId && sameFunction(r)).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   const models = kind => data.models.filter(m => m.kind === kind && m.enabled && data.providers.some(p => p.id === m.providerId && p.enabled));
   const version = () => versions().find(v => v.id === state.versionId) || versions().find(v => v.id === project()?.draftVersionId) || versions()[0];
   const active = task => ['queued', 'running'].includes(task.status);
   const locked = () => runs().some(r => ['running', 'pausing'].includes(r.status));
-  const taskBusy = () => data.tasks.some(t => t.conversationId === project()?.conversationId && sameBatch(t) && active(t) && t.purpose !== 'batch');
+  const taskBusy = () => data.tasks.some(t => t.conversationId === project()?.conversationId && sameFunction(t) && active(t) && t.purpose !== 'batch');
   const projectActive = p => data.tasks.some(t => (t.projectId === p.id || t.conversationId === p.conversationId) && active(t)) || (data.batchRuns || []).some(r => r.projectId === p.id && ['running', 'pausing'].includes(r.status));
+  const functionActive = () => data.tasks.some(t => (t.projectId === state.projectId || t.conversationId === project()?.conversationId) && sameFunction(t) && active(t)) || (data.batchRuns || []).some(r => r.projectId === state.projectId && sameFunction(r) && ['running', 'pausing'].includes(r.status));
   const maintenance = () => Boolean(ui.dataOperation || data.settings.maintenance);
   const clone = value => JSON.parse(JSON.stringify(value));
   const button = (action, label, disabled = false, extra = '', primary = false) => `<button type="button" class="button ${primary ? 'primary' : 'small'}" data-batch-action="${action}" ${extra} ${disabled ? 'disabled' : ''}>${label}</button>`;
@@ -40,18 +56,43 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
   function current() {
     const p = project(); if (!p) return null;
     if (!state.drafts.has(draftKey())) {
-      const confirmed = versions().find(v => v.id === p.confirmedVersionId);
-      state.drafts.set(draftKey(), { summary: p.summary || '', expectedCount: p.expectedCount ?? '', references: [...(p.referenceAssetIds || [])], chatPrompt: '', attachmentMode: 'new', selectionChoices: new Map(), materialSearch: '', materialGroup: '', materialOnlySelected: false, mobileResults: false, attachments: [], documentIds: [], chatModel: models('chat').find(m => m.vision)?.id || models('chat')[0]?.id || '', sidebarOpen: true, sidebar: p.draftVersionId || p.confirmedVersionId ? 'document' : 'materials', seenVersionId: p.draftVersionId || p.confirmedVersionId || null, seenMaterialsRevision: p.materialsRevision || 0, materialSelected: new Set((p.materials || []).filter(m => m.selected !== false).map(m => m.id)), materialsDirty: false, imageModel: confirmed?.confirmedModelBindingId || '', runVersionId: confirmed?.id || '', quality: '', batchSize: 4, mode: 'batch', directory: '', authorizationId: '', documents: new Map(), requests: new Map(), runGrants: new Map(), selected: new Set(), force: new Set(), links: {}, prepared: null, runId: null, busy: false, notice: '', summaryDirty: false, candidateText: null });
+      const confirmed = versions().find(v => v.id === (independent() ? p.generationVersionId : p.confirmedVersionId));
+      state.drafts.set(draftKey(), { summary: p.summary || '', expectedCount: p.expectedCount ?? '', references: [...(p.referenceAssetIds || [])], chatPrompt: '', attachmentMode: 'new', selectionChoices: new Map(), materialSearch: '', materialGroup: '', materialOnlySelected: false, mobileResults: false, attachments: [], documentIds: [], chatModel: models('chat').find(m => m.vision)?.id || models('chat')[0]?.id || '', sidebarOpen: true, sidebar: p.draftVersionId || p.confirmedVersionId ? 'document' : 'materials', seenVersionId: p.draftVersionId || p.confirmedVersionId || null, seenMaterialsRevision: p.materialsRevision || 0, materialSelected: new Set((p.materials || []).filter(m => m.selected !== false).map(m => m.id)), materialsDirty: false, imageModel: confirmed?.confirmedModelBindingId || '', runVersionId: confirmed?.id || '', resultVersionId: confirmed?.id || '', resultVersionStates: new Map(), resultViewEpoch: 0, quality: '', batchSize: 4, mode: 'batch', directory: '', authorizationId: '', documentModel: confirmed?.confirmedModelBindingId || '', versionId: p.draftVersionId || p.confirmedVersionId || null, documents: new Map(), requests: new Map(), runGrants: new Map(), selected: new Set(), force: new Set(), links: {}, prepared: null, runId: null, busy: false, notice: '', summaryDirty: false, candidateText: null });
     }
-    return state.drafts.get(draftKey());
+    const draft = state.drafts.get(draftKey());
+    if (p.functionBatchId && !draft.sharedConversation) {
+      const key = p.id + ':' + p.functionBatchId;
+      // Material selection stays with the list; documents and execution belong to its function.
+      const fields = ['chatPrompt', 'attachmentMode', 'attachments', 'documentIds', 'chatModel', 'messageScroll', 'busy', 'chatRequest', 'retry', 'retryDrafts', 'requests', 'versionId', 'documents', 'documentModel', 'seenVersionId', 'sidebar', 'sidebarOpen', 'sidebarWide', 'mobileResults', 'tab', 'runVersionId', 'resultVersionId', 'resultVersionStates', 'resultViewEpoch', 'imageModel', 'quality', 'batchSize', 'mode', 'directory', 'authorizationId', 'runGrants', 'runId', 'prepared', 'selectionChoices', 'selected', 'force', 'links', 'runPanel', 'runPanelOpen', 'resultSearch', 'resultFilter', 'detailId', 'compareId', 'reuseOutputId', 'refineItemId', 'refinements', 'refinementFollow', 'edit', 'originalGroups', 'historyOpen'];
+      if (!state.conversations.has(key)) state.conversations.set(key, Object.fromEntries(fields.map(field => [field, draft[field]])));
+      const conversation = state.conversations.get(key);
+      for (const field of fields) Object.defineProperty(draft, field, { enumerable: true, configurable: true, get: () => conversation[field], set: value => { conversation[field] = value; } });
+      draft.sharedConversation = key;
+    }
+    draft.followResultVersion = id => switchResultVersion(draft, id, true);
+    return draft;
+  }
+  function switchResultVersion(d, id, preserveEdit = false) {
+    if (d.resultVersionId === id) return;
+    d.resultVersionStates ||= new Map();
+    if (d.resultVersionId) d.resultVersionStates.set(d.resultVersionId, { selected: d.selected, selectionChoices: d.selectionChoices });
+    const saved = d.resultVersionStates.get(id);
+    d.resultVersionId = id; d.resultViewEpoch = (d.resultViewEpoch || 0) + 1;
+    d.selected = saved?.selected || new Set(); d.selectionChoices = saved?.selectionChoices || new Map();
+    d.prepared = null; d.force.clear(); d.detailId = ''; d.compareId = ''; d.reuseOutputId = ''; d.refineItemId = ''; if (!preserveEdit) d.edit = null; d.originalGroups = null; d.runPanel = 'settings';
+    if ($('batch-compare-dialog').open) $('batch-compare-dialog').close();
   }
   const selectedRun = () => runs().find(r => r.id === current()?.runId) || runs()[0];
   const runGrant = (run, d = current()) => d?.runGrants.get(run?.id);
   const runGrantPayload = (run, d = current()) => { const grant = runGrant(run, d); return grant ? { outputDirectory: grant.directory, outputAuthorizationId: grant.authorizationId } : {}; };
+  const documentRevision = v => JSON.stringify([v.contentChecksum || '', v.updatedAt || '', v.commonRequirements, v.items]);
   const documentDraft = () => {
     const d = current(), v = version(); if (!d || !v) return null;
-    if (!d.documents.has(v.id)) d.documents.set(v.id, { commonRequirements: v.commonRequirements, items: clone(v.items), dirty: false });
-    return d.documents.get(v.id);
+    const revision = documentRevision(v), cached = d.documents.get(v.id);
+    if (!cached || (!cached.dirty && cached.sourceRevision !== revision)) d.documents.set(v.id, { commonRequirements: v.commonRequirements, items: clone(v.items), dirty: false, sourceRevision: revision });
+    const draft = d.documents.get(v.id);
+    draft.serverChanged = draft.sourceRevision !== revision;
+    return draft;
   };
   function remember(table, row) {
     if (!row?.id) return;
@@ -77,8 +118,11 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
       else if (row.updatedAt && (!found.updatedAt || found.updatedAt < row.updatedAt)) data[table] = data[table].map(r => r.id === row.id ? row : r);
       else state.pending.delete(key);
     }
+    const active = current(), processed = new Set();
     for (const d of state.drafts.values()) {
-      for (const request of d.requests.values()) {
+      for (const request of new Set([...d.requests.values(), d.chatRequest].filter(Boolean))) {
+        if (processed.has(request)) continue;
+        processed.add(request);
         const rows = data[request.table] || [];
         const row = rows.find(r => r.requestId === request.requestId) || rows.find(r => r.id === request.accepted);
         if (!row) continue;
@@ -91,7 +135,8 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
           clearAcceptedRetry(d, request);
         }
         request.finished = !['queued', 'running', 'pausing', 'paused'].includes(row.status);
-        if (request.followNewBatch && row.materialBatchId && current() === d && rootProject()?.materialBatches?.some(b => b.id === row.materialBatchId)) {
+        const activeConversation = active === d || (active?.sharedConversation && active.sharedConversation === d.sharedConversation);
+        if (request.followNewBatch && row.materialBatchId && row.materialBatchId !== request.payload?.materialBatchId && activeConversation && rootProject()?.materialBatches?.some(b => b.id === row.materialBatchId)) {
           request.followNewBatch = false; state.batchId = row.materialBatchId;
           state.versionId = current().versionId || project().draftVersionId || project().confirmedVersionId;
         }
@@ -141,18 +186,20 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
   async function submit(method, payload, key, table, newIntent = false) {
     const d = current();
     reconcile();
-    const fingerprint = key === 'plan' ? planFingerprint(payload) : JSON.stringify(payload);
-    let request = d.requests.get(key);
+    const fingerprint = key === 'plan' ? planFingerprint(payload) : JSON.stringify(key === 'chat' ? { ...payload, materialBatchId: undefined } : payload);
+    let request = key === 'chat' ? d.chatRequest : d.requests.get(key);
     if (request?.accepted && !request.finished) { notice('请求已受理，可能产生费用，请勿重复发送；请刷新任务记录。'); return null; }
     if ((key === 'plan' || request?.recovered) && request?.accepted && request.fingerprint === fingerprint && !newIntent) {
       notice(key === 'plan' ? '已找回本次生成记录，请核对原结果；如需再次生成，请选择“重新生成文档”并确认费用。' : '已找回原请求记录，未新增请求；请核对原结果，修改需求后可提交新意图。'); return null;
     }
     if (request?.accepted && key.startsWith('retry:')) { notice('本次重新发送已受理，请核对结果，勿重复发送。', d); return null; }
     if (!request || request.fingerprint !== fingerprint || request.finished || newIntent) {
-      request = { fingerprint, requestId: crypto.randomUUID(), table, ...(key === 'chat' ? { followNewBatch: payload.attachmentMode === 'new' && d.attachments.length > 0, draftPrompt: d.chatPrompt, draftAttachments: [...d.attachments], draftDocumentIds: [...d.documentIds] } : key.startsWith('retry:') ? { retryDraft: d.retry, retryKey: d.retry.key, retrySnapshot: retryFingerprint(d.retry) } : {}) }; d.requests.set(key, request);
+      request = { fingerprint, requestId: crypto.randomUUID(), table, ...(key === 'chat' ? { payload: clone(payload), followNewBatch: payload.attachmentMode === 'new' && d.attachments.length > 0, draftPrompt: d.chatPrompt, draftAttachments: [...d.attachments], draftDocumentIds: [...d.documentIds] } : key.startsWith('retry:') ? { retryDraft: d.retry, retryKey: d.retry.key, retrySnapshot: retryFingerprint(d.retry) } : {}) }; d.requests.set(key, request);
+      if (key === 'chat') d.chatRequest = request;
     }
     try {
-      const row = await api(method, { ...payload, requestId: request.requestId });
+      // A transport retry follows the original list, not whichever list is now selected.
+      const row = await api(method, { ...(key === 'chat' ? request.payload : payload), requestId: request.requestId });
       if (!row?.id) throw new Error('未收到有效受理记录');
       request.accepted = row.id; remember(table, row);
       if (table === 'tasks') ui.acceptedTasks.set(row.id, row);
@@ -199,7 +246,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
   }
   function handoffIssue(v, d = current()) {
     if (d.documents.get(v?.id)?.dirty) return '修改尚未保存，请先保存文档，再送入批量生成。';
-    return validation(v, d.imageModel).join(' ');
+    return validation(v, v.confirmedModelBindingId || (independent() ? d.documentModel : d.imageModel)).join(' ');
   }
   function syncResults() {
     const p = project(), d = current(), revision = p.materialsRevision || 0, latest = p.draftVersionId || p.confirmedVersionId || null;
@@ -212,9 +259,18 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
       if (latest) { state.versionId = latest; d.versionId = latest; d.sidebarOpen = true; d.sidebar = 'document'; }
     }
   }
+  const generationId = () => current()?.resultVersionId || current()?.runVersionId || (independent() ? project()?.generationVersionId : project()?.confirmedVersionId);
+  function executionProject() {
+    const p = project(); if (!independent()) return p;
+    const v = versions().find(v => v.id === generationId());
+    const source = p.materialBatches.find(b => b.id === v?.materialBatchId);
+    return { ...p, ...(source || {}), ...Object.fromEntries(documentFields.map(key => [key, p[key]])), id: p.id, name: p.name, materialBatchId: source?.id, batchName: source?.name, materials: v?.materialSnapshot?.materials || [], resultSelections: source?.resultSelections || {}, versionResultSelections: source?.versionResultSelections || {}, outputChoices: source?.outputChoices || {} };
+  }
+  const executionScope = (p = executionProject()) => scope(p);
+  const executionSameBatch = row => !independent() ? sameBatch(row) : Boolean(executionProject()?.materialBatchId && (row.materialBatchId || rootProject().materialBatches[0]?.id) === executionProject().materialBatchId);
   function preparePayload() {
     const d = current();
-    return { projectId: state.projectId, ...scope(), versionId: d.runVersionId || project()?.confirmedVersionId, modelBindingId: d.imageModel, quality: d.quality || undefined, batchSize: Number(d.batchSize), mode: d.mode, ...(d.directory && d.authorizationId ? { outputDirectory: d.directory, outputAuthorizationId: d.authorizationId } : {}) };
+    return { projectId: state.projectId, ...executionScope(), versionId: generationId(), versionMode: 'selected', modelBindingId: d.imageModel, quality: d.quality || undefined, batchSize: Number(d.batchSize), mode: d.mode, ...(d.directory && d.authorizationId ? { outputDirectory: d.directory, outputAuthorizationId: d.authorizationId } : {}) };
   }
   function latestOutput(run, item) {
     const outputs = (data.batchOutputs || []).filter(o => o.runId === run.id && o.itemId === item.itemId);
@@ -239,7 +295,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
   function validation(v, modelId) {
     if (!v) return ['请先生成并应用图片指令文档。'];
     const errors = [], m = models('image').find(m => m.id === modelId);
-    if (v.materialsRevision != null && (!materialsReady() || v.materialsRevision !== (project().materialsRevision || 0))) errors.push('素材清单已变化或选择尚未保存，请重新生成文档后送入批量生成。');
+    if (!independent() && v.materialsRevision != null && (!materialsReady() || v.materialsRevision !== (project().materialsRevision || 0))) errors.push('素材清单已变化或选择尚未保存，请重新生成文档后送入批量生成。');
     if (!m) errors.push('请选择可用图片模型。');
     const labels = { scene: '画面要求', finalPrompt: '图片提示词', name: '名称' };
     if (!Number.isInteger(v.expectedCount) || v.expectedCount < 1 || v.expectedCount > 200 || v.items.length !== v.expectedCount) errors.push('图片数量必须明确，且与条目数一致（1–200）。');
@@ -311,7 +367,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     if (!r.prompt.trim() && !r.attachments.length && !r.documentIds.length) return '请填写需求或保留附件。';
     return '';
   }
-  const canRetry = () => Boolean(current()?.retry && !current().busy && !maintenance() && !project().archived && !projectActive(project()) && !retryIssue(current().retry));
+  const canRetry = () => Boolean(current()?.retry && !current().busy && !maintenance() && !project().archived && !functionActive() && !retryIssue(current().retry));
   function renderRetry(taskId) {
     const d = current(), r = d.retry;
     if (!r || r.taskId !== taskId) return '';
@@ -336,21 +392,21 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
   }
   function renderSidebar() {
     const d = current();
-    return '<aside class="chat-results" aria-label="项目工作区"' + (d.sidebarOpen ? '' : ' hidden') + '><header class="chat-results-heading"><div role="tablist" aria-label="工作区内容">' + [['materials', '当前素材'], ['document', '指令文档']].map(([tab, label]) => button('results-tab', label, false, 'data-tab="' + tab + '" role="tab" aria-selected="' + (d.sidebar === tab) + '"')).join('') + '</div><div>' + button('expand-results', d.sidebarWide ? '恢复' : '展开', false, 'aria-pressed="' + Boolean(d.sidebarWide) + '" aria-label="展开工作区"') + button('toggle-results', '收起', false, 'aria-label="收起工作区"') + '</div></header>' + (d.sidebar === 'document' ? '<section class="material-document-panel" aria-label="指令文档详情">' + renderDocument() + '</section>' : renderMaterials()) + '</aside>';
+    return '<aside class="chat-results" aria-label="项目工作区"' + (d.sidebarOpen ? '' : ' hidden') + '><header class="chat-results-heading"><div role="tablist" aria-label="工作区内容">' + [['materials', '当前素材'], ['document', '指令文档']].map(([tab, label]) => button('results-tab', label, false, 'data-tab="' + tab + '" role="tab" aria-selected="' + (d.sidebar === tab) + '"')).join('') + '</div><div>' + button('expand-results', d.sidebarWide ? '恢复' : '展开', false, 'aria-pressed="' + Boolean(d.sidebarWide) + '" aria-label="展开工作区"') + button('toggle-results', '收起', false, 'aria-label="收起工作区"') + '</div></header>' + (d.sidebar === 'document' ? '<section class="material-document-panel" aria-label="指令文档详情">' + renderDocument() + '</section>' : renderMaterialPicker() + renderMaterials()) + '</aside>';
   }
   function renderPlan() {
-    const p = project(), d = current(), messages = data.messages.filter(m => m.conversationId === p.conversationId && sameBatch(m)), m = models('chat').find(m => m.id === d.chatModel);
-    const visionMissing = Boolean(d.attachments.length && !m?.vision), busyTasks = data.tasks.filter(t => t.conversationId === p.conversationId && sameBatch(t) && t.purpose !== 'batch' && active(t));
+    const p = project(), d = current(), messages = data.messages.filter(m => m.conversationId === p.conversationId && sameFunction(m) && !m.refinementItemId), m = models('chat').find(m => m.id === d.chatModel);
+    const visionMissing = Boolean(d.attachments.length && !m?.vision), busyTasks = data.tasks.filter(t => t.conversationId === p.conversationId && sameFunction(t) && t.purpose !== 'batch' && active(t));
     const welcome = '<div class="chat-welcome"><div class="chat-welcome-icon" aria-hidden="true">✦</div><h2>素材助手</h2><p>上传游戏截图或需求文档，或直接告诉我你的想法。<br>可以先列出素材，也可以直接生成图片提示词。</p><div class="chat-starters">' + button('import-attachments', '＋ 上传截图，帮我分析', d.busy || p.archived) + button('starter-idea', '从一个想法开始', p.archived) + '</div></div>';
     const thread = messages.map(message => {
       const task = data.tasks.find(t => t.id === message.taskId), status = task?.status || message.status;
       const retry = message.role === 'assistant' && retrySource(message.taskId);
       const failure = message.role === 'assistant' && ['uncertain', 'failed', 'cancelled'].includes(status) ? '<p class="chat-failure" role="status">' + (status === 'uncertain' ? '本次请求结果待核对，请先检查供应商记录与费用，再决定是否重新发送。' : status === 'cancelled' ? '本次整理已取消。已发出的请求仍可能计费。' : '本次整理未完成，请检查模型设置后重试。') + (task?.error ? '<br><span class="chat-task-error">' + e(task.error) + '</span>' : '') + '</p>' : '';
       const partial = message.role === 'assistant' && ['uncertain', 'failed', 'cancelled'].includes(status) && message.rawReply ? '<details><summary>查看已收到的部分回复（未完成）</summary><pre>' + e(message.rawReply) + '</pre></details>' : '';
-      const artifact = message.role === 'assistant' && message.planVersionId ? (data.planVersions || []).find(v => v.id === message.planVersionId && v.projectId === p.id) : null;
-      return '<article class="message ' + (message.role === 'user' ? 'user' : 'assistant') + '"><b>' + (message.role === 'user' ? '你' : '绘境') + '</b>' + (message.assetIds?.length ? '<div class="chat-attachments">' + attachmentCards(message.assetIds) + '</div>' : '') + (message.documentIds?.length ? '<div class="chat-documents">' + documentCards(message.documentIds) + '</div>' : '') + '<div class="message-body">' + e(chatText(message)) + '</div>' + failure + partial + (message.role === 'assistant' && message.taskId === p.candidate?.taskId ? renderCandidate() : '') + (artifact ? '<button type="button" class="chat-artifact" data-batch-action="open-document" data-version-id="' + e(artifact.id) + '"><span aria-hidden="true">▤</span><span><strong>' + e(artifact.title || '图片指令文档') + '</strong><small>v' + artifact.version + ' · ' + (artifact.items?.length || 0) + ' 项 · 点击查看</small></span><span aria-hidden="true">↗</span></button>' : '') + (retry ? '<div class="chat-message-actions">' + button('retry-chat', '重试 / 编辑并重新发送', d.busy || p.archived || maintenance() || projectActive(p), 'data-task-id="' + e(task.id) + '"') + '</div>' + renderRetry(task.id) : '') + '</article>';
+      const artifact = message.role === 'assistant' && message.planVersionId ? (data.planVersions || []).find(v => v.id === message.planVersionId && !v.deletedAt && v.projectId === p.id && sameFunction(v) && (independent() || !v.materialBatchId || liveLists().some(b => b.id === v.materialBatchId))) : null;
+      return '<article class="message ' + (message.role === 'user' ? 'user' : 'assistant') + '"><b>' + (message.role === 'user' ? '你' : '绘境') + '</b>' + (message.assetIds?.length ? '<div class="chat-attachments">' + attachmentCards(message.assetIds) + '</div>' : '') + (message.documentIds?.length ? '<div class="chat-documents">' + documentCards(message.documentIds) + '</div>' : '') + '<div class="message-body">' + e(chatText(message)) + '</div>' + failure + partial + (message.role === 'assistant' && message.taskId === p.candidate?.taskId ? renderCandidate() : '') + (artifact ? '<button type="button" class="chat-artifact" data-batch-action="open-document" data-version-id="' + e(artifact.id) + '"><span aria-hidden="true">▤</span><span><strong>' + e(artifact.title || '图片指令文档') + '</strong><small>v' + artifact.version + ' · ' + (artifact.items?.length || 0) + ' 项 · 点击查看</small></span><span aria-hidden="true">↗</span></button>' : '') + (retry ? '<div class="chat-message-actions">' + button('retry-chat', '重试 / 编辑并重新发送', d.busy || p.archived || maintenance() || functionActive(), 'data-task-id="' + e(task.id) + '"') + '</div>' + renderRetry(task.id) : '') + '</article>';
     }).join('');
-    return '<div class="chat-workspace ' + (d.sidebarOpen ? 'with-results ' : 'results-closed ') + (d.sidebarWide ? 'wide-results ' : '') + (d.mobileResults ? 'mobile-results' : '') + '"><section class="chat-main" aria-label="素材助手"><div class="chat-heading"><span>素材助手</span>' + button('mobile-results', d.mobileResults ? '返回对话' : '查看素材 / 指令', false, 'data-mobile-toggle="true"') + button('toggle-results', d.sidebarOpen ? '收起工作区' : '打开工作区') + '</div><div class="batch-messages" id="batch-messages" aria-live="polite">' + (messages.length ? thread : welcome) + (busyTasks.length ? '<p class="chat-progress" role="status">正在整理你的需求…</p>' : '') + '</div>' + (d.retry ? '<p class="chat-composer-retained" role="status">主输入草稿已保留 · 结束重新发送编辑后恢复</p>' : '') + '<div class="chat-composer"' + (d.retry ? ' hidden' : '') + '>' + (d.attachments.length ? '<div class="chat-attachments">' + attachmentCards(d.attachments, true) + '</div>' : '') + (d.documentIds.length ? '<div class="chat-documents">' + documentCards(d.documentIds, true) + '</div>' : '') + '<div class="chat-context-line">当前素材批次 · ' + d.materialSelected.size + ' 项已选素材' + (version() ? ' · 指令修订 ' + version().version : '') + '</div>' + area('继续讨论需求', 'chatPrompt', d.chatPrompt, 'maxlength="32000" placeholder="例如：按钮不要，晶石改成紫色，整理成重绘指令"') + (d.attachments.length ? '<label class="attachment-mode"><span>这些截图用于</span><select data-batch-field="attachmentMode"><option value="new" ' + (d.attachmentMode === 'new' ? 'selected' : '') + '>新素材批次（默认）</option><option value="current" ' + (d.attachmentMode === 'current' ? 'selected' : '') + '>补充当前批次</option></select></label>' : '') + '<div class="chat-composer-controls">' + button('import-attachments', '＋ 截图', d.busy || p.archived || d.attachments.length >= 12) + button('import-documents', '＋ 文档', d.busy || p.archived || d.documentIds.length >= 6, 'title="TXT、MD、DOCX、PDF，最多 6 份"') + '<label class="chat-model"><span class="sr-only">对话模型</span><select data-batch-field="chatModel" aria-label="对话模型">' + modelOptions('chat', d.chatModel) + '</select></label>' + button('send', '发送 ↑', !canSend(), '', true) + '</div>' + (visionMissing ? '<p class="chat-vision-hint" role="status">请选择支持图片理解的模型。<button type="button" class="link-button" data-view="providers">去设置中开启图片理解</button>；移除截图后可继续文字对话。</p>' : '<p class="chat-composer-help">截图最多 12 张 · 文档最多 6 份（TXT / MD / DOCX / PDF） · Enter 发送，Shift + Enter 换行 · 按供应商实际计费</p>') + '</div></section>' + renderSidebar() + '</div>';
+    return '<div class="chat-workspace ' + (d.sidebarOpen ? 'with-results ' : 'results-closed ') + (d.sidebarWide ? 'wide-results ' : '') + (d.mobileResults ? 'mobile-results' : '') + '"><section class="chat-main" aria-label="素材助手"><div class="chat-heading"><span>素材助手</span>' + button('mobile-results', d.mobileResults ? '返回对话' : '查看素材 / 指令', false, 'data-mobile-toggle="true"') + button('toggle-results', d.sidebarOpen ? '收起工作区' : '打开工作区') + '</div><div class="batch-messages" id="batch-messages" aria-live="polite">' + (messages.length ? thread : welcome) + (busyTasks.length ? '<p class="chat-progress" role="status">正在整理你的需求…</p>' : '') + '</div>' + (d.retry ? '<p class="chat-composer-retained" role="status">主输入草稿已保留 · 结束重新发送编辑后恢复</p>' : '') + '<div class="chat-composer"' + (d.retry ? ' hidden' : '') + '>' + (d.attachments.length ? '<div class="chat-attachments">' + attachmentCards(d.attachments, true) + '</div>' : '') + (d.documentIds.length ? '<div class="chat-documents">' + documentCards(d.documentIds, true) + '</div>' : '') + '<div class="chat-context-line">当前素材清单 V' + (p.number || 1) + ' · ' + d.materialSelected.size + ' 项已选素材' + (version() ? ' · 指令修订 ' + version().version : '') + '</div>' + area('继续讨论需求', 'chatPrompt', d.chatPrompt, 'maxlength="32000" placeholder="例如：按钮不要，晶石改成紫色，整理成重绘指令"') + (d.attachments.length ? '<label class="attachment-mode"><span>这些截图用于</span><select data-batch-field="attachmentMode"><option value="new" ' + (d.attachmentMode === 'new' ? 'selected' : '') + '>新素材（默认，新建清单）</option><option value="current" ' + (d.attachmentMode === 'current' ? 'selected' : '') + '>补充当前批次（当前清单）</option></select></label>' : '') + '<div class="chat-composer-controls">' + button('import-attachments', '＋ 截图', d.busy || p.archived || d.attachments.length >= 12) + button('import-documents', '＋ 文档', d.busy || p.archived || d.documentIds.length >= 6, 'title="TXT、MD、DOCX、PDF，最多 6 份"') + '<label class="chat-model"><span class="sr-only">对话模型</span><select data-batch-field="chatModel" aria-label="对话模型">' + modelOptions('chat', d.chatModel) + '</select></label>' + button('send', '发送 ↑', !canSend(), '', true) + '</div>' + (visionMissing ? '<p class="chat-vision-hint" role="status">请选择支持图片理解的模型。<button type="button" class="link-button" data-view="providers">去设置中开启图片理解</button>；移除截图后可继续文字对话。</p>' : '<p class="chat-composer-help">截图最多 12 张 · 文档最多 6 份（TXT / MD / DOCX / PDF） · Enter 发送，Shift + Enter 换行 · 按供应商实际计费</p>') + '</div></section>' + renderSidebar() + '</div>';
   }
   function failedCandidate() {
     const p = project(), c = p?.candidate;
@@ -361,7 +417,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     const p = project(), c = failedCandidate(), task = data.tasks.find(t => t.id === taskId);
     if (!c || c.taskId !== taskId || !c.rawReply || task?.purpose !== 'plan' || task.status !== 'succeeded' || task.projectId !== p.id || task.conversationId !== p.conversationId) return '只有当前已成功收到的完整回复可以恢复，请刷新核对任务。';
     if (p.archived) return '请先恢复归档项目。';
-    if (projectActive(p)) return '项目仍有活动任务，请等待任务结束后恢复。';
+    if (functionActive()) return '当前功能批次仍有活动任务，请等待任务结束后恢复。';
     if (!materialsReady()) return '请先保存素材选择，再恢复已有回复。';
     if (task.materialsRevision !== p.materialsRevision) return '素材清单已变化，已有回复已过期，请重新生成。';
     return '';
@@ -380,10 +436,14 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     const v = version(), d = current(), candidate = renderCandidate();
     if (!v) return candidate + '<div class="empty-state"><h2>还没有图片指令文档</h2><p>上传截图，告诉我需要列出素材还是直接生成图片指令。</p></div>';
     const draft = documentDraft(), readonly = Boolean(v.confirmedAt || locked() || project().archived || d.busy);
-    const errors = validation({ ...v, ...draft }, d.imageModel);
+    const docModel = v.confirmedModelBindingId || (independent() ? d.documentModel : d.imageModel);
+    const errors = validation({ ...v, ...draft }, docModel);
+    const source = v.materialSnapshot || project().materialBatches?.find(b => b.id === v.materialBatchId);
+    const provenance = independent() && source ? '<p class="field-help">来源：素材清单 V' + e(source.number || '—') + ' · 保存生成时的素材内容</p>' : '';
+    const draftMessage = draft.serverChanged && draft.dirty ? '助手已更新此草稿；你的未保存修改已保留，保存前请核对最新内容。' : draft.dirty ? '修改尚未保存。切换页面会保留本次会话草稿；导出仍是已保存版本。' : '手动保存创建新版本；回答待确认问题后重新生成会更新当前草稿。';
     const itemField = (item, label, key, multiline = false) => `<label class="batch-field"><span>${label}</span>${multiline ? `<textarea rows="3" data-batch-item="${e(item.itemId)}" data-item-field="${key}" ${readonly ? 'readonly' : ''}>${e(item[key])}</textarea>` : `<input data-batch-item="${e(item.itemId)}" data-item-field="${key}" value="${e(item[key])}" ${readonly ? 'readonly' : ''}>`}</label>`;
-    return '<div class="document-scroll">' + candidate + renderQuestions(v.questions) + `<div class="batch-toolbar"><label class="batch-field"><span>指令修订</span><select data-batch-field="versionId">${options(versions(), v.id, v => `v${v.version} · ${v.confirmedAt ? '已确认' : '草稿'}`)}</select></label><span class="status ${v.confirmedAt ? 'success' : 'unknown'}">${v.confirmedAt ? '已确认 · 只读' : errors.length ? '草稿 · 待完善' : '草稿 · 可确认'}</span>${button('export', '导出此版本 Markdown')}${v.confirmedAt ? button('fork', '以此版本创建新草稿', locked() || d.busy || project().archived) : ''}</div><p id="batch-dirty" class="field-help">${draft.dirty ? '修改尚未保存。切换页面会保留本次会话草稿；导出仍是已保存版本。' : '每次保存创建新版本，旧版本与请求快照保持不变。'}</p><div class="batch-doc-layout"><aside class="batch-summary"><h2>公共要求与目录</h2>${area('公共要求', 'commonRequirements', draft.commonRequirements, readonly ? 'readonly' : '')}<ol>${draft.items.map(i => `<li>${e(i.group || '未分组')} · #${e(i.number)} ${e(i.name)}</li>`).join('')}</ol></aside><section><h2>${e(v.title)} · v${v.version}</h2><p>${draft.items.length} 张图片 · 每项 1 张 · 完整最终提示词见下方</p>${draft.items.map((item, index) => `<article class="batch-item"><div class="batch-item-heading"><h3>#${e(item.number)} ${e(item.name)}</h3></div><div class="batch-item-grid">${itemField(item, '名称', 'name')}${itemField(item, '分组', 'group')}${itemField(item, '图片尺寸', 'size')}<label class="batch-field"><span>张数</span><input value="1" readonly></label></div>${itemField(item, '画面要求', 'scene', true)}${itemField(item, '完整图片提示词', 'finalPrompt', true)}<div class="chat-attachments">${attachmentCards(item.referenceAssetIds || [])}</div><div class="batch-toolbar">${button('move-up', '上移', readonly || index === 0, `data-item-id="${e(item.itemId)}"`)}${button('move-down', '下移', readonly || index === draft.items.length - 1, `data-item-id="${e(item.itemId)}"`)}</div></article>`).join('')}</section></div>
-</div><div class="batch-confirm"><label class="batch-field"><span>确认使用的图片模型</span><select data-batch-field="imageModel" ${v.confirmedAt || locked() ? 'disabled' : ''}>${modelOptions('image', v.confirmedModelBindingId || d.imageModel)}</select></label><p>实际尺寸：${e([...new Set(draft.items.map(i => i.size))].join('、'))}。不支持的尺寸需在条目中明确修改。</p>${renderErrors(errors)}${renderErrors(v.validationErrors)}<div class="batch-toolbar">${button('save-document', '保存为新版本', readonly || !draft.dirty, '', true)}${button('confirm', '送入批量生成', locked() || project().archived || d.busy || draft.dirty || errors.length > 0)}</div></div>`;
+    return '<div class="document-scroll">' + provenance + candidate + renderQuestions(v.questions) + `<div class="batch-toolbar"><label class="batch-field"><span>指令修订</span><select data-batch-field="versionId">${options(versions(), v.id, v => `v${v.version} · ${v.confirmedAt ? '已确认' : '草稿'}`)}</select></label><span class="status ${v.confirmedAt ? 'success' : 'unknown'}">${v.confirmedAt ? '已确认 · 只读' : errors.length ? '草稿 · 待完善' : '草稿 · 可确认'}</span>${button('delete-document', '删除此版本', d.busy || functionActive() || project().archived || maintenance(), 'aria-label="删除当前指令版本"')}${button('export', '导出此版本 Markdown')}${v.confirmedAt ? button('fork', '以此版本创建新草稿', locked() || d.busy || project().archived) : ''}</div><p id="batch-dirty" class="field-help">${draftMessage}</p><div class="batch-doc-layout"><aside class="batch-summary"><h2>公共要求与目录</h2>${area('公共要求', 'commonRequirements', draft.commonRequirements, readonly ? 'readonly' : '')}<ol>${draft.items.map(i => `<li>${e(i.group || '未分组')} · #${e(i.number)} ${e(i.name)}</li>`).join('')}</ol></aside><section><h2>${e(v.title)} · v${v.version}</h2><p>${draft.items.length} 张图片 · 每项 1 张 · 完整最终提示词见下方</p>${draft.items.map((item, index) => `<article class="batch-item"><div class="batch-item-heading"><h3>#${e(item.number)} ${e(item.name)}</h3></div><div class="batch-item-grid">${itemField(item, '名称', 'name')}${itemField(item, '分组', 'group')}${itemField(item, '图片尺寸', 'size')}<label class="batch-field"><span>张数</span><input value="1" readonly></label></div>${itemField(item, '画面要求', 'scene', true)}${itemField(item, '完整图片提示词', 'finalPrompt', true)}<div class="chat-attachments">${attachmentCards(item.referenceAssetIds || [])}</div><div class="batch-toolbar">${button('move-up', '上移', readonly || index === 0, `data-item-id="${e(item.itemId)}"`)}${button('move-down', '下移', readonly || index === draft.items.length - 1, `data-item-id="${e(item.itemId)}"`)}</div></article>`).join('')}</section></div>
+</div><div class="batch-confirm"><label class="batch-field"><span>确认使用的图片模型</span><select data-batch-field="${independent() ? 'documentModel' : 'imageModel'}" ${v.confirmedAt || locked() ? 'disabled' : ''}>${modelOptions('image', docModel)}</select></label><p>实际尺寸：${e([...new Set(draft.items.map(i => i.size))].join('、'))}。不支持的尺寸需在条目中明确修改。</p>${renderErrors(errors)}${renderErrors(v.validationErrors)}<div class="batch-toolbar">${button('save-document', '保存为新版本', readonly || !draft.dirty, '', true)}${button('confirm', '送入批量生成', locked() || project().archived || d.busy || draft.dirty || errors.length > 0)}</div></div>`;
   }
   function renderRunItems(run) {
     const d = current();
@@ -395,38 +455,76 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
       return `<article class="batch-item"><h3>#${e(item.number || index + 1)} ${e(item.name || item.itemId)}</h3><p class="status ${o.generationStatus === 'uncertain' ? 'unknown' : ''}">${e(genLabel[o.generationStatus] || o.generationStatus)} · ${e(saveLabel[o.saveStatus] || o.saveStatus)}</p>${o.saveError ? `<p class="batch-errors">${e(o.saveError)}</p>` : ''}<p class="batch-path">${e(o.actualPath || o.plannedPath || '尚无保存路径')}</p><details><summary>查看本次提示词与请求</summary><pre>${e(item.finalPrompt || item.snapshot?.prompt || '')}</pre><p>requestId：${e(o.requestId || item.requestId)} · attemptId：${e(o.attemptId || item.attemptId)}</p></details><div class="batch-toolbar">${o.assetId ? `<button type="button" class="button small" data-preview-asset="${e(o.assetId)}">看图</button>` : ''}${o.saveStatus === 'failed' ? button('retry-save', '重试保存（不生图）', blocked, outArgs) + button('relocate-save', '更换目录补存', blocked, outArgs) : ''}${o.actualPath ? button('open-folder', '打开文件夹', false, outArgs) : ''}${['failed', 'pending', 'queued'].includes(o.generationStatus) ? button('skip', '明确跳过', blocked, args) : ''}${o.generationStatus === 'failed' ? button('redo', '明确新尝试', blocked, args) : ''}${o.generationStatus === 'succeeded' ? button('redo', '单张重做', blocked || o.saveStatus === 'failed', args) : ''}</div>${o.generationStatus === 'uncertain' && !o.resolution ? `<div class="batch-uncertain"><p>先核对供应商记录。普通继续不会重发此项；新尝试可能重复计费，旧记录和图片保留。</p><label class="batch-field"><span>关联已导入或已保存的可用图片</span><select data-batch-link="${e(item.itemId)}"><option value="">请选择已有图片</option>${options(data.assets.filter(a => !a.missing), d.links[item.itemId], a => a.fileName || a.id)}</select></label><div class="batch-toolbar">${button('resolve', '关联已有图并补存', blocked, `${args} data-resolution="link"`)}${button('resolve', '保留待核对并跳过', blocked, `${args} data-resolution="skip"`)}${button('resolve', '明确新尝试（可能重复计费）', blocked, `${args} data-resolution="retry"`)}</div></div>` : ''}</article>`;
     }).join('');
   }
-  const workspace = createBatchWorkspace({ data, project, rootProject, current, versions, runs, sameBatch, scope, patchProject, api, remember, sync, notice, render, preparePayload, submit, confirmAction, locked, maintenance, $, e, button, modelOptions, safeAssetUrl, renderRunItems, selectedRun, blockedRun, runGrant });
+  const workspace = createBatchWorkspace({ data, project: executionProject, rootProject, current, versions, runs, sameBatch: executionSameBatch, scope: executionScope, patchProject, api, remember, sync, notice, render, preparePayload, submit, confirmAction, locked, taskBusy, maintenance, $, e, button, modelOptions, safeAssetUrl, renderRunItems, selectedRun, blockedRun, runGrant });
   const renderRun = () => workspace.renderRun();
+  function restoreWorkspace() {
+    const d = current(), p = project();
+    state.versionId = d.versionId || p.draftVersionId || p.confirmedVersionId;
+    $('batch-compare-dialog').close();
+  }
   async function selectBatch(ds, createNew) {
     if (state.switching || maintenance()) return;
     const p = rootProject(), old = current(), originProjectId = p.id;
-    if (createNew && p.archived) return;
-    cancelPendingBatchFollow();
-    state.switching = true;
+    if (createNew && p.archived || !createNew && !liveLists().some(b => b.id === ds.batchId)) return;
+    cancelPendingBatchFollow(); state.switching = true;
     try {
       if (createNew) old.createBatchRequestId ||= crypto.randomUUID();
-      const next = await api(createNew ? 'project.batch.create' : 'project.batch.select', createNew ? { projectId: p.id, requestId: old.createBatchRequestId } : { projectId: p.id, batchId: ds.batchId });
+      const next = await api(createNew ? 'project.batch.create' : 'project.batch.select', createNew ? { projectId: p.id, materialBatchId: project().materialBatchId, requestId: old.createBatchRequestId } : { projectId: p.id, batchId: ds.batchId });
       remember('projects', next);
       if (createNew) old.createBatchRequestId = null;
       if (state.projectId !== originProjectId) return;
-      state.batchId = next.activeBatchId;
-      const d = current(), scoped = project();
-      state.versionId = d.versionId || scoped.draftVersionId || scoped.confirmedVersionId;
-      $('batch-compare-dialog').close();
+      state.batchId = next.activeBatchId; restoreWorkspace();
     } catch (error) { notice(error.message, old); }
     finally { state.switching = false; render(); }
   }
+  async function manageFunction(ds, createNew) {
+    if (state.switching || maintenance()) return;
+    const p = rootProject(), old = current();
+    if (createNew && p.archived) return;
+    cancelPendingBatchFollow(); state.switching = true;
+    try {
+      if (createNew) old.createFunctionRequestId ||= crypto.randomUUID();
+      const next = await api(createNew ? 'project.functionBatch.create' : 'project.functionBatch.select', createNew ? { projectId: p.id, requestId: old.createFunctionRequestId } : { projectId: p.id, functionBatchId: ds.functionBatchId });
+      remember('projects', next);
+      if (createNew) old.createFunctionRequestId = null;
+      if (state.projectId !== p.id) return;
+      state.batchId = next.activeBatchId; restoreWorkspace();
+      state.tab = createNew ? 'plan' : current().tab || 'plan';
+    } catch (error) { notice(error.message, old); }
+    finally { state.switching = false; render(); }
+  }
+  async function deleteScope(isFunction) {
+    const p = project(), d = current(), owner = functionId(p), batchId = p.materialBatchId;
+    if (state.switching || d.busy || maintenance() || p.archived || (isFunction ? functionActive() : taskBusy() || locked())) return;
+    const label = isFunction ? '当前功能批次' : '素材清单 V' + p.number;
+    if (!await confirmAction('删除' + label, isFunction ? '此功能批次将从工作区移除，其中的对话和素材清单不再显示。已生成图片和历史请求快照保留。' : '此素材清单将从当前素材移除；指令文档、对话记录、已生成图片和执行历史保留。若没有其他清单，将创建一个空清单。', '删除')) return;
+    state.switching = true; cancelPendingBatchFollow();
+    try {
+      const next = await api(isFunction ? 'project.functionBatch.delete' : 'project.batch.delete', { projectId: p.id, ...(isFunction ? { functionBatchId: owner } : { batchId }), confirm: true });
+      remember('projects', next);
+      for (const b of p.materialBatches || []) if (isFunction ? b.functionBatchId === owner : b.id === batchId) state.drafts.delete(p.id + ':' + b.id);
+      if (isFunction) state.conversations.delete(p.id + ':' + owner);
+      if (state.projectId === p.id && (isFunction ? p.materialBatches.some(b => b.id === state.batchId && b.functionBatchId === owner) : state.batchId === batchId)) { state.batchId = next.activeBatchId; restoreWorkspace(); }
+      await sync(label + '已删除。', current());
+    } catch (error) { notice(error.message, d); }
+    finally { state.switching = false; render(); }
+  }
+  function renderMaterialPicker() {
+    const p = project(), d = current();
+    return '<div class="material-list-picker"><label class="batch-field"><span>素材清单</span><select data-batch-field="materialBatchId" aria-label="素材清单" ' + (state.switching ? 'disabled' : '') + '>' + options(functionLists(), p.materialBatchId, b => 'V' + b.number) + '</select></label>' + button('delete-material-list', '删除 V' + (p.number || 1), state.switching || d.busy || p.archived || taskBusy() || locked(), 'aria-label="删除当前素材清单"') + '</div>';
+  }
   function renderBatchNavigation() {
-    const p = project(), root = rootProject(), batches = root.materialBatches?.length ? root.materialBatches : [{ id: '', number: 1, name: '初始素材' }];
-    $('material-batch-tabs').innerHTML = '<span class="batch-nav-label">素材批次</span>' + batches.map(b => button('select-batch', 'V' + b.number + (b.name && b.name !== 'V' + b.number ? ' · ' + e(b.name) : ''), state.switching || !b.id, 'data-batch-id="' + e(b.id) + '" role="tab" aria-selected="' + ((p.materialBatchId || '') === b.id) + '"')).join('') + button('new-batch', '＋ 新批次', state.switching || p.archived) + '<small>指令修订 ' + (version()?.version || '—') + '</small>';
+    const p = project(), root = rootProject();
+    const batches = root.functionBatches?.filter(b => !b.deleted);
+    $('material-batch-tabs').innerHTML = '<span class="batch-nav-label">功能批次</span>' + (batches ? batches.map(b => button('select-function-batch', e(b.name || '批次 ' + b.number), state.switching, 'data-function-batch-id="' + e(b.id) + '" role="tab" aria-selected="' + (functionId() === b.id) + '"')).join('') : liveLists().map(b => button('select-batch', '批次 ' + b.number, state.switching, 'data-batch-id="' + e(b.id) + '" role="tab" aria-selected="' + (p.materialBatchId === b.id) + '"')).join('')) + button('new-function-batch', '新建功能批次', state.switching || p.archived) + button('delete-function-batch', '删除当前批次', state.switching || p.archived || functionActive());
   }
   function render() {
     $('recent-projects').innerHTML = projects().filter(p => !p.archived).slice(-5).reverse().map(p => `<button type="button" class="recent-item" data-batch-project="${e(p.id)}">${e(p.name)}</button>`).join('');
     if (ui.view !== 'batch') return;
     const previousMessages = $('batch-content').querySelector('#batch-messages');
     const previousDraft = state.drafts.get(renderedProjectId);
-    const scrollPanes = ['.material-list', '.document-scroll', '.batch-grid-scroll', '.batch-settings-body'];
-    if (previousDraft) for (const selector of scrollPanes) { const pane = $('batch-content').querySelector(selector); if (pane) { previousDraft.paneScroll ||= {}; previousDraft.paneScroll[selector] = pane.scrollTop; } }
+    const scrollPanes = ['.material-list', '.document-scroll', '.batch-grid-scroll', '.batch-settings-body', '.refinement-body'];
+    if (previousDraft) for (const selector of scrollPanes) { const pane = $('batch-content').querySelector(selector); if (pane) { previousDraft.paneScroll ||= {}; previousDraft.paneScroll[selector] = pane.scrollTop; if (selector === '.refinement-body') previousDraft.refinementFollow = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 90; } }
     if (previousMessages?.clientHeight > 0 && previousDraft) previousDraft.messageScroll = {
       top: previousMessages.scrollTop,
       follow: previousMessages.scrollHeight - previousMessages.scrollTop - previousMessages.clientHeight < 90,
@@ -445,7 +543,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     const scroll = $('batch-view').scrollTop;
     const content = state.tab === 'run' ? renderRun() : renderPlan();
     $('batch-content').innerHTML = content;
-    for (const selector of scrollPanes) { const pane = $('batch-content').querySelector(selector); if (pane) pane.scrollTop = d.paneScroll?.[selector] || 0; }
+    for (const selector of scrollPanes) { const pane = $('batch-content').querySelector(selector); if (pane) pane.scrollTop = selector === '.refinement-body' && d.refinementFollow !== false ? pane.scrollHeight : d.paneScroll?.[selector] || 0; }
     if (focusData && previousDraft === d) {
       const control = [...$('batch-content').querySelectorAll('input,textarea,select')].find(el => Object.entries(focusData.dataset).every(([k, v]) => el.dataset[k] === v));
       if (control) { control.focus({ preventScroll: true }); if (typeof focusData.start === 'number' && control.setSelectionRange) control.setSelectionRange(focusData.start, focusData.end); }
@@ -456,16 +554,20 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
   }
   function input(target) {
     const d = current(); if (!d) return; const ds = target.dataset || {};
+    if (workspace.input(target)) return;
+    if (target.dataset.batchField === 'resultVersionId') { if (versions().some(v => v.id === target.value)) switchResultVersion(current(), target.value); render(); return; }
+    if (ds.batchField === 'materialBatchId') return selectBatch({ batchId: target.value }, false);
     if (ds.batchRetryField && d.retry && ['prompt', 'modelId'].includes(ds.batchRetryField)) { d.retry[ds.batchRetryField] = target.value; if (ds.batchRetryField === 'modelId') render(); }
     if (ds.batchField) {
       const key = ds.batchField;
+      if (key === 'runVersionId' && independent()) return;
       if (key === 'commonRequirements') { const doc = documentDraft(); if (doc && !version().confirmedAt && !locked() && !project().archived) { doc.commonRequirements = target.value; doc.dirty = true; } }
       else if (key === 'runId') { d.runId = target.value; render(); }
       else if (key === 'versionId') { state.versionId = target.value; d.versionId = target.value; d.sidebar = 'document'; d.sidebarOpen = true; render(); }
       else {
         d[key] = target.value;
         if (key === 'imageModel') d.quality = '';
-        if (['chatModel', 'materialSearch', 'materialGroup', 'resultSearch'].includes(key)) render();
+        if (['chatModel', 'documentModel', 'materialSearch', 'materialGroup', 'resultSearch'].includes(key)) render();
         if (['summary', 'expectedCount'].includes(key)) d.summaryDirty = true;
         if (['imageModel', 'quality', 'runVersionId', 'batchSize', 'mode'].includes(key)) { d.prepared = null; render(); }
       }
@@ -483,13 +585,14 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     if (ds.batchSelect && !locked() && !d.busy) { d.selectionChoices.set(ds.batchSelect, target.checked); if (target.checked) d.selected.add(ds.batchSelect); else { d.selected.delete(ds.batchSelect); d.force.delete(ds.batchSelect); } render(); }
     if (ds.batchForce && !locked() && !d.busy) { if (target.checked) { d.selectionChoices.set(ds.batchForce, true); d.force.add(ds.batchForce); d.selected.add(ds.batchForce); } else d.force.delete(ds.batchForce); render(); }
     if (ds.batchLink) d.links[ds.batchLink] = target.value;
-    const dirty = $('batch-dirty'); if (dirty && documentDraft()?.dirty) dirty.textContent = '修改尚未保存；切换页面会保留当前会话草稿。';
+    const dirty = $('batch-dirty'), editedDocument = documentDraft();
+    if (dirty && editedDocument?.dirty) dirty.textContent = editedDocument.serverChanged ? '助手已更新此草稿；你的未保存修改已保留，保存前请核对最新内容。' : '修改尚未保存；切换页面会保留当前会话草稿。';
     // Button state can update without replacing the input being typed into.
     for (const el of $('batch-content').querySelectorAll('[data-batch-action="retry-send"]')) el.disabled = !canRetry();
     for (const el of $('batch-content').querySelectorAll('[data-batch-action="send"]')) el.disabled = !canSend();
     for (const el of $('batch-content').querySelectorAll('[data-batch-action="generate"]')) el.disabled = !canGenerate();
     for (const el of $('batch-content').querySelectorAll('[data-batch-action="apply"]')) el.disabled = d.busy || locked() || project().archived || (!project().candidate?.plan && !d.candidateText);
-    for (const el of $('batch-content').querySelectorAll('[data-batch-action="confirm"]')) el.disabled = d.busy || locked() || project().archived || Boolean(documentDraft()?.dirty) || validation(version(), d.imageModel).length > 0;
+    for (const el of $('batch-content').querySelectorAll('[data-batch-action="confirm"]')) el.disabled = d.busy || locked() || project().archived || Boolean(documentDraft()?.dirty) || validation(version(), version()?.confirmedModelBindingId || (independent() ? d.documentModel : d.imageModel)).length > 0;
     for (const el of $('batch-content').querySelectorAll('[data-batch-action="save-document"]')) el.disabled = d.busy || locked() || Boolean(version()?.confirmedAt) || !documentDraft()?.dirty;
   }
   async function click(ds) {
@@ -501,12 +604,23 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     const d = current(), p = project(); if (!d) return;
     if (action === 'tab') { state.tab = ds.tab === 'run' ? 'run' : 'plan'; d.tab = state.tab; if (ds.tab === 'doc') { d.sidebar = 'document'; d.sidebarOpen = true; } render(); api('project.update', { id: p.id, lastTab: state.tab }).catch(() => {}); return; }
     if (workspace.handles(action)) { await workspace.action(ds); return; }
+    if (action === 'select-function-batch' || action === 'new-function-batch') { await manageFunction(ds, action === 'new-function-batch'); return; }
+    if (action === 'delete-material-list' || action === 'delete-function-batch') { await deleteScope(action === 'delete-function-batch'); return; }
     if (action === 'select-batch' || action === 'new-batch') { await selectBatch(ds, action === 'new-batch'); return; }
     if (action === 'expand-results') { d.sidebarWide = !d.sidebarWide; render(); return; }
     if (action === 'mobile-results') { d.mobileResults = !d.mobileResults; d.sidebarOpen = true; render(); return; }
     if (action === 'toggle-results') { d.sidebarOpen = !d.sidebarOpen; d.mobileResults = d.sidebarOpen; render(); return; }
     if (action === 'results-tab') { d.sidebar = ds.tab === 'document' ? 'document' : 'materials'; d.sidebarOpen = true; render(); return; }
-    if (action === 'open-document') { if (!versions().some(v => v.id === ds.versionId)) return; state.versionId = ds.versionId; d.versionId = ds.versionId; state.tab = 'plan'; d.sidebar = 'document'; d.sidebarOpen = true; d.mobileResults = true; render(); return; }
+    if (action === 'open-document') {
+      const artifact = (data.planVersions || []).find(v => v.id === ds.versionId && !v.deletedAt && v.projectId === p.id && sameFunction(v));
+      if (!artifact) return;
+      if (!independent()) {
+        if (artifact.materialBatchId && !liveLists().some(b => b.id === artifact.materialBatchId)) return;
+        if (!sameBatch(artifact)) await selectBatch({ batchId: artifact.materialBatchId }, false);
+        if (!sameBatch(artifact)) return;
+      }
+      state.versionId = artifact.id; const target = current(); target.versionId = artifact.id; state.tab = 'plan'; target.sidebar = 'document'; target.sidebarOpen = true; target.mobileResults = true; render(); return;
+    }
     if (action === 'preview-document') { await previewDocument(ds.documentId); return; }
     if (action === 'starter-idea') { if (!d.chatPrompt && !p.archived) d.chatPrompt = '我想制作一套'; render(); $('batch-content').querySelector('[data-batch-field="chatPrompt"]')?.focus(); return; }
     if (action === 'gallery') { cancelPendingBatchFollow(); ui.galleryProjectId = p.id; showView('gallery'); return; }
@@ -519,7 +633,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
     try {
       switch (action) {
         case 'retry-chat': {
-          const source = retrySource(ds.taskId); if (!source || p.archived || projectActive(p)) break;
+          const source = retrySource(ds.taskId); if (!source || p.archived || functionActive()) break;
           d.retryDrafts ||= new Map();
           let r = d.retryDrafts.get(ds.taskId);
           if (!r || d.requests.get(r.key)?.accepted) {
@@ -534,7 +648,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
         case 'retry-remove-attachment': if (d.retry) d.retry.attachments = d.retry.attachments.filter(id => id !== ds.assetId); break;
         case 'retry-remove-document': if (d.retry) d.retry.documentIds = d.retry.documentIds.filter(id => id !== ds.documentId); break;
         case 'retry-send': {
-          const r = d.retry, source = r && retrySource(r.taskId); if (!source || p.archived || projectActive(p)) break;
+          const r = d.retry, source = r && retrySource(r.taskId); if (!source || p.archived || functionActive()) break;
           const issue = retryIssue(r); if (issue) { notice(issue, d); break; }
           const documentRetry = source.task.purpose === 'plan' && !r.attachments.length && !r.documentIds.length && (r.prompt === source.message.content || requestsDocument(r.prompt));
           if (d.materialsDirty) { await persistMaterials(p, d); if (current() !== d) break; }
@@ -542,6 +656,24 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
           if (previous && previous.retrySnapshot !== retryFingerprint(r)) r.key = 'retry:' + crypto.randomUUID();
           if (documentRetry) await submit('plan.generate', { projectId: p.id, ...scope(p), modelBindingId: r.modelId, prompt: r.prompt, autoApply: true }, r.key, 'tasks');
           else await submit('project.chat', { projectId: p.id, ...scope(p), modelBindingId: r.modelId, prompt: r.prompt.trim() || (r.documentIds.length ? '请阅读这些文档，分析需要制作的素材。' : '请分析这些截图，识别需要制作的素材，并整理素材清单。'), attachmentMode: 'current', attachmentAssetIds: [...r.attachments], documentIds: [...r.documentIds] }, r.key, 'tasks'); break;
+        }
+        case 'delete-document': {
+          const v = version();
+          if (!v || p.archived || functionActive()) break;
+          if (!await confirmAction('删除指令文档', '确定删除指令修订 v' + v.version + '？该版本的未保存修改也会移除；已生成图片与历史请求快照保留。', '删除此版本')) break;
+          const saved = await api('plan.delete', { projectId: p.id, ...scope(p), versionId: v.id, confirm: true });
+          const deletedAt = saved.updatedAt || new Date().toISOString();
+          remember('planVersions', { ...v, deletedAt, updatedAt: deletedAt });
+          remember('projects', saved);
+          const list = (independent() ? saved.functionBatches?.find(f => f.id === p.functionBatchId) : saved.materialBatches?.find(b => b.id === p.materialBatchId)) || saved;
+          d.documents.delete(v.id); d.prepared = null;
+          d.versionId = list.draftVersionId || list.confirmedVersionId || null;
+          if (d.runVersionId === v.id) d.runVersionId = independent() ? '' : list.confirmedVersionId || '';
+          if (d.resultVersionId === v.id) switchResultVersion(d, list.generationVersionId || list.confirmedVersionId || list.draftVersionId || '');
+          d.resultVersionStates.delete(v.id);
+          if (current() === d) state.versionId = d.versionId;
+          await sync('指令修订 v' + v.version + ' 已删除，已生成图片与历史记录保留。', d);
+          break;
         }
         case 'save-summary': await saveSummary(p, d); await sync('共享需求已保存。', d); break;
         case 'send': {
@@ -556,7 +688,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
           if (action === 'generate-new' && (!d.requests.get('plan')?.finished || !await confirmAction('重新生成文档', '这将新增一次文字请求，可能产生费用；旧文档与图片保留。', '确认新请求'))) break;
           if (d.materialsDirty) { await persistMaterials(p, d); if (current() !== d) break; }
           if (d.summaryDirty) { await saveSummary(p, d); if (current() !== d) break; }
-          await submit('plan.generate', { projectId: p.id, ...scope(p), modelBindingId: d.chatModel, autoApply: true }, 'plan', 'tasks', action === 'generate-new'); break;
+          await submit('plan.generate', { projectId: p.id, ...scope(p), modelBindingId: d.chatModel, autoApply: true, ...(action === 'generate-new' ? { freshDocument: true } : {}) }, 'plan', 'tasks', action === 'generate-new'); break;
         case 'import-attachments': {
           if (p.archived || d.attachments.length >= 12) break;
           const assets = await api('asset.import', { purpose: 'analysis', limit: 12 - d.attachments.length });
@@ -590,15 +722,26 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
         }
         case 'save-document': case 'fork': {
           const v = version(), doc = documentDraft(); if (!v || (v.confirmedAt && action !== 'fork') || (!doc.dirty && action !== 'fork')) break;
-          const next = await api('plan.update', { projectId: p.id, ...scope(p), versionId: v.id, commonRequirements: doc.commonRequirements, items: doc.items }); remember('planVersions', next); if (current() === d) state.versionId = next.id; d.versionId = next.id; patchProject(p, { draftVersionId: next.id }); d.documents.delete(v.id); await sync('已保存为新版本，旧版本保留。'); break;
+          if (doc.serverChanged && !await confirmAction('草稿已有新内容', '助手已更新当前草稿，你的未保存修改仍基于更新前的内容。继续将把本地修改保存为新版本；助手更新的草稿会保留。', '保存本地修改')) break;
+          const submitted = { commonRequirements: doc.commonRequirements, items: clone(doc.items) }, snapshot = JSON.stringify(submitted);
+          const next = await api('plan.update', { projectId: p.id, ...scope(p), versionId: v.id, ...submitted });
+          remember('planVersions', next); patchProject(p, { draftVersionId: next.id }); d.seenVersionId = next.id;
+          const unchanged = d.documents.get(v.id) === doc && JSON.stringify({ commonRequirements: doc.commonRequirements, items: doc.items }) === snapshot;
+          if (unchanged) {
+            d.documents.delete(v.id);
+            if (d.versionId === v.id) { d.versionId = next.id; if (current()?.documents === d.documents) state.versionId = next.id; }
+          }
+          await sync('已保存为新版本，旧版本保留。', d); break;
         }
         case 'confirm': {
           const v = version(); if (!v) break;
           const issue = handoffIssue(v, d); if (issue) { notice(issue, d); break; }
-          const next = await api('plan.confirm', { projectId: p.id, ...scope(p), versionId: v.id, modelBindingId: d.imageModel });
-          remember('planVersions', next); patchProject(p, { confirmedVersionId: next.id });
-          if (d.runVersionId !== next.id) d.prepared = null;
-          d.runVersionId = next.id; d.tab = 'run'; if (current() === d) state.tab = 'run';
+          const viewEpoch = d.resultViewEpoch;
+          const next = await api('plan.confirm', { projectId: p.id, ...scope(p), versionId: v.id, modelBindingId: v.confirmedModelBindingId || (independent() ? d.documentModel : d.imageModel) });
+          remember('planVersions', next); patchProject(p, { confirmedVersionId: next.id, generationVersionId: next.id });
+          if (!d.imageModel) d.imageModel = next.confirmedModelBindingId || d.documentModel || '';
+          d.runVersionId = next.id;
+          if (d.resultViewEpoch === viewEpoch) { switchResultVersion(d, next.id); d.tab = 'run'; if (current() === d) state.tab = 'run'; }
           await sync('已将 v' + next.version + ' 送入批量生成，请检查配置后主动开始；尚未发送图片请求。', d); break;
         }
         case 'move-up': case 'move-down': {
@@ -637,11 +780,13 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
           if (locked()) break; await workspace.prepare(d); break;
         }
         case 'start': {
-          const v = versions().find(v => v.id === (d.runVersionId || p.confirmedVersionId));
+          const v = versions().find(v => v.id === generationId());
           if (locked() || !v?.confirmedAt || !d.prepared || !d.selected.size || !d.authorizationId || !d.imageModel) break;
+          const viewEpoch = d.resultViewEpoch, payload = { ...preparePayload(), itemIds: [...d.selected], forceItemIds: [...d.force] };
           const count = d.prepared.items.filter(i => d.selected.has(i.itemId) && (!i.reusable || d.force.has(i.itemId))).length;
           if (!await confirmAction('授权本次批量生成', `版本 v${v.version}；模型 ${models('image').find(m => m.id === d.imageModel)?.name || d.imageModel}；选中 ${d.selected.size} 项，新增 ${count} 个请求；目录 ${d.directory}。供应商实际计费，旧图保留。`, '开始本次生成')) break;
-          await submit('batch.start', { ...preparePayload(), itemIds: [...d.selected], forceItemIds: [...d.force] }, 'start', 'batchRuns'); break;
+          if (current() !== d || d.resultViewEpoch !== viewEpoch) break;
+          await submit('batch.start', payload, 'start', 'batchRuns'); break;
         }
         case 'pause': case 'resume': case 'cancel': {
           const run = selectedRun(); if (!run) break;
@@ -682,7 +827,7 @@ function createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml: e, toa
       }
     }
   }
-  function reset() { state.projectId = null; state.batchId = null; state.versionId = null; state.drafts.clear(); state.createIds.clear(); state.pending.clear(); state.deleted.clear(); state.notice = ''; }
+  function reset() { state.projectId = null; state.batchId = null; state.versionId = null; state.drafts.clear(); state.conversations.clear(); state.createIds.clear(); state.pending.clear(); state.deleted.clear(); state.notice = ''; }
   document.addEventListener('keydown', event => {
     if (ui.view !== 'batch' || !event.target.dataset?.batchRetryField || event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Escape') { event.preventDefault(); return click({ batchAction: 'retry-cancel' }); }

@@ -39,10 +39,10 @@ test('legacy results retain the latest valid success, not the oldest or a missin
   const newest = results(x, input.projectId).items[0].candidates.at(-1);
   x.invoke('asset.delete', { id: newest.assetId });
   const p = project(x, input.projectId);
-  for (const key of ['materialBatches', 'activeBatchId', 'resultSelections', 'outputChoices']) delete p[key];
+  for (const key of ['functionBatches', 'activeFunctionBatchId', 'materialBatches', 'activeBatchId', 'resultSelections', 'versionResultSelections', 'outputChoices', 'generationVersionId']) delete p[key];
   x.store().put('projects', p);
   for (const table of ['planVersions', 'batchRuns', 'batchOutputs', 'tasks', 'messages', 'assets']) for (const row of x.store().list(table)) {
-    delete row.materialBatchId; x.store().put(table, row);
+    delete row.materialBatchId; delete row.functionBatchId; delete row.materialSnapshot; x.store().put(table, row);
   }
   x.reopen();
   assert.equal(results(x, input.projectId).items[0].currentOutputId, expected);
@@ -55,6 +55,7 @@ test('copy-only runs keep actual generation snapshots even when current settings
   const v = x.invoke('plan.update', { projectId: input.projectId, commonRequirements: 'CHANGED_PROMPT' });
   x.invoke('plan.confirm', { projectId: input.projectId, versionId: v.id, modelBindingId: x.image.id });
   x.invoke('model.save', { ...x.image, modelId: 'changed-model' });
+  x.invoke('project.material.reuse', { projectId: input.projectId, versionId: v.id, itemId: 'item-1', sourceOutputId: original.id });
   await x.invoke('batch.start', { ...input, versionId: v.id, requestId: 'copy-only', itemIds: ['item-1'] }); await x.idle();
   const item = results(x, input.projectId).items[0];
   assert.equal(x.calls.length, 1); assert.equal(item.history.length, 2);
@@ -78,6 +79,13 @@ test('backup restore rejects forged material batch relationships and selections 
   await x.invoke('batch.redo', { runId: x.store().list('batchRuns')[0].id, itemId: 'item-1', requestId: 'tamper-candidate' }); await x.idle();
   const first = project(x, input.projectId).activeBatchId, second = create(x, input.projectId).activeBatchId;
   const mutations = [
+    p => { p.activeFunctionBatchId = 'absent'; },
+    p => { p.materialBatches[1].functionBatchId = 'absent'; },
+    p => { p.functionBatches[0].activeMaterialBatchId = 'absent'; },
+    p => { p.functionBatches[0].deleted = true; p.functionBatches[0].deletedAt = new Date().toISOString(); },
+    p => { p.materialBatches[1].deleted = true; p.materialBatches[1].deletedAt = new Date().toISOString(); },
+    p => { delete p.materialBatches; delete p.activeBatchId; delete p.resultSelections; delete p.outputChoices; },
+    (p, tables) => { tables.tasks[0].functionBatchId = 'absent'; },
     p => { p.materialBatches[1].id = first; },
     p => { p.activeBatchId = 'absent'; },
     p => { p.materialBatches[1].number = 1; },
@@ -190,8 +198,8 @@ test('legacy backups restored through the live service migrate once without losi
   const expected = results(x, input.projectId).items[0].candidates[0].id;
   destination = path.join(x.outputDirectory, 'legacy-backup'); await createBackup({ store: x.store(), destination });
   tamperBackup(destination, tables => {
-    for (const p of tables.projects) for (const key of ['materialBatches', 'activeBatchId', 'resultSelections', 'outputChoices']) delete p[key];
-    for (const table of ['planVersions', 'batchRuns', 'batchOutputs', 'tasks', 'messages', 'assets']) for (const row of tables[table]) delete row.materialBatchId;
+    for (const p of tables.projects) for (const key of ['functionBatches', 'activeFunctionBatchId', 'materialBatches', 'activeBatchId', 'resultSelections', 'versionResultSelections', 'outputChoices', 'generationVersionId']) delete p[key];
+    for (const table of ['planVersions', 'batchRuns', 'batchOutputs', 'tasks', 'messages', 'assets']) for (const row of tables[table]) { delete row.materialBatchId; delete row.functionBatchId; delete row.materialSnapshot; }
   });
   create(x, input.projectId);
   await x.invoke('settings.restore');
@@ -269,6 +277,7 @@ test('backup refuses forged incompatible reuse and preserves legitimate reuse af
   await assert.rejects(restoreBackup({ store: x.store(), source: destination }), /尺寸|兼容|复用|关联/);
   assert.deepEqual(x.store().exportData(), before);
   const compatible = x.invoke('plan.update', { projectId: input.projectId, itemId: 'cover', changes: { size: '1024x1024' } });
+  x.invoke('plan.confirm', { projectId: input.projectId, versionId: compatible.id, modelBindingId: x.image.id });
   x.invoke('project.material.reuse', { projectId: input.projectId, itemId: 'cover', sourceOutputId: outputId });
   const pinned = results(x, input.projectId).items[0];
   assert.equal(pinned.source.targetPlanVersionId, compatible.id); assert.equal(pinned.source.targetSize, '1024x1024');
@@ -283,9 +292,9 @@ const rows = [{ id: 'cover', name: '封面', group: '介绍', description: '花�
 test('legacy document revisions migrate to one durable material V1, not multiple batches', async t => {
   const x = setup(t); const input = await x.ready(1);
   const v2 = x.invoke('plan.update', { projectId: input.projectId, versionId: input.versionId, commonRequirements: '新版' });
-  const p = project(x, input.projectId); delete p.materialBatches; delete p.activeBatchId; delete p.materialBatchId;
+  const p = project(x, input.projectId); delete p.materialBatches; delete p.activeBatchId; delete p.materialBatchId; delete p.functionBatches; delete p.activeFunctionBatchId;
   x.store().put('projects', p);
-  for (const v of x.store().list('planVersions')) { delete v.materialBatchId; x.store().put('planVersions', v); }
+  for (const v of x.store().list('planVersions')) { delete v.materialBatchId; delete v.functionBatchId; x.store().put('planVersions', v); }
   x.reopen();
   const migrated = project(x, p.id);
   assert.equal(migrated.materialBatches.length, 1); assert.equal(migrated.materialBatches[0].number, 1);
@@ -303,15 +312,16 @@ test('new material batches isolate selections, versions and in-flight discussion
   const v2 = create(x, p.id); assert.notEqual(v2.activeBatchId, first);
   release(); await x.idle();
   assert.equal(task.materialBatchId, first);
-  const active = project(x, p.id); assert.equal(active.draftVersionId, null); assert.deepEqual(active.materials, []);
+  const active = project(x, p.id); assert(active.draftVersionId); assert.deepEqual(active.materials, []);
   const old = x.invoke('project.batch.select', { projectId: p.id, batchId: first });
   assert.equal(old.materials.length, 2); assert(old.draftVersionId);
   assert.equal(x.invoke('plan.get', { projectId: p.id }).materialBatchId, first);
   x.invoke('project.materials.update', { projectId: p.id, materialBatchId: first, revision: old.materialsRevision, selectedIds: ['cover'] });
   x.invoke('project.batch.select', { projectId: p.id, batchId: v2.activeBatchId });
   assert.deepEqual(project(x, p.id).materials, []);
-  assert.throws(() => x.invoke('plan.update', { projectId: p.id, versionId: old.draftVersionId }), /批次/);
-  assert.equal(x.invoke('plan.get', { projectId: p.id, materialBatchId: first }).id, old.draftVersionId);
+  const fork = x.invoke('plan.update', { projectId: p.id, versionId: old.draftVersionId });
+  assert.equal(fork.materialBatchId, first);
+  assert.equal(x.invoke('plan.get', { projectId: p.id, materialBatchId: first }).id, fork.id);
   x.reopen(); assert.equal(project(x, p.id).activeBatchId, v2.activeBatchId);
 });
 
@@ -352,6 +362,7 @@ test('first success becomes current; changed settings stay unselected; forced re
   x.invoke('plan.confirm', { projectId: input.projectId, versionId: v.id, modelBindingId: x.image.id });
   x.invoke('model.save', { ...x.image, modelId: 'changed-model' });
   const next = { ...input, versionId: v.id, materialBatchId: batchId };
+  for (const [index, outputId] of original.entries()) x.invoke('project.material.reuse', { projectId: input.projectId, versionId: v.id, itemId: `item-${index + 1}`, sourceOutputId: outputId });
   const preview = await x.invoke('batch.prepare', next);
   assert(preview.items.every(i => !i.selectedByDefault && !i.selected && i.settingsChanged && i.reusable));
   assert.equal(preview.requestCount, 0);

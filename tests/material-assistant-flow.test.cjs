@@ -13,6 +13,7 @@ function renderer(f) {
     return nodes.get(id);
   };
   const context = vm.createContext({ document: { activeElement: null, addEventListener() {} }, crypto: require('node:crypto'), console });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch-refinement.js'), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch-workspace.js'), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch.js'), 'utf8'), context);
   let batch;
@@ -62,7 +63,7 @@ test('real material assistant persists screenshot direct plan, mixed edits, expl
   assert.equal((h.markup().match(/class="material-row"/g) || []).length, 1);
   assert.match(h.markup(), /class="chat-results"/);
   await h.action('results-tab', { tab: 'document' });
-  h.input('imageModel', f.image.id);
+  h.input('documentModel', f.image.id);
   const beforeHandoff = h.calls.length;
   await h.action('confirm');
   assert.deepEqual(h.calls.slice(beforeHandoff).map(c => c.method), ['plan.confirm']);
@@ -83,4 +84,36 @@ test('real material assistant persists screenshot direct plan, mixed edits, expl
   assert.equal(settled.planVersionId, v2.id); assert.equal(imageCalls, 1);
   const imageTask = f.invoke('state.get').tasks.find(task => task.purpose === 'batch');
   assert.match(imageTask.snapshot.prompt, /紫色晶石/); assert.doesNotMatch(imageTask.snapshot.prompt, /后来改成红色/);
+});
+
+test('new screenshot follows V2 and answering its questions refreshes the same draft in the real renderer', async t => {
+  let response;
+  const requests = [];
+  const f = setup(t, { chat: async input => { requests.push(input); return { text: JSON.stringify(response) }; } });
+  f.invoke('model.save', { ...f.chat, vision: true });
+  const p = f.project(), h = renderer(f);
+  const materials = sourceAssetIds => candidate().items.map(row => ({ id: row.itemId, name: row.name, group: row.group, sourceAssetIds }));
+  await h.batch.open(p.id);
+  response = { reply: '第一份草稿。', materials: materials([]), plan: candidate({ title: '第一份文档', questions: ['旧截图的背景？'] }) };
+  h.input('chatPrompt', '生成图片指令文档'); await h.action('send'); await f.idle(); await h.refresh();
+  const first = f.invoke('plan.get', { projectId: p.id });
+  await h.action('import-attachments'); const assetId = h.batch.current().attachments[0];
+  h.input('attachmentMode', 'new');
+  response = { reply: '新截图的第二份草稿。', materials: materials([assetId]), plan: candidate({ title: '新截图文档', commonRequirements: '蓝色游戏风格', questions: ['新截图是否使用透明背景？'] }) };
+  h.input('chatPrompt', '根据新截图生成图片指令文档'); await h.action('send'); await f.idle(); await h.refresh();
+  const second = f.invoke('plan.get', { projectId: p.id });
+  assert.notEqual(second.id, first.id); assert.equal(second.version, 2);
+  assert.equal(h.batch.state.batchId, second.materialBatchId);
+  assert.equal(h.batch.state.versionId, second.id);
+  assert.equal(requests[1].messages.some(message => message.content.includes('旧截图的背景？')), false);
+  assert.match(h.markup(), /新截图是否使用透明背景/);
+  response = { reply: '已按确认结果更新当前草稿。', plan: candidate({ title: '新截图文档', commonRequirements: '透明背景，金色描边', questions: [] }) };
+  h.input('chatPrompt', '确认了这些问题，透明背景，金色描边，重新生成'); await h.action('send'); await f.idle(); await h.refresh();
+  const updated = f.invoke('plan.get', { projectId: p.id });
+  assert.equal(updated.id, second.id); assert.equal(updated.version, 2);
+  assert.equal(f.invoke('plan.list', { projectId: p.id }).length, 2);
+  assert.equal(h.batch.state.batchId, second.materialBatchId); assert.equal(h.batch.state.versionId, second.id);
+  assert.deepEqual(updated.questions, []); assert.match(h.markup(), /透明背景，金色描边/);
+  assert.doesNotMatch(h.markup(), /蓝色游戏风格/);
+  assert.deepEqual(f.invoke('plan.get', { projectId: p.id, versionId: first.id }), first);
 });

@@ -16,6 +16,7 @@ function harness(overrides = {}, invoke = async () => { throw Error('Unexpected 
   let sequence = 0;
   const listeners = {};
   const context = vm.createContext({ document: { activeElement: null, addEventListener: (name, callback) => { listeners[name] = callback; } }, crypto: { randomUUID: () => `request-${++sequence}` }, console });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch-refinement.js'), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch-workspace.js'), 'utf8'), context);
   vm.runInContext(source, context);
   const batch = context.createBatchUI({ $, data, ui, api: async (method, payload = {}) => { calls.push({ method, payload: JSON.parse(JSON.stringify(payload)) }); return invoke(method, payload, data); }, refresh: async () => { if (controls.refresh) await controls.refresh(data); batch.reconcile(); batch.render(); }, showView: view => { ui.view = view; }, escapeHtml, toast: text => notices.push(text), confirmAction: async (...args) => controls.confirm ? controls.confirm(...args) : true, renderTask: () => 'TECHNICAL_TASK', safeAssetUrl: a => a?.missing ? '' : a?.url || '', formatTime: t => t || '' });

@@ -4,7 +4,7 @@
 // stay behind the small preload API; no provider request originates in this page.
 const $ = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
-const data = { providers: [], models: [], conversations: [], messages: [], tasks: [], assets: [], documents: [], projects: [], planVersions: [], batchRuns: [], batchOutputs: [], settings: {} };
+const data = { providers: [], models: [], protocols: [], conversations: [], messages: [], tasks: [], assets: [], documents: [], projects: [], planVersions: [], batchRuns: [], batchOutputs: [], settings: {} };
 const ui = { view: 'studio', mode: 'chat', conversationId: null, modelId: '', requireModelSelection: false, referenceAssetIds: [], submitting: false, requestId: null, requestPayload: null, acceptedTasks: new Map(), submissionNotice: '', selectedAssetIds: new Set(), cancellingTaskIds: new Set(), dataOperation: '', dataOperationStatus: '', dataEpoch: 0, streams: new Map(), refreshPending: false };
 let toastTimer;
 let confirmResolve;
@@ -12,7 +12,7 @@ let refreshing = null;
 
 const api = async (method, payload = {}) => {
   const result = await window.workbench.invoke(method, payload, { envelope: true });
-  if (!result.ok) throw Object.assign(new Error(result.error), result.code === 'PROJECT_CONTEXT_LIMIT' ? { code: result.code } : {});
+  if (!result.ok) throw Object.assign(new Error(result.error), ['PROJECT_CONTEXT_LIMIT', 'CREDENTIAL_TARGET_CONFIRMATION_REQUIRED'].includes(result.code) ? { code: result.code } : {});
   return result.data;
 };
 const byId = (collection, id) => data[collection].find((item) => item.id === id);
@@ -72,7 +72,7 @@ async function refresh() {
       const epoch = ui.dataEpoch;
       const next = await api('state.get');
       if (epoch !== ui.dataEpoch) { ui.refreshPending = true; continue; }
-      for (const key of ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets', 'documents', 'projects', 'planVersions', 'batchRuns', 'batchOutputs']) data[key] = Array.isArray(next[key]) ? [...next[key]] : [];
+      for (const key of ['providers', 'models', 'protocols', 'conversations', 'messages', 'tasks', 'assets', 'documents', 'projects', 'planVersions', 'batchRuns', 'batchOutputs']) data[key] = Array.isArray(next[key]) ? [...next[key]] : [];
       data.settings = next.settings || {};
       batchUI.reconcile();
       // A state event may have started before task.submit returned. Keep each
@@ -274,7 +274,7 @@ function renderProviders() {
   $('provider-stats').innerHTML = `<div class="stat"><small>已配置供应商</small><strong>${data.providers.length}</strong></div><div class="stat"><small>可选模型</small><strong>${available}</strong></div><div class="stat"><small>密钥保存方式</small><strong class="text">系统安全存储加密</strong></div>`;
   $('provider-list').innerHTML = data.providers.map((provider) => {
     const models = data.models.filter((model) => model.providerId === provider.id);
-    return `<article class="provider-card ${provider.enabled ? '' : 'disabled'}"><div class="provider-heading"><div class="provider-mark" aria-hidden="true">◇</div><div><h2>${escapeHtml(provider.name)}</h2><small>OpenAI 兼容接口</small></div><span class="status ${provider.enabled ? 'success' : ''}">${provider.enabled ? '已启用' : '已停用'}</span></div><code class="provider-url">${escapeHtml(provider.baseUrl)}</code><div class="provider-key">密钥：${provider.hasKey ? '已加密保存 · 不回显' : '尚未配置'}</div><div class="models-list">${models.map((model) => `<div class="model-row ${model.enabled ? '' : 'disabled'}"><div class="model-row-content"><b>${escapeHtml(model.name)}</b><small>${escapeHtml(model.modelId)}</small></div><span class="model-kind">${model.kind === 'image' ? '生图' : '对话'}${model.enabled ? '' : ' · 停用'}</span><button type="button" class="text-button" data-edit-model="${escapeHtml(model.id)}">编辑</button><button type="button" class="text-button danger" data-delete-model="${escapeHtml(model.id)}">删除</button></div>`).join('') || '<div class="muted small">尚未添加模型</div>'}</div><button type="button" class="text-button add-model" data-add-model="${escapeHtml(provider.id)}">＋ 手动添加模型</button><div class="provider-actions"><button type="button" class="button" data-test-provider="${escapeHtml(provider.id)}">测试连接</button><button type="button" class="button" data-edit-provider="${escapeHtml(provider.id)}">编辑</button><button type="button" class="button" data-toggle-provider="${escapeHtml(provider.id)}">${provider.enabled ? '停用' : '启用'}</button><button type="button" class="button danger" data-delete-provider="${escapeHtml(provider.id)}">删除</button></div></article>`;
+    return `<article class="provider-card ${provider.enabled ? '' : 'disabled'}"><div class="provider-heading"><div class="provider-mark" aria-hidden="true">◇</div><div><h2>${escapeHtml(provider.name)}</h2><small>${escapeHtml((data.protocols || []).find(p => p.id === provider.protocol)?.label || (provider.protocol && provider.protocol !== 'openai' ? provider.protocol : 'OpenAI Chat Completions'))}</small></div><span class="status ${provider.enabled ? 'success' : ''}">${provider.enabled ? '已启用' : '已停用'}</span></div><code class="provider-url">${escapeHtml(provider.baseUrl)}</code><div class="provider-key">密钥：${provider.hasKey ? '已加密保存 · 不回显' : '尚未配置'}</div><div class="models-list">${models.map((model) => `<div class="model-row ${model.enabled ? '' : 'disabled'}"><div class="model-row-content"><b>${escapeHtml(model.name)}</b><small>${escapeHtml(model.modelId)}</small></div><span class="model-kind">${model.kind === 'image' ? '生图' : '对话'}${model.enabled ? '' : ' · 停用'} · ${escapeHtml((data.protocols || []).find(p => p.id === model.protocol)?.label || (model.protocol && model.protocol !== 'openai' ? model.protocol : model.kind === 'image' ? 'OpenAI Images' : 'OpenAI Chat Completions'))}</span><button type="button" class="text-button" data-edit-model="${escapeHtml(model.id)}">编辑</button><button type="button" class="text-button danger" data-delete-model="${escapeHtml(model.id)}">删除</button></div>`).join('') || '<div class="provider-empty-badge">待配置模型</div>'}</div><button type="button" class="text-button add-model" data-add-model="${escapeHtml(provider.id)}">＋ 手动添加模型</button><div class="provider-actions"><button type="button" class="button" data-test-provider="${escapeHtml(provider.id)}">测试连接</button><button type="button" class="button" data-edit-provider="${escapeHtml(provider.id)}">编辑</button><button type="button" class="button" data-toggle-provider="${escapeHtml(provider.id)}">${provider.enabled ? '停用' : '启用'}</button><button type="button" class="button danger" data-delete-provider="${escapeHtml(provider.id)}">删除</button></div></article>`;
   }).join('') || '<div class="empty-state"><h2>连接你的第一个供应商</h2><p>填写 API 地址与密钥，再添加你要使用的模型。</p><button type="button" class="button primary" data-action="add-provider">＋ 添加供应商</button></div>';
 }
 
@@ -428,37 +428,56 @@ function openEditor(title, content) {
 }
 
 function providerEditor(id) {
-  const provider = id ? byId('providers', id) : null;
-  openEditor(provider ? '编辑供应商' : '添加供应商', `<form id="provider-form" class="modal-form"><label class="form-field"><span>显示名称</span><input name="name" required maxlength="80" value="${escapeHtml(provider?.name || '')}" placeholder="例如：我的 OpenAI"></label><label class="form-field"><span>API 基础地址</span><input name="baseUrl" type="url" required maxlength="2048" value="${escapeHtml(provider?.baseUrl || 'https://api.openai.com/v1')}" placeholder="https://api.openai.com/v1"><small class="field-help">填写包含 /v1 的基础地址；请勿填写完整的 /chat/completions 或 /images/generations 路径。</small></label><label class="form-field"><span>API 协议</span><select disabled><option>OpenAI 兼容 · 对话与图片接口</option></select></label><label class="form-field"><span>API 密钥${provider?.hasKey ? ' · 已保存' : ''}</span><input name="apiKey" type="password" autocomplete="new-password" spellcheck="false" ${provider?.hasKey ? '' : 'required'} placeholder="${provider?.hasKey ? '留空保留原密钥；输入内容将替换' : '输入供应商提供的 API 密钥'}"><small class="field-help">保存后通过系统安全存储加密，界面不会回显完整密钥。</small></label>${provider ? `<small class="field-help">供应商 ID：${escapeHtml(provider.id)}</small>` : ''}<label class="checkbox-field"><input name="enabled" type="checkbox" ${provider?.enabled === false ? '' : 'checked'}>启用该供应商</label><div id="form-error" class="form-error" hidden></div><div class="modal-footer"><button type="button" class="button" data-action="close-editor">取消</button><button type="submit" class="button primary">保存供应商</button></div></form>`);
-  $('provider-form').addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const values = new FormData(form);
-    const payload = { ...(provider ? { id: provider.id } : {}), name: values.get('name').trim(), baseUrl: values.get('baseUrl').trim(), enabled: values.has('enabled') };
-    if (values.get('apiKey')) payload.apiKey = values.get('apiKey');
-    await saveForm(form, 'provider.save', payload, '供应商已保存，可以继续添加模型。');
-  });
+  providerUI?.open(id);
 }
 
 function modelEditor(providerId, id) {
+  providerUI?.close();
   const model = id ? byId('models', id) : null;
   const provider = byId('providers', providerId || model?.providerId);
   if (!provider) return;
-  openEditor(model ? '编辑模型' : '手动添加模型', `<form id="model-form" class="modal-form"><p class="field-help">供应商：${escapeHtml(provider.name)}。实际模型 ID 请按供应商提供的名称填写。</p><label class="form-field"><span>显示名称</span><input name="name" required maxlength="80" value="${escapeHtml(model?.name || '')}" placeholder="例如：我的创作模型"></label><label class="form-field"><span>实际模型 ID</span><input name="modelId" required maxlength="200" value="${escapeHtml(model?.modelId || '')}" placeholder="填写供应商的 model 参数" autocomplete="off" spellcheck="false"></label><label class="form-field"><span>请求类型</span><select name="kind" id="model-kind"><option value="chat" ${model?.kind !== 'image' ? 'selected' : ''}>文字对话 · Chat Completions</option><option value="image" ${model?.kind === 'image' ? 'selected' : ''}>图片生成 · Images</option></select></label><div id="model-image-options" ${model?.kind === 'image' ? '' : 'hidden'}><label class="form-field"><span>支持的图片尺寸</span><input name="sizes" value="${escapeHtml((model?.sizes?.length ? model.sizes : ['1024x1024', '1536x1024', '1024x1536']).join(', '))}" placeholder="1024x1024, 1536x1024, 1024x1536"><small class="field-help">使用英文逗号分隔；请只填写当前模型支持的尺寸。可填写 auto。</small></label><label class="form-field"><span>支持的画质（可留空）</span><input name="qualities" value="${escapeHtml((model?.qualities || []).join(', '))}" placeholder="auto, low, medium, high, standard, hd"><small class="field-help">只填写供应商明确支持的值，以英文逗号分隔。留空兼容旧模型，不向上游发送 quality。</small></label><label class="form-field"><span>单次最多生成张数</span><input name="maxImages" type="number" min="1" max="10" value="${Number(model?.maxImages) || 1}"></label></div><label class="checkbox-field" id="model-vision-option" ${model?.kind === 'image' ? 'hidden' : ''}><input name="vision" type="checkbox" ${model?.vision ? 'checked' : ''}>支持图片理解（用于截图分析；请按供应商能力开启）</label><label class="checkbox-field" id="model-stream-option" ${model?.kind === 'image' ? 'hidden' : ''}><input name="stream" type="checkbox" ${model?.stream === false ? '' : 'checked'}>支持流式文字回复</label><div id="model-stream-usage-option" ${model?.kind === 'image' ? 'hidden' : ''}><label class="checkbox-field"><input name="streamUsage" type="checkbox" ${model?.streamUsage ? 'checked' : ''}>请求流式 token 用量</label><small class="field-help">仅对支持 stream_options.include_usage 的对话接口开启；未返回的用量显示“未提供”，不估算费用。</small></div><div id="model-reference-option" ${model?.kind === 'image' ? '' : 'hidden'}><label class="checkbox-field"><input name="referenceImages" type="checkbox" ${model?.referenceImages ? 'checked' : ''}>支持参考图输入</label><small class="field-help">仅对已确认支持图片编辑接口的模型启用参考图。</small></div><label class="checkbox-field"><input name="enabled" type="checkbox" ${model?.enabled === false ? '' : 'checked'}>启用该模型</label><div id="form-error" class="form-error" hidden></div><div class="modal-footer"><button type="button" class="button" data-action="close-editor">取消</button><button type="submit" class="button primary">保存模型</button></div></form>`);
-  $('model-kind').addEventListener('change', () => {
-    const image = $('model-kind').value === 'image';
+  const protocols = data.protocols?.length ? data.protocols : [
+    { id: 'openai-chat', label: 'OpenAI Chat Completions', kinds: ['chat'] },
+    { id: 'openai-responses', label: 'OpenAI Responses', kinds: ['chat'] },
+    { id: 'anthropic', label: 'Anthropic Messages', kinds: ['chat'] },
+    { id: 'gemini', label: 'Gemini API', kinds: ['chat', 'image'] },
+    { id: 'openai-images', label: 'OpenAI Images', kinds: ['image'] },
+  ];
+  const legacyProtocol = kind => kind === 'image' ? 'openai-images' : 'openai-chat';
+  const initialProtocol = model ? (!model.protocol || model.protocol === 'openai' ? legacyProtocol(model.kind) : model.protocol) : (provider.protocol && provider.protocol !== 'openai' ? provider.protocol : 'openai-chat');
+  const initialKind = model?.kind || protocols.find(p => p.id === initialProtocol)?.kinds[0] || 'chat';
+  const nativeImage = initialProtocol === 'gemini';
+  const defaults = protocol => protocol === 'gemini' ? { sizes: ['1:1'], qualities: ['1K', '2K', '4K'], maxImages: 1 } : { sizes: ['1024x1024', '1536x1024', '1024x1536'], qualities: [], maxImages: 1 };
+  const imageDefaults = defaults(initialProtocol);
+  openEditor(model ? '编辑模型' : '手动添加模型', `<form id="model-form" class="modal-form"><p class="field-help">供应商：${escapeHtml(provider.name)}。实际模型 ID 请按供应商提供的名称填写。</p><label class="form-field"><span>显示名称</span><input name="name" required maxlength="80" value="${escapeHtml(model?.name || '')}" placeholder="例如：我的创作模型"></label><label class="form-field"><span>实际模型 ID</span><input name="modelId" required maxlength="200" value="${escapeHtml(model?.modelId || '')}" placeholder="填写供应商的 model 参数" autocomplete="off" spellcheck="false"></label><label class="form-field"><span>用途</span><select name="kind" id="model-kind"><option value="chat" ${initialKind === 'chat' ? 'selected' : ''}>文字对话</option><option value="image" ${initialKind === 'image' ? 'selected' : ''}>图片生成</option></select></label><label class="form-field"><span>调用协议</span><select name="protocol" id="model-protocol">${protocols.map(p => `<option value="${escapeHtml(p.id)}" ${p.id === initialProtocol ? 'selected' : ''}>${escapeHtml(p.label)}</option>`).join('')}</select></label><div id="model-image-options" ${initialKind === 'image' ? '' : 'hidden'}><label class="form-field"><span id="model-sizes-label">${nativeImage ? '支持的宽高比' : '支持的图片尺寸'}</span><input id="model-sizes" name="sizes" value="${escapeHtml((model?.sizes?.length ? model.sizes : imageDefaults.sizes).join(', '))}"><small id="model-sizes-help" class="field-help">${nativeImage ? '以逗号分隔，例如 1:1, 16:9, 9:16。' : '以逗号分隔，例如 1024x1024, 1536x1024, 1024x1536，也可填写 auto。'}</small></label><label class="form-field"><span id="model-qualities-label">${nativeImage ? '分辨率（1K、2K、4K）' : '支持的画质（可留空）'}</span><input id="model-qualities" name="qualities" value="${escapeHtml((model?.qualities || imageDefaults.qualities).join(', '))}"><small class="field-help">只填写供应商明确支持的值，以英文逗号分隔；留空不发送画质参数。</small></label><label class="form-field"><span>单次最多生成张数</span><input id="model-max-images" name="maxImages" type="number" min="1" max="${nativeImage ? 1 : 10}" ${nativeImage ? 'readonly' : ''} value="${Number(model?.maxImages) || 1}"></label></div><label class="form-field" id="model-token-option" ${initialProtocol === 'anthropic' ? '' : 'hidden'}><span>最大输出 Token 数</span><input name="maxOutputTokens" type="number" min="1" step="1" value="${Number(model?.maxOutputTokens) || 4096}"></label><label class="checkbox-field" id="model-vision-option" ${initialKind === 'image' ? 'hidden' : ''}><input name="vision" type="checkbox" ${model?.vision ? 'checked' : ''}>支持图片理解（用于截图分析；请按供应商能力开启）</label><label class="checkbox-field" id="model-stream-option" ${initialKind === 'image' ? 'hidden' : ''}><input name="stream" type="checkbox" ${model?.stream === false ? '' : 'checked'}>支持流式回复</label><label class="checkbox-field" id="model-stream-usage-option" ${initialKind === 'chat' && initialProtocol === 'openai-chat' ? '' : 'hidden'}><input name="streamUsage" type="checkbox" ${model?.streamUsage ? 'checked' : ''}>流式回复返回用量（需供应商支持）</label><label class="checkbox-field" id="model-reference-option" ${initialKind === 'image' ? '' : 'hidden'}><input name="referenceImages" type="checkbox" ${model?.referenceImages ? 'checked' : ''}>支持参考图编辑</label><label class="checkbox-field"><input name="enabled" type="checkbox" ${model?.enabled === false ? '' : 'checked'}>启用该模型</label><div id="form-error" class="form-error" hidden></div><div class="modal-footer"><button type="button" class="button" data-action="close-editor">取消</button><button type="submit" class="button primary">保存模型</button></div></form>`);
+  function updateOptions(source) {
+    const kindInput = $('model-kind'), protocolInput = $('model-protocol');
+    if (source === 'kind' && !protocols.find(p => p.id === protocolInput.value)?.kinds.includes(kindInput.value)) protocolInput.value = legacyProtocol(kindInput.value);
+    if (source === 'protocol' && !protocols.find(p => p.id === protocolInput.value)?.kinds.includes(kindInput.value)) kindInput.value = protocols.find(p => p.id === protocolInput.value)?.kinds[0] || 'chat';
+    const image = kindInput.value === 'image', native = protocolInput.value === 'gemini';
     $('model-image-options').hidden = !image;
     $('model-vision-option').hidden = image;
     $('model-stream-option').hidden = image;
-    $('model-stream-usage-option').hidden = image;
+    $('model-stream-usage-option').hidden = image || protocolInput.value !== 'openai-chat';
     $('model-reference-option').hidden = !image;
-  });
-  $('model-form').addEventListener('submit', async (event) => {
+    $('model-token-option').hidden = protocolInput.value !== 'anthropic';
+    $('model-sizes-label').textContent = native ? '支持的宽高比' : '支持的图片尺寸';
+    $('model-sizes-help').textContent = native ? '以逗号分隔，例如 1:1, 16:9, 9:16。' : '以逗号分隔，例如 1024x1024, 1536x1024, 1024x1536，也可填写 auto。';
+    $('model-qualities-label').textContent = native ? '分辨率（1K、2K、4K）' : '支持的画质（可留空）';
+    $('model-max-images').max = native ? '1' : '10'; $('model-max-images').readOnly = native;
+    if (image) { const options = defaults(protocolInput.value); $('model-sizes').value = options.sizes.join(', '); $('model-qualities').value = options.qualities.join(', '); $('model-max-images').value = String(options.maxImages); }
+  }
+  $('model-kind').addEventListener('change', () => updateOptions('kind'));
+  $('model-protocol').addEventListener('change', () => updateOptions('protocol'));
+  $('model-form').addEventListener('submit', async event => {
     event.preventDefault();
-    const form = event.currentTarget;
-    const values = new FormData(form);
-    const kind = values.get('kind');
-    const payload = { ...(model ? { id: model.id } : {}), providerId: provider.id, name: values.get('name').trim(), modelId: values.get('modelId').trim(), kind, vision: kind === 'chat' && values.has('vision'), stream: kind === 'chat' && values.has('stream'), streamUsage: kind === 'chat' && values.has('streamUsage'), qualities: kind === 'image' ? values.get('qualities').split(/[,，\n]/).map((quality) => quality.trim()).filter(Boolean) : [], referenceImages: kind === 'image' && values.has('referenceImages'), sizes: kind === 'image' ? values.get('sizes').split(/[,，\n]/).map((size) => size.trim()).filter(Boolean) : [], maxImages: kind === 'image' ? Number(values.get('maxImages')) : 1, enabled: values.has('enabled') };
+    const form = event.currentTarget, values = new FormData(form), kind = values.get('kind');
+    const protocol = values.get('protocol') || legacyProtocol(kind);
+    const payload = { ...(model ? { id: model.id } : {}), providerId: provider.id, name: values.get('name').trim(), modelId: values.get('modelId').trim(), kind, protocol,
+      vision: kind === 'chat' && values.has('vision'), stream: kind === 'chat' && values.has('stream'), streamUsage: kind === 'chat' && protocol === 'openai-chat' && values.has('streamUsage'),
+      qualities: kind === 'image' ? values.get('qualities').split(/[,，\n]/).map(v => v.trim()).filter(Boolean) : [], referenceImages: kind === 'image' && values.has('referenceImages'),
+      sizes: kind === 'image' ? values.get('sizes').split(/[,，\n]/).map(v => v.trim()).filter(Boolean) : [], maxImages: kind === 'image' ? protocol === 'gemini' ? 1 : Number(values.get('maxImages')) : 1,
+      ...(protocol === 'anthropic' ? { maxOutputTokens: Number(values.get('maxOutputTokens')) || 4096 } : {}), enabled: values.has('enabled') };
     await saveForm(form, 'model.save', payload, '模型已保存。');
   });
 }
@@ -625,6 +644,7 @@ async function handleClick(event) {
     if (d.mode) { await setMode(d.mode); return; }
     if (d.conversation) { await openConversation(d.conversation); return; }
     if (d.prompt) { if (!await setMode(d.kind)) return; $('prompt').value = d.prompt; ui.requestId = null; renderComposer(); $('prompt').focus(); return; }
+    if (d.providerAction) { await providerUI?.click(d); return; }
     if (d.editProvider) { providerEditor(d.editProvider); return; }
     if (d.addModel) { modelEditor(d.addModel); return; }
     if (d.editModel) { modelEditor(null, d.editModel); return; }
@@ -639,7 +659,7 @@ async function handleClick(event) {
     }
     if (d.toggleProvider) {
       const provider = byId('providers', d.toggleProvider);
-      await api('provider.save', { id: provider.id, name: provider.name, baseUrl: provider.baseUrl, enabled: !provider.enabled });
+      await api('provider.save', { id: provider.id, name: provider.name, baseUrl: provider.baseUrl, protocol: provider.protocol, enabled: !provider.enabled });
       await refresh();
       return;
     }
@@ -680,7 +700,7 @@ async function handleClick(event) {
       case 'new-image': await newConversation('image'); break;
       case 'open-providers': showView('providers'); break;
       case 'add-provider': providerEditor(); break;
-      case 'close-editor': $('editor-dialog').close(); break;
+      case 'close-editor': if (!providerUI?.current()?.saving) { providerUI?.close(); $('editor-dialog').close(); } break;
       case 'close-image': $('image-dialog').close(); break;
       case 'delete-conversation': await deleteConversation(ui.conversationId); break;
       case 'open-data-directory': await api('settings.openDataDirectory'); break;
@@ -735,8 +755,12 @@ function receiveEvent(event) {
   }
 }
 
+const providerUI = typeof createProviderEditor === 'function' ? createProviderEditor({ $, data, api, refresh, openEditor, escapeHtml, toast, confirmAction }) : null;
 const batchUI = createBatchUI({ $, data, ui, api, refresh, showView, escapeHtml, toast, confirmAction, renderTask, safeAssetUrl, formatTime });
 document.addEventListener('click', handleClick);
+document.addEventListener('input', event => { if (event.target.dataset?.providerField || event.target.dataset?.modelField) providerUI?.input(event.target); });
+document.addEventListener('change', event => { if (event.target.tagName === 'SELECT' && (event.target.dataset?.providerField || event.target.dataset?.modelField)) providerUI?.input(event.target); });
+$('editor-dialog').addEventListener('cancel', event => { if (providerUI?.current()?.saving) event.preventDefault(); else providerUI?.close(); });
 document.addEventListener('input', event => { if (event.target.dataset && Object.keys(event.target.dataset).some(k => k.startsWith('batch'))) batchUI.input(event.target); });
 document.addEventListener('change', event => { if (event.target.tagName === 'SELECT' && event.target.dataset && Object.keys(event.target.dataset).some(k => k.startsWith('batch'))) batchUI.input(event.target); });
 document.addEventListener('keydown', event => { if (event.target.dataset?.batchField === 'chatPrompt' && event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); batchUI.click({ batchAction: 'send' }); } });
@@ -755,7 +779,7 @@ $('confirm-ok').addEventListener('click', () => finishConfirm(true));
 $('confirm-cancel').addEventListener('click', () => finishConfirm(false));
 $('confirm-dialog').addEventListener('cancel', (event) => { event.preventDefault(); finishConfirm(false); });
 $('editor-dialog').addEventListener('close', () => {
-  if (!$('editor-dialog').open) $('editor-content').replaceChildren();
+  if (!$('editor-dialog').open) { providerUI?.close(); $('editor-content').replaceChildren(); }
 });
 
 (async () => {

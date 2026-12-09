@@ -8,6 +8,7 @@ const { TextDecoder } = require('node:util');
 const { validatePlan, planChecksum } = require('./plan.cjs');
 const { validateBaseUrl } = require('./network.cjs');
 const { FIELDS: MATERIAL_FIELDS } = require('./material-batches.cjs');
+const { checkRefinementRelations } = require('./refinement-backup.cjs');
 
 const FORMAT = 'imagine-workbench-backup';
 const VERSION = 1;
@@ -17,7 +18,8 @@ const TABLES = ['providers', 'models', 'conversations', 'messages', 'tasks', 'as
 const OPTIONAL_TABLES = new Set(['projects', 'planVersions', 'batchRuns', 'batchOutputs', 'documents']);
 const RUN_STATUSES = ['running', 'pausing', 'paused', 'completed', 'cancelled'];
 const SAVE_STATUSES = ['pending', 'saving', 'saved', 'failed', 'skipped'];
-const QUALITIES = ['auto', 'low', 'medium', 'high', 'standard', 'hd'];
+const { normalizeProtocol, modelProtocol, validateModelProtocol, imageQualities, isImageSize } = require('./protocols.cjs');
+const requestProtocol = (model, provider) => model.protocol && model.protocol !== 'openai' ? modelProtocol(model) : provider.protocol;
 const MAX_IMAGE = 20 * 1024 * 1024;
 const MAX_CREDENTIAL = 32 * 1024;
 const MAX_MANIFEST = 8 * 1024 * 1024;
@@ -156,7 +158,7 @@ function checkMaterials(record) {
 function checkRecord(record, table) {
   if (!object(record)) fail('备份记录必须是对象。');
   checkId(record.id);
-  for (const key of ['providerId', 'modelBindingId', 'conversationId', 'taskId', 'requestId', 'userMessageId', 'assistantMessageId', 'materialBatchId', 'requestedMaterialBatchId']) {
+  for (const key of ['providerId', 'modelBindingId', 'conversationId', 'taskId', 'requestId', 'userMessageId', 'assistantMessageId', 'materialBatchId', 'requestedMaterialBatchId', 'functionBatchId']) {
     if (own(record, key) && record[key] !== null) checkId(record[key]);
   }
   for (const key of ['name', 'title', 'modelId', 'upstreamModel', 'content', 'error', 'prompt', 'protocol', 'status', 'createdAt', 'updatedAt']) optionalType(record, key, 'string');
@@ -181,14 +183,17 @@ function checkRecord(record, table) {
     for (const key of ['providerId', 'modelBindingId']) if (own(record.snapshot, key)) checkId(record.snapshot[key]);
     if (own(record.snapshot, 'kind') && !['chat', 'image'].includes(record.snapshot.kind)) fail('历史快照类型无效。');
   }
+  if (table === 'providers' && record.protocol) normalizeProtocol(record.protocol);
   if (table === 'models') {
+    if (record.protocol && record.kind) validateModelProtocol(record.protocol, record.kind);
+    if (own(record, 'maxOutputTokens') && (!Number.isSafeInteger(record.maxOutputTokens) || record.maxOutputTokens < 1 || record.maxOutputTokens > 1048576)) fail('备份模型输出上限无效。');
     if (own(record, 'kind') && !['chat', 'image'].includes(record.kind)) fail('备份模型类型无效。');
-    if (own(record, 'sizes') && (!Array.isArray(record.sizes) || record.sizes.length > 20 || record.sizes.some(size => typeof size !== 'string' || !/^(auto|[1-9]\d{1,4}x[1-9]\d{1,4})$/.test(size)))) fail('备份模型图片尺寸无效。');
-    if (own(record, 'maxImages') && (!Number.isInteger(record.maxImages) || record.maxImages < 1 || record.maxImages > 10)) fail('备份模型图片数量无效。');
+    if (own(record, 'sizes') && (!Array.isArray(record.sizes) || record.sizes.length > 20 || record.sizes.some(size => !isImageSize(size, modelProtocol(record))))) fail('备份模型图片尺寸无效。');
+    if (own(record, 'maxImages') && (!Number.isInteger(record.maxImages) || record.maxImages < 1 || record.maxImages > (modelProtocol(record) === 'gemini' ? 1 : 10))) fail('备份模型图片数量无效。');
     if (own(record, 'qualities')) {
       const qualities = record.qualities;
-      if (!Array.isArray(qualities) || qualities.length > QUALITIES.length ||
-          qualities.some(quality => typeof quality !== 'string' || !QUALITIES.includes(quality)) ||
+      if (!Array.isArray(qualities) || qualities.length > imageQualities(modelProtocol(record)).length ||
+          qualities.some(quality => typeof quality !== 'string' || !imageQualities(modelProtocol(record)).includes(quality)) ||
           new Set(qualities).size !== qualities.length) fail('备份模型画质列表无效。');
     }
   }
@@ -235,30 +240,49 @@ function checkMaterialBatchRelations(maps) {
   const required = (table, id) => { checkId(id); const row = maps[table].get(id); if (!row) fail('备份素材批次关联不存在。'); return row; };
   const batchOf = (record, project) => {
     if (!project.materialBatches) {
-      if (record.materialBatchId) fail('备份记录引用了不存在的素材批次。');
+      if (record.materialBatchId || record.functionBatchId) fail('备份记录引用了不存在的素材批次。');
       return null;
     }
     const batchId = record.materialBatchId || project.materialBatches[0].id;
     const batch = project.materialBatches.find(row => row.id === batchId);
     if (!batch) fail('备份素材批次不属于此项目。');
+    if (record.functionBatchId != null && (!project.functionBatches || record.functionBatchId !== batch.functionBatchId)) fail('备份功能批次归属不一致。');
     return batch;
   };
   const sameBatch = (record, other, project) => {
     if (batchOf(record, project)?.id !== batchOf(other, project)?.id) fail('备份记录素材批次关联不一致。');
   };
-  const allIds = new Set(), requests = new Set();
+  const allIds = new Set(), requests = new Set(), functionRequests = new Set();
   for (const project of maps.projects.values()) {
     if (!own(project, 'materialBatches')) {
-      if (project.activeBatchId || project.resultSelections || project.outputChoices) fail('备份项目缺少素材批次。');
+      if (project.activeBatchId || project.resultSelections || project.outputChoices || own(project, 'functionBatches') || own(project, 'activeFunctionBatchId')) fail('备份项目缺少素材批次。');
       continue;
     }
     if (!Array.isArray(project.materialBatches) || !project.materialBatches.length || project.materialBatches.length > MAX_ENTRIES) fail('备份素材批次列表无效。');
+    const owners = new Map();
+    if (own(project, 'functionBatches')) {
+      if (!Array.isArray(project.functionBatches) || !project.functionBatches.length || project.functionBatches.length > MAX_ENTRIES) fail('备份功能批次列表无效。');
+      const functionNumbers = new Set();
+      for (const owner of project.functionBatches) {
+        if (!object(owner)) fail('备份功能批次格式无效。');
+        checkId(owner.id); checkId(owner.activeMaterialBatchId);
+        if (allIds.has(owner.id) || owners.has(owner.id) || !Number.isSafeInteger(owner.number) || owner.number < 1 || functionNumbers.has(owner.number)) fail('备份功能批次标识或编号重复无效。');
+        if (typeof owner.name !== 'string' || !owner.name.trim() || owner.name.length > 100 || !Number.isFinite(Date.parse(owner.createdAt))) fail('备份功能批次名称或时间无效。');
+        if (owner.deleted !== undefined && typeof owner.deleted !== 'boolean' || owner.deleted && !Number.isFinite(Date.parse(owner.deletedAt))) fail('备份功能批次删除状态无效。');
+        if (owner.requestId !== undefined) { checkId(owner.requestId); if (functionRequests.has(owner.requestId)) fail('备份功能批次请求标识重复。'); functionRequests.add(owner.requestId); }
+        owners.set(owner.id, owner); allIds.add(owner.id); functionNumbers.add(owner.number);
+      }
+      if (!owners.has(project.activeFunctionBatchId) || owners.get(project.activeFunctionBatchId).deleted) fail('备份当前功能批次不存在。');
+    } else if (own(project, 'activeFunctionBatchId')) fail('备份当前功能批次不存在。');
     const numbers = new Set();
     for (const batch of project.materialBatches) {
       if (!object(batch)) fail('备份素材批次格式无效。');
       checkId(batch.id);
-      if (allIds.has(batch.id) || !Number.isSafeInteger(batch.number) || batch.number < 1 || numbers.has(batch.number)) fail('备份素材批次标识或编号重复无效。');
-      allIds.add(batch.id); numbers.add(batch.number);
+      const numberKey = owners.size ? `${batch.functionBatchId}:${batch.number}` : batch.number;
+      if (owners.size && !owners.has(batch.functionBatchId) || !owners.size && batch.functionBatchId) fail('备份素材清单功能批次归属无效。');
+      if (batch.deleted !== undefined && typeof batch.deleted !== 'boolean' || batch.deleted && !Number.isFinite(Date.parse(batch.deletedAt))) fail('备份素材清单删除状态无效。');
+      if (allIds.has(batch.id) || !Number.isSafeInteger(batch.number) || batch.number < 1 || numbers.has(numberKey)) fail('备份素材批次标识或编号重复无效。');
+      allIds.add(batch.id); numbers.add(numberKey);
       if (typeof batch.name !== 'string' || !batch.name.trim() || batch.name.length > 100 || !Number.isFinite(Date.parse(batch.createdAt))) fail('备份素材批次名称或时间无效。');
       if (batch.requestId !== undefined) { checkId(batch.requestId); if (requests.has(batch.requestId)) fail('备份素材批次请求标识重复。'); requests.add(batch.requestId); }
       if (!Array.isArray(batch.materials)) fail('备份素材清单缺失。');
@@ -288,13 +312,16 @@ function checkMaterialBatchRelations(maps) {
         const output = required('batchOutputs', outputId);
         if (!['adopt', 'keep'].includes(action) || output.projectId !== project.id || batchOf(output, project).id !== batch.id || output.generationStatus !== 'succeeded' || !output.assetId) fail('备份素材批次输出选择无效。');
       }
-      for (const [itemId, selection] of Object.entries(batch.resultSelections)) {
+      if (batch.versionResultSelections !== undefined && !object(batch.versionResultSelections)) fail('备份文档版本结果选择格式无效。');
+      const validateSelection = (itemId, selection, version) => {
         checkId(itemId);
         if (!object(selection) || !['generated', 'reuse'].includes(selection.type) || !Number.isFinite(Date.parse(selection.chosenAt))) fail('备份素材批次结果指针无效。');
         const output = required('batchOutputs', selection.outputId), origin = batchOf(output, project);
         if (output.projectId !== project.id || output.generationStatus !== 'succeeded' || !output.assetId) fail('备份素材批次采用结果无效。');
+        if (version && !version.items.some(item => item.itemId === itemId)) fail('备份文档版本结果条目无效。');
         if (selection.type === 'generated') {
           if (origin.id !== batch.id || output.itemId !== itemId || batch.outputChoices[output.id] !== 'adopt') fail('备份素材批次当前输出关联无效。');
+          if (version && (output.planVersionId || required('batchRuns', output.runId).planVersionId) !== version.id) fail('备份输出不属于所选文档版本。');
         } else {
           if (origin.outputChoices[output.id] !== 'adopt') fail('备份素材复用来源尚未采用。');
           let generated = output; const seen = new Set();
@@ -303,17 +330,32 @@ function checkMaterialBatchRelations(maps) {
             generated = required('batchOutputs', generated.reusedFrom);
           }
           const originRun = required('batchRuns', generated.runId), originItem = originRun.items.find(row => row.itemId === generated.itemId);
-          // New choices carry the immutable acceptance version. For pre-field data,
-          // only a compatible target version that existed when chosen is evidence.
           const targetVersions = selection.targetPlanVersionId ? [required('planVersions', selection.targetPlanVersionId)] : [...maps.planVersions.values()].filter(v => Date.parse(v.createdAt) <= Date.parse(selection.chosenAt));
           const target = targetVersions.find(v => v.projectId === project.id && batchOf(v, project).id === batch.id && v.items.some(row => row.itemId === itemId && row.size === originItem?.size));
           if (!target || selection.targetPlanVersionId && selection.targetSize !== originItem?.size || selection.targetSize !== undefined && selection.targetSize !== originItem?.size) fail('备份素材复用接受时的目标尺寸不兼容或关联无效。');
+          if (version && (selection.targetPlanVersionId !== version.id || selection.targetSize !== version.items.find(item => item.itemId === itemId)?.size)) fail('备份复用结果的目标文档版本无效。');
         }
+      };
+      for (const [itemId, selection] of Object.entries(batch.resultSelections)) validateSelection(itemId, selection);
+      for (const [versionId, selections] of Object.entries(batch.versionResultSelections || {})) {
+        const version = required('planVersions', versionId);
+        if (version.projectId !== project.id || batchOf(version, project).id !== batch.id || !object(selections)) fail('备份文档版本结果关联无效。');
+        for (const [itemId, selection] of Object.entries(selections)) validateSelection(itemId, selection, version);
+      }
+    }
+    for (const owner of owners.values()) {
+      const chosen = project.materialBatches.find(batch => batch.id === owner.activeMaterialBatchId);
+      if (!chosen || chosen.functionBatchId !== owner.id || !owner.deleted && chosen.deleted || owner.deleted && project.materialBatches.some(batch => batch.functionBatchId === owner.id && !batch.deleted)) fail('备份功能批次当前清单关联无效。');
+      for (const field of ['draftVersionId', 'confirmedVersionId', 'generationVersionId']) if (own(owner, field) && owner[field] !== null) {
+        const version = required('planVersions', owner[field]);
+        if (version.projectId !== project.id || batchOf(version, project).functionBatchId !== owner.id || version.deletedAt || field !== 'draftVersionId' && !version.confirmedAt) fail('备份功能批次文档关联无效。');
       }
     }
     const active = project.materialBatches.find(batch => batch.id === project.activeBatchId);
-    if (!active) fail('备份当前素材批次不存在。');
+    if (!active || active.deleted || owners.size && active.functionBatchId !== project.activeFunctionBatchId) fail('备份当前素材批次不存在。');
     if (MATERIAL_FIELDS.some(field => JSON.stringify(project[field]) !== JSON.stringify(active[field]))) fail('备份当前素材批次投影不一致。');
+    const activeOwner = owners.get(project.activeFunctionBatchId);
+    if (activeOwner && ['draftVersionId', 'confirmedVersionId', 'generationVersionId'].some(field => own(activeOwner, field) && project[field] !== activeOwner[field])) fail('备份当前文档投影不一致。');
   }
   for (const table of ['planVersions', 'batchRuns', 'batchOutputs', 'tasks', 'messages', 'assets']) for (const row of maps[table].values()) {
     const conversation = row.conversationId && maps.conversations.get(row.conversationId);
@@ -366,6 +408,14 @@ function checkBatchRelations(tables) {
     required('projects', version.projectId);
     const check = validatePlan(version, { preserveFinalPrompts: true });
     if (version.schemaVersion !== 1 || check.structuralErrors.length || version.items.some(item => !item.itemId) || !validHash(version.contentChecksum) || planChecksum(version) !== version.contentChecksum || !Array.isArray(version.validationErrors)) fail('备份计划结构或内容校验无效。');
+    if (own(version, 'materialSnapshot')) {
+      const snapshot = version.materialSnapshot, project = required('projects', version.projectId), source = project.materialBatches?.find(batch => batch.id === version.materialBatchId);
+      if (!object(snapshot) || !source || snapshot.materialBatchId !== source.id || snapshot.functionBatchId !== source.functionBatchId || typeof snapshot.name !== 'string' || !snapshot.name.trim() || snapshot.number !== source.number || typeof snapshot.summary !== 'string' || !quantity(snapshot.expectedCount) || !Array.isArray(snapshot.sourceSnapshot)) fail('备份文档素材快照来源无效。');
+      checkMaterials(snapshot); idArray(snapshot.referenceAssetIds);
+      if (snapshot.referenceAssetIds.length > 4 || snapshot.sourceSnapshot.some(message => !object(message) || !['user', 'assistant', 'system'].includes(message.role) || typeof message.content !== 'string')) fail('备份文档素材快照内容无效。');
+      for (const assetId of snapshot.referenceAssetIds) required('assets', assetId);
+      if (version.materialsRevision !== undefined && snapshot.materialsRevision !== version.materialsRevision) fail('备份文档素材快照版本无效。');
+    }
     const key = `${version.projectId}:${version.version}`;
     if (versions.has(key)) fail('备份包含重复文档版本。'); versions.add(key);
     if (version.confirmedAt !== null && (typeof version.confirmedAt !== 'string' || !Number.isFinite(Date.parse(version.confirmedAt)))) fail('备份计划确认时间无效。');
@@ -391,12 +441,12 @@ function checkBatchRelations(tables) {
     if (!batch || !batch.materials.some(row => row.id === item.itemId) && ![...maps.planVersions.values()].some(v => v.projectId === project.id && v.materialBatchId === batch.id && v.items.some(row => row.itemId === item.itemId))) fail('备份原快照目标素材关联无效。');
     const originBatch = project.materialBatches.find(row => row.id === current.materialBatchId);
     if (originBatch?.outputChoices[current.id] !== 'adopt') fail('备份原快照来源从未采用。');
-    const configuration = value => [value.providerSnapshot.id, value.providerSnapshot.baseUrl, value.providerSnapshot.protocol,
+    const configuration = value => [value.providerSnapshot.id, value.providerSnapshot.baseUrl, requestProtocol(value.modelSnapshot, value.providerSnapshot),
       value.providerSnapshot.credentialRevision || null, value.modelBindingId, value.modelSnapshot.modelId, value.quality];
     if (JSON.stringify(configuration(run)) !== JSON.stringify(configuration(origin)) || JSON.stringify(item.referenceHashes) !== JSON.stringify(original.referenceHashes) || item.reusable) fail('备份原快照请求参数不一致。');
     if (JSON.stringify(item.modelSnapshot) !== JSON.stringify(original.modelSnapshot || origin.modelSnapshot)) fail('备份原快照逐项模型能力不一致。');
     const expectedKey = crypto.createHash('sha256').update(JSON.stringify([item.itemId, item.finalPrompt, run.providerSnapshot.id,
-      run.providerSnapshot.baseUrl, run.providerSnapshot.protocol, run.modelBindingId, run.modelSnapshot.modelId, item.size, run.quality || null, item.referenceHashes])).digest('hex');
+      run.providerSnapshot.baseUrl, requestProtocol(run.modelSnapshot, run.providerSnapshot), run.modelBindingId, run.modelSnapshot.modelId, item.size, run.quality || null, item.referenceHashes])).digest('hex');
     if (item.executionKey !== expectedKey) fail('备份原快照执行校验无效。');
     sourceEdges.set(run.id, [...(sourceEdges.get(run.id) || []), origin.id]);
     return original;
@@ -408,7 +458,7 @@ function checkBatchRelations(tables) {
     if (run.conversationId !== project.conversationId || version.projectId !== project.id || !version.confirmedAt || run.planVersion !== version.version || run.planChecksum !== version.contentChecksum) fail('备份批次版本或项目关联无效。');
     if (!object(run.modelSnapshot) || !object(run.providerSnapshot) || run.modelSnapshot.id !== run.modelBindingId || run.modelSnapshot.providerId !== run.providerSnapshot.id || run.modelSnapshot.kind !== 'image') fail('备份批次模型快照无效。');
     checkId(run.providerSnapshot.id); checkRecord(run.modelSnapshot, 'models'); checkRecord(run.providerSnapshot, 'providers');
-    if (!Array.isArray(run.modelSnapshot.sizes) || !run.modelSnapshot.sizes.length || typeof run.modelSnapshot.modelId !== 'string' || typeof run.providerSnapshot.baseUrl !== 'string' || typeof run.projectName !== 'string' || !Number.isInteger(run.batchSize) || run.batchSize < 1 || run.batchSize > 200 || !['batch', 'continuous'].includes(run.mode) || run.quality !== null && !QUALITIES.includes(run.quality)) fail('备份批次请求配置无效。');
+    if (!Array.isArray(run.modelSnapshot.sizes) || !run.modelSnapshot.sizes.length || typeof run.modelSnapshot.modelId !== 'string' || typeof run.providerSnapshot.baseUrl !== 'string' || typeof run.projectName !== 'string' || !Number.isInteger(run.batchSize) || run.batchSize < 1 || run.batchSize > 200 || !['batch', 'continuous'].includes(run.mode) || run.quality !== null && !imageQualities(modelProtocol(run.modelSnapshot)).includes(run.quality)) fail('备份批次请求配置无效。');
     if (run.outputDirectory !== null && typeof run.outputDirectory !== 'string' || typeof run.outputNeedsSelection !== 'boolean' || !Array.isArray(run.items) || !run.items.length || run.items.length > 200) fail('备份批次目录或条目无效。');
     const itemIds = new Set(), attempts = new Set(), requests = new Set();
     for (const item of run.items) {
@@ -492,7 +542,9 @@ function checkSnapshot(snapshot) {
     }
   }
   checkBatchRelations(snapshot.tables);
-  checkMaterialBatchRelations(Object.fromEntries(TABLES.map(table => [table, new Map((snapshot.tables[table] || []).map(row => [row.id, row]))])));
+  const maps = Object.fromEntries(TABLES.map(table => [table, new Map((snapshot.tables[table] || []).map(row => [row.id, row]))]));
+  checkMaterialBatchRelations(maps);
+  checkRefinementRelations(maps, { fail, checkId, object });
   if (Buffer.byteLength(JSON.stringify(snapshot)) > MAX_DATA) fail('备份数据库超过 64 MB 上限。');
 }
 // JSON.parse silently accepts duplicate object keys. Check lexical object keys

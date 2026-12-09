@@ -163,8 +163,9 @@ for (const [target, mode] of [['marker', 'error'], ['marker', 'exit'], ['markdow
     const x = setup(t);
     const args = { directory: x.directory, projectName: x.projectName, runId: x.runId, safety: x.safety,
       version: 1, markdown: '# Interruption recovery\n\nComplete immutable document', manifest: { runId: x.runId, outputs: [] } };
-    const child = spawnSync(process.execPath, [path.join(__dirname, 'helpers/output-interrupt.cjs'), JSON.stringify(args), target, mode], { encoding: 'utf8', timeout: 10000 });
-    assert.equal(child.status, mode === 'error' ? 0 : 73, child.stderr);
+    const child = spawnSync(process.execPath, [path.join(__dirname, 'helpers/output-interrupt.cjs'), JSON.stringify(args), target, mode], { stdio: 'inherit', timeout: 10000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, mode === 'error' ? 0 : 73);
     const saved = await writeRunDocuments(args);
     assert.equal(fs.readFileSync(saved.markdownPath, 'utf8'), args.markdown);
     assert.deepEqual(JSON.parse(fs.readFileSync(saved.manifestPath, 'utf8')), args.manifest);

@@ -99,9 +99,9 @@ module.exports = async function verifyMaterialBatches(context) {
   for (const image of exported.images) assert.ok(fs.statSync(path.join(context.output, exports[0], image.fileName)).size > 0);
   checks.push('export entire batch writes both current adopted image files and manifest');
   await require('./verify-material-batches-redo-ui.cjs')(context, { projectId: p.id, materialBatchId: first, itemId: firstItem.itemId, adoptedOutputId: changed.candidates[0].id, providerId: provider.id });
-  await click(`[data-batch-action="select-batch"][data-batch-id="${second}"]`);
-  await waitFor(`data.projects.find(p=>p.id===${JSON.stringify(p.id)}).activeBatchId===${JSON.stringify(second)} && !batchUI.current().busy`, 'V2 tab navigation');
-  await check('document.querySelectorAll(".batch-result-card").length === 2 && document.getElementById("batch-content").textContent.includes("来源有新图")', 'batch tab scopes the grid and exposes pinned-source update without applying it');
+  await require('./verify-independent-documents-ui.cjs')(context, { projectId: p.id, first, second, secondVersionId: secondVersion.id });
+  await click('[data-batch-action="tab"][data-tab="run"]');
+  await check('document.querySelectorAll(".batch-result-card").length === 2 && document.getElementById("batch-content").textContent.includes("来源有新图")', 'explicitly handed-off V2 document scopes the grid and exposes pinned-source update without applying it');
   await check(`document.querySelectorAll('[data-batch-select]:checked').length === 1 && !document.querySelector('[data-batch-select="${targetId}"]').checked`, 'new V2 material is selected initially while the pinned reused image remains unselected');
   await screenshot('second-batch');
   window.setSize(900, 680); await waitFor('innerWidth===900', 'minimum desktop viewport');
@@ -109,10 +109,12 @@ module.exports = async function verifyMaterialBatches(context) {
   await screenshot('generation-workspace-900');
   await evaluate('batchUI.click({batchAction:"tab",tab:"plan"})');
   await screenshot('materials-sidebar-900');
+  await require('./verify-function-batches-ui.cjs')(context, { projectId: p.id, returnBatchId: second, reply });
+  await require('./verify-material-refinement-ui.cjs')(context, { projectId: p.id, materialBatchId: second, itemId: targetId });
   const requestsBeforeRestart = calls.length;
   await context.restart();
   const restored = await invoke('project.get', { id: p.id });
-  assert.equal(restored.activeBatchId, second); assert.equal(restored.materialBatches.length, 2);
+  assert.equal(restored.activeBatchId, second); assert.equal(restored.materialBatches.filter(b => !b.deleted).length, 2);
   const restoredFirst = await invoke('batch.results', { projectId: p.id, materialBatchId: first });
   const restoredSecond = await invoke('batch.results', { projectId: p.id, materialBatchId: second });
   assert.equal(restoredFirst.items.find(item => item.itemId === firstItem.itemId).currentOutputId, changed.candidates[0].id);
@@ -121,4 +123,11 @@ module.exports = async function verifyMaterialBatches(context) {
   await evaluate(`batchUI.open(${JSON.stringify(p.id)})`);
   checks.push('fresh service/store and renderer preserve batch selection, adopted image and fixed reuse without a model call');
   await screenshot('restored-batch-900');
+  await click('[data-batch-action="tab"][data-tab="run"]');
+  await click('[data-batch-action="result-detail"][data-item-id="' + targetId + '"]');
+  await click('[data-batch-action="refine-open"]');
+  await check('document.querySelectorAll(".refinement-message.user").length===2', 'single-material refinement conversation survives service and renderer restart');
+  await check('document.querySelector("[data-batch-action=refine-generate]").disabled && document.querySelector(".refinement-suggestion").textContent.includes("本版已提交")', 'restart recovers accepted refinement generation and does not offer a duplicate paid request');
+  await evaluate('batchUI.click({batchAction:"refine-generate"})');
+  assert.equal(calls.length, requestsBeforeRestart);
 };

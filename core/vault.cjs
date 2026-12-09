@@ -31,6 +31,24 @@ function createVault({ safeStorage, directory }) {
         throw new Error('API 密钥安全保存失败。');
       } finally { fs.rmSync(temporary, { force: true }); }
     },
+    withKeyUpdate(id, key, operation) {
+      const file = fileFor(id);
+      const previous = fs.existsSync(file) ? fs.readFileSync(file) : null;
+      this.set(id, key);
+      try {
+        const result = operation();
+        if (result && typeof result.then === 'function') throw new Error('密钥与配置保存必须同步完成。');
+        return result;
+      } catch (error) {
+        const temporary = `${file}.${crypto.randomUUID()}.rollback`;
+        try {
+          if (previous === null) fs.rmSync(file, { force: true });
+          else { fs.writeFileSync(temporary, previous, { mode: 0o600, flag: 'wx' }); fs.renameSync(temporary, file); }
+        } catch { throw Object.assign(new Error('配置保存失败且密钥恢复失败，请重新填写密钥后重试。'), { safe: true }); }
+        finally { fs.rmSync(temporary, { force: true }); }
+        throw error;
+      }
+    },
     get(id) {
       assertAvailable();
       const file = fileFor(id);

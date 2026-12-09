@@ -4,7 +4,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { createStore } = require('../core/store.cjs');
 const { createVault } = require('../core/vault.cjs');
-const { createOpenAIAdapter } = require('../core/openai.cjs');
+const { createProtocolAdapter } = require('../core/protocol-adapter.cjs');
 const { createService } = require('../core/service.cjs');
 const { createBackup, restoreBackup } = require('../core/backup.cjs');
 const { createNativeOutput } = require('./native-output.cjs');
@@ -135,7 +135,7 @@ function createNative() {
 async function start() {
   store = createStore({ directory: app.getPath('userData') });
   const vault = createVault({ safeStorage, directory: store.directory });
-  service = createService({ store, vault, adapter: createOpenAIAdapter(), native: createNative(), emit: update => {
+  service = createService({ store, vault, adapter: createProtocolAdapter(), native: createNative(), emit: update => {
     if (!closing && window && !window.isDestroyed()) window.webContents.send('workbench:update', update);
   } });
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {

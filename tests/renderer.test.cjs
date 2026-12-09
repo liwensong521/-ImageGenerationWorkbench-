@@ -47,6 +47,7 @@ async function harness(options = {}) {
     const value = await invoke(method, payload);
     return resultOptions?.envelope === true ? { ok: true, data: value } : value;
   }, subscribe(callback) { context.receive = callback; } }, location: { reload() {} } }, navigator: { clipboard: { async writeText() {} } }, crypto: { randomUUID: (() => { let id = 0; return () => `request-${++id}`; })() }, Intl, Map, Set, setTimeout() { return 1; }, clearTimeout() {}, FormData: class { get(name) { return formValues[name] ?? ''; } has(name) { return Boolean(formValues[name]); } }, console });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch-refinement.js'), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch-workspace.js'), 'utf8'), context);
   if (fs.existsSync(path.join(__dirname, '../app/renderer/batch.js'))) vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch.js'), 'utf8'), context);
   vm.runInContext(source, context, { filename: 'renderer.js' });

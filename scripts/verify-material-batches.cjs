@@ -82,10 +82,16 @@ async function run() {
     await evaluate(`(() => { const element=document.querySelector(${JSON.stringify(selector)}); if(!element) throw Error('Missing control: '+${JSON.stringify(selector)}); if(element.disabled) throw Error('Disabled control: '+${JSON.stringify(selector)}); element.click(); })()`);
   };
   const screenshot = async name => {
-    await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
     const target = path.join(output, `${name}.png`);
-    fs.writeFileSync(target, (await window.webContents.capturePage(undefined, { stayHidden: true })).toPNG());
-    return target;
+    for (let attempt = 0; ; attempt++) {
+      await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+      try { fs.writeFileSync(target, (await window.webContents.capturePage(undefined, { stayHidden: true })).toPNG()); return target; }
+      catch (error) {
+        if (attempt >= 2 || !String(error.message).includes('UnknownVizError')) throw error;
+        window.webContents.invalidate();
+        await new Promise(resolve => setTimeout(resolve, 120));
+      }
+    }
   };
   await waitFor('typeof batchUI !== "undefined" && Boolean(window.workbench)', 'renderer and isolated bridge');
   await check('typeof window.require === "undefined" && document.getElementById("fatal-error").hidden', 'renderer has isolated preload and no startup error');
@@ -97,7 +103,7 @@ async function run() {
     await window.loadFile(rendererFile);
     await waitFor('typeof batchUI !== "undefined" && data.projects.length > 0', 'fresh renderer and persisted service');
   };
-  const scenario = require('./verify-material-batches-scenario.cjs');
+  const scenario = require(process.argv.includes('--scenario=version-results') ? './verify-version-results-ui.cjs' : './verify-material-batches-scenario.cjs');
   await scenario({ app, window, store, service, calls, checks, output, temporary, assert, randomUUID, evaluate, invoke, waitFor, check, click, screenshot, restart, setChatResponse: response => { chatResponse = response; } });
   assert.deepEqual(errors, [], 'no renderer error or external network request');
   fs.writeFileSync(path.join(output, 'report.json'), JSON.stringify({ passed: true, checkCount: checks.length, checks, requests: calls, errors }, null, 2));

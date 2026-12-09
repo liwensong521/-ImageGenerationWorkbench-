@@ -4,10 +4,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { setup, candidate, PNG } = require('./helpers/batch.cjs');
 const { createBackup, restoreBackup } = require('../core/backup.cjs');
-const results = (x, input) => x.invoke('batch.results', input);
-const selection = (x, input) => ({ projectId: input.projectId, materialBatchId: results(x, input).materialBatchId,
+// These cases exercise the legacy cross-revision selection API; explicit
+// document-scoped redo is covered in version-results.test.cjs.
+const results = (x, input) => x.invoke('batch.results', { projectId: input.projectId, materialBatchId: input.materialBatchId });
+const selection = (x, input) => ({ projectId: input.projectId, materialBatchId: results(x, input).materialBatchId, versionId: undefined,
   selections: results(x, input).items.map(({ itemId, currentOutputId }) => ({ itemId, currentOutputId })) });
-const choose = (x, input, item) => x.invoke('batch.output.choose', { projectId: input.projectId, materialBatchId: input.materialBatchId, itemId: item.itemId, outputId: item.candidates.at(-1).id, action: 'adopt' });
+const choose = (x, input, item) => x.invoke('batch.output.choose', { projectId: input.projectId, materialBatchId: input.materialBatchId, itemId: item.itemId, outputId: (item.candidates.at(-1) || item.history.at(-1)).id, action: 'adopt' });
 async function generated(x, count = 2, extra = {}) {
   const input = await x.ready(count);
   await x.invoke('batch.start', { ...input, ...extra, requestId: crypto.randomUUID() }); await x.idle();

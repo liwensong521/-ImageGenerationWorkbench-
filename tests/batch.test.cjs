@@ -183,7 +183,7 @@ test('active batch blocks document mutations, archive and references while ordin
   assert.equal(x.invoke('project.archive', { id: p.id }).archived, true);
 });
 
-test('generation snapshots bounded inspectable context, excludes earlier plan replies and rejects oversized current plan', async t => {
+test('generation snapshots bounded inspectable context and excludes earlier documents even when oversized', async t => {
   const x = setup(t); const p = x.project();
   x.invoke('project.update', { id: p.id, summary: '可检查摘要' });
   for (let n = 0; n < 8; n++) { x.send(p.conversationId, { prompt: `ordinary-${n}` }); await x.idle(); }
@@ -198,7 +198,9 @@ test('generation snapshots bounded inspectable context, excludes earlier plan re
   assert.equal(x.invoke('state.get').tasks.at(-1).snapshot.planContext.omittedMessageCount, 4);
   const huge = candidate({ commonRequirements: '' }); huge.items[0].finalPrompt = 'a'.repeat(32000); huge.items[1].finalPrompt = 'b'.repeat(32000);
   x.apply(p.id, huge);
-  assert.throws(() => x.generate(p.id), /64000|范围|超限/);
+  x.generate(p.id); await x.idle();
+  assert.equal(JSON.parse(x.calls.at(-1).messages[1].content).currentPlan, null);
+  assert(x.calls.at(-1).messages.reduce((sum, message) => sum + message.content.length, 0) <= 64000);
 });
 
 test('candidate normalization never persists untrusted object keys and invalid references remain unappliable', async t => {
@@ -335,7 +337,7 @@ test('pause waits for current image; resume freezes old model/provider/prompt; c
   assert.equal((await x.invoke('batch.pause', { runId: run.id })).status, 'pausing');
   blocked.release(); await x.idle(); assert.equal(requests.length, 1); assert.equal(runState(x, run).status, 'paused');
   x.invoke('model.save', { ...x.image, modelId: 'different', sizes: ['1536x1024'] });
-  x.invoke('provider.save', { ...x.provider, baseUrl: 'https://changed.example.com/v1' });
+  x.invoke('provider.save', { ...x.provider, baseUrl: 'https://changed.example.com/v1', credentialTargetConfirmed: 'https://changed.example.com' });
   await x.invoke('batch.resume', { runId: run.id }); await x.idle();
   assert.equal(requests.length, 3); assert(requests.every(r => r.model.modelId === 'fake-image' && r.provider.baseUrl === 'https://fake.example.com/v1'));
   const cancelGate = gate(); const y = setup(t, { generate: async input => { await cancelGate.wait(input.signal); return { images: [{ bytes: PNG }] }; } });
@@ -384,6 +386,7 @@ test('reusable previews ignore names/order/output paths but validate real hashes
   const version = x.invoke('plan.get', { projectId: input.projectId });
   const edited = x.invoke('plan.update', { projectId: input.projectId, versionId: version.id, items: [...version.items].reverse().map(i => ({ ...i, name: '改名' })) });
   x.invoke('plan.confirm', { projectId: input.projectId, versionId: edited.id, modelBindingId: x.image.id });
+  for (const output of runState(x, run).outputs) x.invoke('project.material.reuse', { projectId: input.projectId, versionId: edited.id, itemId: output.itemId, sourceOutputId: output.id });
   const reused = await x.invoke('batch.start', { ...input, versionId: edited.id, requestId: 'reuse', itemIds: ['item-1', 'item-2'] }); await x.idle();
   assert.equal(x.calls.length, 2); assert(runState(x, reused).outputs.every(o => o.reusedFrom && o.saveStatus === 'saved'));
   const redone = await x.invoke('batch.redo', { runId: run.id, itemId: 'item-1', requestId: 'redo' }); await x.idle(); assert.notEqual(redone.id, run.id); assert.equal(x.calls.length, 3); assert.equal(x.invoke('state.get').assets.length, 3);

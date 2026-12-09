@@ -38,9 +38,11 @@ async function runRendererSmoke(window, store) {
     const form = document.querySelector(${JSON.stringify(selector)});
     const fields = ${JSON.stringify(fields)};
     for (const [name, value] of Object.entries(fields)) {
-      const input = form.elements.namedItem(name);
+      const input = form.elements.namedItem(name) || form.querySelector('[data-provider-field="' + name + '"]');
+      if (!input) throw new Error('Missing smoke form field: ' + name);
       if (input.type === 'checkbox') input.checked = value;
       else input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
       input.dispatchEvent(new Event('change', { bubbles: true }));
     }
     form.requestSubmit();
@@ -207,7 +209,7 @@ async function runRendererSmoke(window, store) {
   if (!store) throw new Error('Renderer smoke requires its isolated store for document fixtures');
   const documentText = '<script>window.smokeDocumentExecuted = true</script>\n# 需求原文\n' + '超长原始文本'.repeat(100);
   const smokeDocument = { id: 'smoke-upload-document', fileName: 'Smoke 游戏素材需求与交互说明'.repeat(5) + '.md', format: 'md', bytes: Buffer.byteLength(documentText), charCount: documentText.length, text: documentText, createdAt: new Date().toISOString() };
-  const smokeMessage = { id: 'smoke-upload-message', conversationId: project.conversationId, role: 'user', content: '请阅读需求文档。', documentIds: [smokeDocument.id], createdAt: smokeDocument.createdAt };
+  const smokeMessage = { id: 'smoke-upload-message', materialBatchId: project.activeBatchId, conversationId: project.conversationId, role: 'user', content: '请阅读需求文档。', documentIds: [smokeDocument.id], createdAt: smokeDocument.createdAt };
   store.put('documents', smokeDocument); store.put('messages', smokeMessage);
   const documentSize = window.getSize();
   try {
@@ -248,10 +250,10 @@ async function runRendererSmoke(window, store) {
   const actionsPath = require('node:path').join(store.assetsDirectory, actionsAsset.fileName);
   require('node:fs').writeFileSync(actionsPath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'));
   const actionsDocument = { ...smokeDocument, id: 'smoke-actions-document' };
-  const actionsTask = { id: 'smoke-actions-task', projectId: actionsProject.id, conversationId: actionsProject.conversationId, status: 'failed', purpose: 'planning-chat', error: 'HTTP 401 <script>window.smokeRetryExecuted=true</script>', snapshot: {kind:'chat',modelBindingId:'disabled-historical-model'}, createdAt: actionsAsset.createdAt };
+  const actionsTask = { id: 'smoke-actions-task', materialBatchId: actionsProject.activeBatchId, projectId: actionsProject.id, conversationId: actionsProject.conversationId, status: 'failed', purpose: 'planning-chat', error: 'HTTP 401 <script>window.smokeRetryExecuted=true</script>', snapshot: {kind:'chat',modelBindingId:'disabled-historical-model'}, createdAt: actionsAsset.createdAt };
   store.put('assets', actionsAsset); store.put('documents', actionsDocument); store.put('tasks', actionsTask);
-  store.put('messages', {id:'smoke-actions-user',taskId:actionsTask.id,conversationId:actionsProject.conversationId,role:'user',content:'原始需求：请分析截图与文档',assetIds:[actionsAsset.id],documentIds:[actionsDocument.id],createdAt:actionsAsset.createdAt});
-  store.put('messages', {id:'smoke-actions-assistant',taskId:actionsTask.id,conversationId:actionsProject.conversationId,role:'assistant',content:'本次素材讨论未完成，已保留收到的部分回复。',rawReply:'{"items":[{"finalPrompt":"<script>window.smokePartialExecuted=true</script>' + '暖色宣纸与浅棕描边。'.repeat(300),createdAt:actionsAsset.createdAt});
+  store.put('messages', {id:'smoke-actions-user',materialBatchId:actionsProject.activeBatchId,taskId:actionsTask.id,conversationId:actionsProject.conversationId,role:'user',content:'原始需求：请分析截图与文档',assetIds:[actionsAsset.id],documentIds:[actionsDocument.id],createdAt:actionsAsset.createdAt});
+  store.put('messages', {id:'smoke-actions-assistant',materialBatchId:actionsProject.activeBatchId,taskId:actionsTask.id,conversationId:actionsProject.conversationId,role:'assistant',content:'本次素材讨论未完成，已保留收到的部分回复。',rawReply:'{"items":[{"finalPrompt":"<script>window.smokePartialExecuted=true</script>' + '暖色宣纸与浅棕描边。'.repeat(300),createdAt:actionsAsset.createdAt});
   const actionsSize = window.getSize();
   try {
     await evaluate('refresh()'); await evaluate('batchUI.open(' + JSON.stringify(actionsProject.id) + ')');
@@ -361,12 +363,12 @@ async function runRendererSmoke(window, store) {
   await evaluate("batchUI.click({batchAction:'results-tab',tab:'document'})");
   await waitFor(`Boolean(document.querySelector('[data-batch-field="versionId"] option[value="${v2.id}"]'))`, 'batch versions refresh from persisted state');
   await evaluate(`(() => { const control = document.querySelector('[data-batch-field="versionId"]'); control.value = ${JSON.stringify(v2.id)}; control.dispatchEvent(new Event('change', {bubbles:true})); })()`);
-  await evaluate(`(() => { const control = document.querySelector('[data-batch-field="imageModel"]'); control.value = ${JSON.stringify(imageModel.id)}; control.dispatchEvent(new Event('change', {bubbles:true})); })()`);
+  await evaluate(`(() => { const control = document.querySelector('.batch-confirm select'); control.value = ${JSON.stringify(imageModel.id)}; control.dispatchEvent(new Event('change', {bubbles:true})); })()`);
   await assert("document.getElementById('batch-content').textContent.includes('unsupported-intent') && document.querySelector('[data-batch-action=confirm]').disabled", 'unsupported actual size stays visible and blocks confirmation');
   await assert("!document.querySelector('#batch-content script') && document.getElementById('batch-content').textContent.includes('<script>不可执行文本</script>')", 'batch document renders model text safely');
   await evaluate(`(() => { const control = document.querySelector('[data-batch-field="versionId"]'); control.value = ${JSON.stringify(v1.id)}; control.dispatchEvent(new Event('change', {bubbles:true})); })()`);
   await assert("document.querySelector('[data-batch-field=commonRequirements]').readOnly && !document.querySelector('[data-batch-action=export]').disabled", 'old confirmed document is read-only and export remains available');
-  await evaluate('(() => { data.messages.push({id:"smoke-document-artifact",conversationId:' + JSON.stringify(project.conversationId) + ',role:"assistant",content:"图片指令文档已整理。你可以在对话中审阅，也可以随时打开这张文档卡。",planVersionId:' + JSON.stringify(v1.id) + '}); batchUI.render(); })()');
+  await evaluate('(() => { data.messages.push({id:"smoke-document-artifact",materialBatchId:' + JSON.stringify(project.activeBatchId) + ',conversationId:' + JSON.stringify(project.conversationId) + ',role:"assistant",content:"图片指令文档已整理。你可以在对话中审阅，也可以随时打开这张文档卡。",planVersionId:' + JSON.stringify(v1.id) + '}); batchUI.render(); })()');
   await assert("document.querySelector('.chat-artifact') && document.querySelector('.material-document-panel [data-batch-field=versionId]')", 'document artifact and results share the chat screen');
   await screenshot('chat-document');
   await screenshot('batch-document');
@@ -400,11 +402,11 @@ async function runRendererSmoke(window, store) {
   const scrolling = await evaluate(`(async () => {
     await refresh();
     const originalMessages = [...data.messages], originalTasks = [...data.tasks];
-    const taskId = 'smoke-renderer-scroll', conversationId = ${JSON.stringify(project.conversationId)};
+    const taskId = 'smoke-renderer-scroll', materialBatchId = ${JSON.stringify(project.activeBatchId)}, conversationId = ${JSON.stringify(project.conversationId)};
     try {
-      data.tasks.push({id: taskId, conversationId, status: 'running', snapshot: {kind: 'chat', prompt: 'Smoke layout fixture'}});
-      for (let i = 0; i < 20; i++) data.messages.push({id: 'smoke-scroll-' + i, conversationId, role: 'user', content: '阅读历史行 '.repeat(30)});
-      data.messages.push({id: 'smoke-scroll-reply', taskId, conversationId, role: 'assistant', content: '开始'});
+      data.tasks.push({id: taskId, materialBatchId, conversationId, status: 'running', snapshot: {kind: 'chat', prompt: 'Smoke layout fixture'}});
+      for (let i = 0; i < 20; i++) data.messages.push({id: 'smoke-scroll-' + i, materialBatchId, conversationId, role: 'user', content: '阅读历史行 '.repeat(30)});
+      data.messages.push({id: 'smoke-scroll-reply', taskId, materialBatchId, conversationId, role: 'assistant', content: '开始'});
       batchUI.render();
       let messages = document.getElementById('batch-messages');
       messages.scrollTop = messages.scrollHeight;

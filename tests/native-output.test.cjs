@@ -60,9 +60,14 @@ test('open folder uses stored output identity and rejects arbitrary paths and es
 test('opening output rejects a linked folder even when its string is inside the recorded root', async t => {
   const f = await fixture(t); await f.native.pickOutputDirectory();
   const child = path.join(f.directory, 'link'); await fs.symlink(f.dataDirectory, child, process.platform === 'win32' ? 'junction' : 'dir');
-  f.rows.batchRuns.run = { id: 'run', outputDirectory: f.directory };
-  f.rows.batchOutputs.out = { id: 'out', runId: 'run', actualPath: path.join(child, 'one.png') };
-  await assert.rejects(f.native.openOutputDirectory({ outputId: 'out' })); assert.equal(f.opened.length, 0);
+  try {
+    f.rows.batchRuns.run = { id: 'run', outputDirectory: f.directory };
+    f.rows.batchOutputs.out = { id: 'out', runId: 'run', actualPath: path.join(child, 'one.png') };
+    await assert.rejects(f.native.openOutputDirectory({ outputId: 'out' })); assert.equal(f.opened.length, 0);
+  } finally {
+    if (process.platform === 'win32') await fs.rmdir(child);
+    else await fs.unlink(child);
+  }
 });
 
 test('saved output opens its recorded root after the run moves, without restoring write authorization', async t => {

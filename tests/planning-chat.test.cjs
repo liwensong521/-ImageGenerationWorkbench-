@@ -63,7 +63,7 @@ test('materials need no confirmation and a natural-language request creates one 
   assert.equal(imageCalls, 0); assert.equal(chats, 2);
 });
 
-test('changing selected materials invalidates confirmation and an existing document; stale UI updates reject', async t => {
+test('changing selected materials invalidates list confirmation while frozen documents remain confirmable; stale UI updates reject', async t => {
   let n = 0;
   const x = setup(t, { chat: async () => ({ text: ++n === 1 ? JSON.stringify({ reply: '素材', materials: materialRows }) : JSON.stringify(candidate()) }) });
   const p = x.project(); chat(x, p); await x.idle(); const confirmed = confirm(x, p);
@@ -72,7 +72,7 @@ test('changing selected materials invalidates confirmation and an existing docum
   assert.equal(stateProject(x, p).materialsConfirmedRevision, null);
   assert.throws(() => confirm(x, p, ['nonexistent']), /素材/);
   assert.throws(() => x.invoke('project.materials.update', { projectId: p.id, revision: confirmed.materialsRevision, selectedIds: ['cover'], confirm: true }), /更新|变化/);
-  assert.throws(() => x.invoke('plan.confirm', { projectId: p.id, versionId: v.id, modelBindingId: x.image.id }), /清单.*变化|已过期/);
+  assert.equal(x.invoke('plan.confirm', { projectId: p.id, versionId: v.id, modelBindingId: x.image.id }).id, v.id);
 });
 
 test('direct document requests accept the default full sentence without broadening discussion into commands', () => {
@@ -248,7 +248,7 @@ test('54-item question discussion losslessly shares common prefixes without chan
   assert.equal(x.calls.length, 1);
 });
 
-test('answers to a large draft reach regeneration without dropping items or rewriting the old version', async t => {
+test('answers to a large pending draft regenerate the same version without dropping authoritative items', async t => {
   const raw = largeQuestionDocument(), requests = [];
   const x = setup(t, { chat: async input => { requests.push(input); return { text: requests.length === 1
     ? JSON.stringify({ reply: '已记录：所有模板暂不展开技能，其他项目沿用原方案。' })
@@ -261,50 +261,37 @@ test('answers to a large draft reach regeneration without dropping items or rewr
   assert.equal(x.generate(p.id, { autoApply: true, requestId: 'regenerate-large-document' }).id, task.id);
   assert(requests[1].messages.some(message => message.role === 'user' && message.content === answer));
   assert(requests[1].messages.reduce((sum, message) => sum + message.content.length, 0) <= 64000);
-  assert.equal(JSON.parse(requests[1].messages[1].content).currentPlanMode, 'shared-prefixes');
+  const context = JSON.parse(requests[1].messages[1].content);
+  assert.equal(context.currentPlan.id, old.id); assert.equal(context.currentPlan.items.length, 54);
+  for (let i = 0; i < 54; i++) {
+    const { finalPromptPrefix, ...row } = context.currentPlan.items[i];
+    if (finalPromptPrefix !== undefined) row.finalPrompt = context.currentPlan.promptPrefixes[finalPromptPrefix] + row.finalPrompt;
+    assert.deepEqual(row, old.items[i]);
+  }
   const v = x.invoke('plan.get', { projectId: p.id });
-  assert.notEqual(v.id, old.id); assert.equal(v.items.length, 54); assert.equal(v.confirmedAt, null);
+  assert.equal(v.id, old.id); assert.equal(v.version, old.version); assert.equal(v.items.length, 54); assert.equal(v.confirmedAt, null);
   assert.deepEqual(v.questions, []); assert.deepEqual(v.items, old.items);
-  assert.deepEqual(x.invoke('plan.get', { projectId: p.id, versionId: old.id }), old);
+  assert.equal(x.invoke('plan.list', { projectId: p.id }).length, 1);
   assert.equal(requests.length, 2);
 });
 
-test('near-budget regeneration retains the latest answer before optional assistant history or rejects before sending', async t => {
+test('fresh regeneration retains the latest answer independently of old document size', async t => {
   for (const answer of ['所有模板保留原造型。', '回答要求'.repeat(500)]) {
     const raw = largeQuestionDocument(), requests = [];
-    const x = setup(t, { chat: async input => { requests.push(input); return { text: input.messages.at(-1).content === answer
-      ? JSON.stringify({ reply: '已记录'.repeat(100) }) : JSON.stringify(raw) }; } });
+    const x = setup(t, { chat: async input => { requests.push(input); return { text: JSON.stringify({ reply: '已记录' }) }; } });
     const p = x.project(); x.invoke('project.update', { id: p.id, expectedCount: 54 });
-    x.apply(p.id, raw); x.generate(p.id); await x.idle();
-    const seedSize = requests.at(-1).messages.reduce((sum, message) => sum + message.content.length, 0);
-    const padding = 63900 - seedSize;
-    assert(padding > 0 && padding < 60000);
-    raw.items[0].scene += '甲'.repeat(Math.floor(padding / 2));
-    raw.items[1].scene += '乙'.repeat(padding - Math.floor(padding / 2));
+    raw.items[0].finalPrompt = '甲'.repeat(26000); raw.items[1].finalPrompt = '乙'.repeat(26000);
     const old = x.apply(p.id, raw);
-    x.generate(p.id); await x.idle();
-    const nearSize = requests.at(-1).messages.reduce((sum, message) => sum + message.content.length, 0);
-    assert(nearSize >= 63890 && nearSize <= 63910, `near-budget fixture: ${nearSize}`);
-    chat(x, p, { prompt: answer }); await x.idle();
-    const before = x.invoke('state.get'), callsBefore = requests.length;
-    if (answer.length < 100) {
-      const task = x.generate(p.id); await x.idle();
-      const sent = requests.at(-1).messages;
-      assert(sent.some(message => message.role === 'user' && message.content === answer), 'latest user answer must reach the model even when its assistant reply does not fit');
-      assert(!sent.some(message => message.content === '已记录'.repeat(100)));
-      assert(sent.reduce((sum, message) => sum + message.content.length, 0) <= 64000);
-      assert.equal(task.snapshot.planContext.omittedMessageCount, 1);
-    } else {
-      assert.throws(() => x.generate(p.id), error => error.code === 'PROJECT_CONTEXT_LIMIT');
-      assert.deepEqual(x.invoke('state.get').tasks, before.tasks);
-      assert.deepEqual(x.invoke('state.get').messages, before.messages);
-      assert.equal(requests.length, callsBefore);
-    }
+    chat(x, p, { prompt: answer }); await x.idle(); x.generate(p.id, { freshDocument: true }); await x.idle();
+    const sent = requests.at(-1).messages;
+    assert(sent.some(message => message.role === 'user' && message.content === answer));
+    assert.equal(JSON.parse(sent[1].content).currentPlan, null);
+    assert(sent.reduce((sum, message) => sum + message.content.length, 0) <= 64000);
     assert.deepEqual(x.invoke('plan.get', { projectId: p.id }), old);
   }
 });
 
-test('irreducible document keeps question discussion available but full regeneration rejects before task creation', async t => {
+test('irreducible old document keeps discussion available and fresh generation excludes it', async t => {
   const x = setup(t), p = x.project();
   const raw = candidate({ commonRequirements: '', questions: ['角色是否保留原立绘？', '尺寸是否沿用模型能力？'] });
   raw.items[0].finalPrompt = 'a'.repeat(32000); raw.items[1].finalPrompt = 'b'.repeat(32000);
@@ -317,10 +304,14 @@ test('irreducible document keeps question discussion available but full regenera
   assert(sent.currentPlan.items.every(item => item.scene === undefined && item.finalPrompt === undefined));
   assert(x.calls[0].messages.reduce((sum, message) => sum + message.content.length, 0) <= 64000);
   const before = x.invoke('state.get');
-  assert.throws(() => x.generate(p.id), error => error.safe === true && error.code === 'PROJECT_CONTEXT_LIMIT');
+  assert.throws(() => x.generate(p.id), error => error.code === 'PROJECT_CONTEXT_LIMIT');
+  assert.equal(x.invoke('state.get').tasks.length, before.tasks.length);
+  assert.deepEqual(x.invoke('plan.get', { projectId: p.id }), v);
+  x.generate(p.id, { freshDocument: true }); await x.idle();
   const after = x.invoke('state.get');
-  assert.deepEqual(after.tasks, before.tasks); assert.deepEqual(after.messages, before.messages);
-  assert.deepEqual(x.invoke('plan.get', { projectId: p.id }), v); assert.equal(x.calls.length, 1);
+  assert.equal(after.tasks.length, before.tasks.length + 1);
+  assert.equal(JSON.parse(x.calls.at(-1).messages[1].content).currentPlan, null);
+  assert.deepEqual(x.invoke('plan.get', { projectId: p.id }), v); assert.equal(x.calls.length, 2);
 });
 
 test('document intent follows the generation action rather than unrelated material negations', async t => {

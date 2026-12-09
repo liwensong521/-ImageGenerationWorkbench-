@@ -15,20 +15,10 @@ function imageMimeType(bytes) {
   throw new ProviderError('供应商未返回受支持的 PNG、JPEG 或 WebP 图片。', 'INVALID_IMAGE', true);
 }
 
-function checkResponse(response, generating = true) {
-  const status = Number(response?.statusCode);
-  if (status >= 200 && status < 300) return;
-  const uncertain = generating && (status >= 500 || status === 408 || !status);
-  let message = '供应商拒绝请求，请检查模型、参数及接口兼容性。';
-  if (status === 401 || status === 403) message = '供应商鉴权失败，请检查密钥、账户权限和模型访问权限。';
-  else if (status === 404) message = '供应商接口或模型不存在，请检查 API 基础地址和模型 ID。';
-  else if (status === 429) message = '供应商达到速率或额度限制，请检查账户后手动重试。';
-  else if (uncertain) message = '供应商未能确认请求结果；任务可能已被处理，请先核对供应商记录。';
-  throw new ProviderError(message, Number.isInteger(status) ? `HTTP_${status}` : 'INVALID_RESPONSE', uncertain);
-}
+const { checkResponse } = require('./provider-response.cjs');
 
-function parseJson(response, generating = true) {
-  checkResponse(response, generating);
+function parseJson(response, generating = true, apiKey = '') {
+  checkResponse(response, generating, apiKey);
   try {
     const data = JSON.parse(response.body.toString('utf8'));
     if (!data || typeof data !== 'object' || data.error) throw new Error('invalid');
@@ -49,11 +39,19 @@ function scrub(text, apiKey) {
   return apiKey ? String(text).split(apiKey).join('[密钥已隐藏]') : String(text);
 }
 
+function checkChatFinish(reason, text, apiKey) {
+  if (reason === undefined || reason === null || reason === 'stop') return;
+  const error = new ProviderError('供应商未完整完成回复，已保留部分内容；请先核对供应商记录。', 'INCOMPLETE_RESPONSE', true);
+  if (typeof text === 'string' && text) error.partialText = scrub(text, apiKey);
+  throw error;
+}
+
 function createStreamParser({ apiKey, onDelta }) {
   const decoder = new TextDecoder();
   let buffer = '';
   let text = '';
   let done = false;
+  let finishReason;
   let usage;
   const consume = block => {
     const payload = block.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
@@ -62,6 +60,8 @@ function createStreamParser({ apiKey, onDelta }) {
     let data;
     try { data = JSON.parse(payload); } catch { throw new ProviderError('无法解析供应商的流式回复。', 'INVALID_STREAM', true); }
     if (!data || data.error) throw new ProviderError('供应商未能完成流式回复，请核对供应商记录。', 'STREAM_ERROR', true);
+    const reason = data.choices?.[0]?.finish_reason;
+    if (reason !== undefined && reason !== null) finishReason = reason;
     const delta = data.choices?.[0]?.delta?.content;
     if (typeof delta === 'string') {
       text += delta;
@@ -84,6 +84,7 @@ function createStreamParser({ apiKey, onDelta }) {
     finish() {
       buffer += decoder.decode(); drain();
       if (buffer.trim()) consume(buffer);
+      checkChatFinish(finishReason, text, apiKey);
       if (!done) throw new ProviderError('流式连接提前结束；已保留部分回复，请先核对供应商记录。', 'INCOMPLETE_STREAM', true);
       if (!text.trim()) throw new ProviderError('供应商返回空回复，请检查模型能力或内容限制。', 'EMPTY_RESPONSE', true);
       return { text: scrub(text, apiKey), usage };
@@ -117,7 +118,7 @@ function createOpenAIAdapter({ request = createPublicRequester() } = {}) {
   return {
     async testConnection({ provider, apiKey }) {
       const response = await request({ url: endpoint(provider, 'models'), headers: auth(apiKey), timeoutMs: 20000, maxBytes: 4 * 1024 * 1024 });
-      const data = parseJson(response, false);
+      const data = parseJson(response, false, apiKey);
       if (!Array.isArray(data.data)) throw new ProviderError('模型列表响应不符合 OpenAI 兼容协议；仍可手动添加模型。', 'INVALID_MODEL_LIST');
       return {
         message: '连接及模型列表接口正常；这不代表具体模型已经通过生成验证。',
@@ -134,10 +135,11 @@ function createOpenAIAdapter({ request = createPublicRequester() } = {}) {
         signal, timeoutMs: 1800000, idleTimeoutMs: 180000, maxBytes: 16 * 1024 * 1024,
         onChunk: parser ? chunk => parser.push(chunk) : undefined,
       });
-      checkResponse(response);
+      checkResponse(response, true, apiKey);
       if (parser) return parser.finish();
-      const data = parseJson(response);
+      const data = parseJson(response, true, apiKey);
       const text = data.choices?.[0]?.message?.content;
+      checkChatFinish(data.choices?.[0]?.finish_reason, text, apiKey);
       if (typeof text !== 'string' || !text.trim()) throw new ProviderError('供应商没有返回文字回复，请检查模型能力或内容限制。', 'EMPTY_RESPONSE', true);
       return { text: scrub(text, apiKey), usage: usageNumbers(data.usage) };
     },
@@ -153,7 +155,7 @@ function createOpenAIAdapter({ request = createPublicRequester() } = {}) {
         body: multipart?.body || Buffer.from(JSON.stringify(fields)),
         signal, timeoutMs: 300000, maxBytes: 100 * 1024 * 1024,
       });
-      const data = parseJson(response);
+      const data = parseJson(response, true, apiKey);
       if (!Array.isArray(data.data) || data.data.length < 1 || data.data.length > 16) throw new ProviderError('供应商未返回有效图片；请核对接口与供应商记录。', 'INVALID_IMAGE_RESPONSE', true);
       const images = [];
       let imageError;
