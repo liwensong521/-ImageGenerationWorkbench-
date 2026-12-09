@@ -543,6 +543,39 @@ test('history searches assistant/user body and task provider/model/prompt snapsh
   h.data.conversations = []; h.get('history-search').value = ''; h.renderHistory(); assert.match(h.get('history-list').innerHTML, /还没有对话/);
 });
 
+test('history uses the current project name for existing records while preserving ordinary and orphan titles', async () => {
+  const h = await harness({ state: batchState({
+    projects: [projectFixture({ name: '最强祖师' })],
+    conversations: [conversation, { ...conversation, id: 'pc', title: '新创作项目', projectId: 'pr' }, { ...conversation, id: 'orphan', title: '保留的对话', projectId: 'missing' }],
+  }) });
+  h.renderHistory();
+  const markup = h.get('history-list').innerHTML;
+  assert.match(markup, /<h2>最强祖师<\/h2>/);
+  assert.doesNotMatch(markup, /新创作项目/);
+  assert.match(markup, /<h2>测试对话<\/h2>/);
+  assert.match(markup, /<h2>保留的对话<\/h2>/);
+  assert.match(markup, /data-batch-project="pr"/);
+});
+
+test('history searches current project names and follows subsequent rename snapshots', async () => {
+  const state = batchState({ projects: [projectFixture({ name: '最强祖师' })], conversations: [{ ...conversation, id: 'pc', title: '新创作项目', projectId: 'pr' }] });
+  const h = await harness({ state });
+  h.ui.view = 'history'; h.get('history-search').value = '最强祖师'; h.renderHistory();
+  assert.match(h.get('history-list').innerHTML, /data-conversation="pc"/);
+  h.setState({ ...state, projects: [projectFixture({ name: '祖师续篇' })] });
+  await h.refresh();
+  assert.match(h.get('history-list').innerHTML, /没有匹配/);
+  h.get('history-search').value = '祖师续篇'; h.renderHistory();
+  assert.match(h.get('history-list').innerHTML, /<h2>祖师续篇<\/h2>/);
+});
+
+test('history escapes project names used as card titles', async () => {
+  const h = await harness({ state: batchState({ projects: [projectFixture({ name: '<img src=x onerror=1>' })], conversations: [{ ...conversation, id: 'pc', title: '新创作项目' }] }) });
+  h.renderHistory();
+  assert.match(h.get('history-list').innerHTML, /<h2>&lt;img src=x onerror=1&gt;<\/h2>/);
+  assert.doesNotMatch(h.get('history-list').innerHTML, /<img/);
+});
+
 test('old image models never send quality, configured image models send only selected supported quality', async () => {
   const image = { ...model, kind: 'image', sizes: ['1024x1024'], maxImages: 2 };
   const h = await harness({ state: initial({ models: [image] }), invoke(method, payload) { if (method === 'task.submit') throw new Error('unknown'); } });

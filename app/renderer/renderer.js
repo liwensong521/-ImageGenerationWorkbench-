@@ -289,6 +289,8 @@ function renderUsage(usage) {
 
 function renderHistory() {
   const query = $('history-search').value.trim().toLocaleLowerCase();
+  // Project names can change independently of the original conversation title.
+  const projectsByConversation = new Map(data.projects.map(project => [project.conversationId, project]));
   const conversations = sortRecent(data.conversations).filter((conversation) => {
     if (!query) return true;
     const messages = data.messages.filter((message) => message.conversationId === conversation.id).map((message) => message.content || '');
@@ -296,7 +298,7 @@ function renderHistory() {
       const snapshot = task.snapshot || {};
       return [snapshot.providerName, snapshot.providerId, snapshot.modelName, snapshot.modelId, snapshot.modelBindingId, snapshot.prompt];
     });
-    return [conversation.title, ...messages, ...snapshots].some((value) => String(value || '').toLocaleLowerCase().includes(query));
+    return [projectsByConversation.get(conversation.id)?.name, conversation.title, ...messages, ...snapshots].some((value) => String(value || '').toLocaleLowerCase().includes(query));
   });
   const totals = {};
   let reported = 0;
@@ -308,8 +310,8 @@ function renderHistory() {
   $('history-usage').innerHTML = renderUsage(totals) + `<span class="muted">${reported} / ${data.tasks.length} 次请求提供用量，缺失项不计入汇总。</span>`;
   $('history-list').innerHTML = conversations.map((conversation) => {
     const tasks = data.tasks.filter((task) => task.conversationId === conversation.id);
-    const project = data.projects.find(p => p.conversationId === conversation.id);
-    return `<article class="history-card"><button type="button" class="history-card-main" data-conversation="${escapeHtml(conversation.id)}"><h2>${escapeHtml(conversation.title || '新的对话')}</h2><p>${escapeHtml(formatTime(conversation.updatedAt || conversation.createdAt))} · ${tasks.length} 次请求${tasks.some(isActive) ? ' · 任务处理中' : ''}</p></button><button type="button" class="text-button danger" data-delete-conversation="${escapeHtml(conversation.id)}" ${tasks.some(isActive) || project ? 'disabled' : ''}>${project ? '请在项目中删除' : '删除'}</button>${project ? `<button type="button" class="text-button" data-batch-project="${escapeHtml(project.id)}">返回项目</button>` : ''}</article>`;
+    const project = projectsByConversation.get(conversation.id);
+    return `<article class="history-card"><button type="button" class="history-card-main" data-conversation="${escapeHtml(conversation.id)}"><h2>${escapeHtml(project?.name || conversation.title || '新的对话')}</h2><p>${escapeHtml(formatTime(conversation.updatedAt || conversation.createdAt))} · ${tasks.length} 次请求${tasks.some(isActive) ? ' · 任务处理中' : ''}</p></button><button type="button" class="text-button danger" data-delete-conversation="${escapeHtml(conversation.id)}" ${tasks.some(isActive) || project ? 'disabled' : ''}>${project ? '请在项目中删除' : '删除'}</button>${project ? `<button type="button" class="text-button" data-batch-project="${escapeHtml(project.id)}">返回项目</button>` : ''}</article>`;
   }).join('') || (data.conversations.length && query ? '<div class="empty-state"><h2>没有匹配的对话</h2><p>试试标题、正文、回复、模型或供应商关键词。</p></div>' : '<div class="empty-state"><h2>这里还没有对话</h2><p>从一条消息开始，创作过程会自动保存。</p></div>');
 }
 
