@@ -260,8 +260,10 @@ function checkMaterialBatchRelations(maps) {
       if (!object(batch)) fail('备份素材批次格式无效。');
       checkId(batch.id);
       if (own(batch, 'deletedAt') && (typeof batch.deletedAt !== 'string' || !Number.isFinite(Date.parse(batch.deletedAt)))) fail('备份素材批次删除时间无效。');
-      if (allIds.has(batch.id) || !Number.isSafeInteger(batch.number) || batch.number < 1 || numbers.has(batch.number)) fail('备份素材批次标识或编号重复无效。');
-      allIds.add(batch.id); numbers.add(batch.number);
+      if (allIds.has(batch.id) || !Number.isSafeInteger(batch.number) || batch.number < 1 || !batch.deletedAt && numbers.has(batch.number)) fail('备份素材批次标识或编号重复无效。');
+      allIds.add(batch.id);
+      // Deleted batches retain their IDs and history, but no longer reserve display numbers.
+      if (!batch.deletedAt) numbers.add(batch.number);
       if (typeof batch.name !== 'string' || !batch.name.trim() || batch.name.length > 100 || !Number.isFinite(Date.parse(batch.createdAt))) fail('备份素材批次名称或时间无效。');
       if (batch.requestId !== undefined) { checkId(batch.requestId); if (requests.has(batch.requestId)) fail('备份素材批次请求标识重复。'); requests.add(batch.requestId); }
       if (!Array.isArray(batch.materials)) fail('备份素材清单缺失。');

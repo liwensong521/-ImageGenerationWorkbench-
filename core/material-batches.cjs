@@ -83,7 +83,7 @@ function createMaterialBatches({ store, changed, assetValid }) {
     }
     if (project.archived) fail('请先恢复归档项目。');
     if (input.name !== undefined && (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 100)) fail('批次名称不能为空且最多 100 个字符。');
-    const next = { ...emptyBatch(Math.max(...project.materialBatches.map(row => row.number)) + 1, input.name?.trim()), requestId: input.requestId };
+    const next = { ...emptyBatch(Math.max(0, ...project.materialBatches.filter(row => !row.deletedAt).map(row => row.number)) + 1, input.name?.trim()), requestId: input.requestId };
     const saved = store.put('projects', projectProjection({ ...project, materialBatches: [...project.materialBatches, next], activeBatchId: next.id, updatedAt: now() }));
     changed(); return saved;
   }
@@ -98,7 +98,7 @@ function createMaterialBatches({ store, changed, assetValid }) {
       let activeBatchId = project.activeBatchId;
       if (activeBatchId === batch.id) {
         let next = materialBatches.filter(row => !row.deletedAt).sort((a, b) => b.number - a.number)[0];
-        if (!next) { next = emptyBatch(Math.max(...materialBatches.map(row => row.number)) + 1); materialBatches.push(next); }
+        if (!next) { next = emptyBatch(1); materialBatches.push(next); }
         activeBatchId = next.id;
       }
       return store.put('projects', projectProjection({ ...project, materialBatches, activeBatchId, updatedAt: now() }));

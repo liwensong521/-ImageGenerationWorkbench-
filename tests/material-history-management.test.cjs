@@ -140,7 +140,27 @@ test('deleted document blocks mutation and execution but keeps output history an
   assert.deepEqual(fs.readFileSync(path.join(f.store().assetsDirectory, asset.fileName)), bytes); assert.ok(fs.existsSync(output.actualPath));
 });
 
-test('batch deletion retains audit, isolates other batches and never reuses the last number', async t => {
+for (const [name, deleteNumbers, expected] of [
+  ['trailing deleted batches', [2, 3], [1, 2]],
+  ['a gap below a surviving batch', [2], [1, 3, 4]],
+]) test(`new batch numbering follows visible maximum after ${name}`, t => {
+  const f = fixture(t), first = f.project();
+  const second = f.invoke('project.batch.create', { projectId: first.id, requestId: requestId() });
+  const third = f.invoke('project.batch.create', { projectId: first.id, requestId: requestId() });
+  for (const number of deleteNumbers) f.removeBatch(number === 2 ? second : third);
+  f.reopen();
+  const before = f.get(first.id).materialBatches;
+  const req = requestId(), saved = f.invoke('project.batch.create', { projectId: first.id, requestId: req });
+  const added = saved.materialBatches.find(b => b.id === saved.activeBatchId);
+  assert.deepEqual(saved.materialBatches.filter(b => !b.deletedAt).map(b => b.number), expected);
+  assert.equal(added.name, `V${expected.at(-1)}`);
+  assert.ok(before.every(b => b.id !== added.id));
+  assert.deepEqual(saved.materialBatches.slice(0, -1), before);
+  assert.deepEqual(f.invoke('project.batch.create', { projectId: first.id, requestId: req }), saved);
+  f.reopen(); assert.deepEqual(f.get(first.id).materialBatches, saved.materialBatches);
+});
+
+test('batch deletion retains audit, isolates other batches and resets an empty list to batch 1', async t => {
   const f = fixture(t), input = await f.ready(1);
   const run = await f.invoke('batch.start', { ...input, requestId: requestId() }); await f.idle();
   const p1 = f.get(input.projectId), original = structuredClone(p1.materialBatches[0]);
@@ -148,7 +168,7 @@ test('batch deletion retains audit, isolates other batches and never reuses the 
   let saved = f.removeBatch(p2); assert.equal(saved.activeBatchId, p3.activeBatchId); assert.deepEqual(saved.materialBatches[0], original);
   assert.ok(saved.materialBatches.find(b => b.id === p2.activeBatchId).deletedAt);
   saved = f.removeBatch(p3); assert.equal(saved.activeBatchId, p1.activeBatchId);
-  saved = f.removeBatch(p1); assert.equal(saved.materialBatches.at(-1).number, 4); assert.deepEqual(saved.materials, []);
+  saved = f.removeBatch(p1); assert.equal(saved.materialBatches.at(-1).number, 1); assert.deepEqual(saved.materials, []);
   const before = f.store().exportData(); assert.deepEqual(f.removeBatch(p1), saved); assert.deepEqual(f.store().exportData(), before);
   assert.throws(() => f.invoke('project.batch.select', { projectId: p1.id, batchId: p1.activeBatchId }), /删除/);
   assert.throws(() => f.removeBatch({ id: f.project().id, activeBatchId: p1.activeBatchId }), /不属于/);
@@ -157,7 +177,45 @@ test('batch deletion retains audit, isolates other batches and never reuses the 
   assert.equal(f.invoke('batch.get', { runId: run.id }).outputs.length, 1); assert.equal(f.invoke('batch.results', f.scope(p1)).items[0].history.length, 1);
   assert.ok(fs.existsSync(f.store().list('batchOutputs')[0].actualPath));
   f.reopen(); assert.equal(f.get(p1.id).activeBatchId, saved.activeBatchId);
-  assert.equal(f.invoke('project.batch.create', { projectId: p1.id, requestId: requestId() }).materialBatches.at(-1).number, 5);
+  assert.equal(f.invoke('project.batch.create', { projectId: p1.id, requestId: requestId() }).materialBatches.at(-1).number, 2);
+});
+
+test('backup roundtrip preserves reused batch numbers and keeps deleted outputs scoped by ID', async t => {
+  const f = fixture(t), input = await f.ready(1);
+  const run = await f.invoke('batch.start', { ...input, requestId: requestId() }); await f.idle();
+  const first = f.get(input.projectId), history = f.invoke('batch.get', { runId: run.id });
+  const second = f.invoke('project.batch.create', { projectId: first.id, requestId: requestId() });
+  f.removeBatch(first); f.removeBatch(second);
+  const current = f.get(first.id), active = current.materialBatches.find(b => b.id === current.activeBatchId);
+  assert.notEqual(active.id, first.activeBatchId);
+  // Model repeated number reuse independently of the allocation assertions above.
+  f.store().put('projects', { ...current, materialBatches: current.materialBatches.map(b => b.id === active.id ? { ...b, number: 1, name: 'V1' } : b) });
+  const before = f.store().exportData(), destination = path.join(f.outputDirectory, 'reused-batch-numbers');
+  await createBackup({ store: f.store(), destination });
+  await restoreBackup({ store: f.store(), source: destination });
+  assert.deepEqual(f.store().exportData(), before);
+  assert.deepEqual(f.invoke('batch.get', { runId: run.id }), history);
+  f.reopen();
+  assert.deepEqual(f.get(first.id).materialBatches, before.tables.projects.find(p => p.id === first.id).materialBatches);
+  assert.deepEqual(f.invoke('batch.get', { runId: run.id }).outputs, history.outputs);
+  assert.equal(f.invoke('batch.results', f.scope(first)).items[0].currentOutputId, history.outputs[0].id);
+  assert.deepEqual(f.invoke('batch.results', f.scope(current)).items, []);
+  assert.ok(fs.existsSync(history.outputs[0].actualPath));
+});
+
+for (const [name, mutate] of [
+  ['duplicate visible batch numbers', batches => { batches.at(-1).number = 1; }],
+  ['a duplicate ID on a deleted batch', batches => { batches[1].id = batches[0].id; }],
+  ['an invalid number on a deleted batch', batches => { batches[1].number = 0; }],
+]) test(`restore rejects ${name} even when deleted batches exist`, async t => {
+  const f = fixture(t), first = f.project();
+  const second = f.invoke('project.batch.create', { projectId: first.id, requestId: requestId() });
+  f.invoke('project.batch.create', { projectId: first.id, requestId: requestId() }); f.removeBatch(second);
+  const before = f.store().exportData(), destination = path.join(f.outputDirectory, 'invalid-batch-number');
+  await createBackup({ store: f.store(), destination });
+  tamper(destination, tables => mutate(tables.projects.find(p => p.id === first.id).materialBatches));
+  await assert.rejects(restoreBackup({ store: f.store(), source: destination }), /批次|恢复未完成/);
+  assert.deepEqual(f.store().exportData(), before);
 });
 
 test('canceled delayed planning replies cannot restore a deleted batch', async t => {
