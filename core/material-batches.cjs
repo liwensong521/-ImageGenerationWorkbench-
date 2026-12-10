@@ -6,13 +6,20 @@ const fail = message => { throw Object.assign(new Error(message), { safe: true }
 const checkId = value => { if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(value)) fail('素材批次或结果 ID 无效。'); return value; };
 const DOCUMENT_FIELDS = ['draftVersionId', 'confirmedVersionId', 'generationVersionId'];
 const documentFields = value => Object.fromEntries(DOCUMENT_FIELDS.map(key => [key, value[key] ?? null]));
-const FIELDS = ['materials', 'materialsRevision', 'materialsConfirmedRevision', 'candidate',
+const FIELDS = ['materialLists', 'activeMaterialListId', 'materials', 'materialsRevision', 'materialsConfirmedRevision', 'candidate',
   'referenceAssetIds', 'summary', 'expectedCount', 'sourceSnapshot', 'resultSelections', 'versionResultSelections', 'outputChoices'];
 const fields = value => Object.fromEntries(FIELDS.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 function emptyBatch(number, name = `V${number}`) {
-  return { id: crypto.randomUUID(), number, name, materials: [], materialsRevision: 0, materialsConfirmedRevision: null,
+  return { id: crypto.randomUUID(), number, name, materialLists: [], activeMaterialListId: null, materials: [], materialsRevision: 0, materialsConfirmedRevision: null,
     draftVersionId: null, confirmedVersionId: null, candidate: null, referenceAssetIds: [], summary: '', expectedCount: null,
     sourceSnapshot: [], resultSelections: {}, versionResultSelections: {}, outputChoices: {}, createdAt: now() };
+}
+function withHistory(batch) {
+  const lists = Array.isArray(batch.materialLists) ? batch.materialLists : [];
+  if (lists.length || batch.materials?.length) batch = { ...batch, expectedCount: (batch.materials || []).filter(row => row.selected).length || null };
+  if (lists.length || !batch.materials?.length) return { ...batch, materialLists: lists, activeMaterialListId: batch.activeMaterialListId || null };
+  const first = { id: crypto.randomUUID(), number: 1, materials: structuredClone(batch.materials), sourceTaskId: null, createdAt: now() };
+  return { ...batch, materialLists: [first], activeMaterialListId: first.id };
 }
 function projectProjection(project) {
   const active = project.materialBatches.find(batch => batch.id === project.activeBatchId && !batch.deleted);
@@ -56,12 +63,12 @@ function createMaterialBatches({ store, changed, assetValid, assertIdle = () => 
       const active = project.materialBatches.find(row => row.id === project.activeBatchId && !row.deleted);
       if (!active) fail('当前素材清单不存在。');
       const merged = { ...active, ...fields(project) };
-      const next = projectProjection(migrateDocuments(withFunctions({ ...project, materialBatches: project.materialBatches.map(row => row.id === active.id ? merged : row) })));
+      const next = projectProjection(migrateDocuments(withFunctions({ ...project, materialBatches: project.materialBatches.map(row => withHistory(row.id === active.id ? merged : row)) })));
       if (JSON.stringify(next) === JSON.stringify(project)) return project;
       return store.put('projects', next);
     }
     const first = { ...emptyBatch(1), ...fields(project), draftVersionId: project.draftVersionId || null, confirmedVersionId: project.confirmedVersionId || null };
-    return store.put('projects', projectProjection(migrateDocuments(withFunctions({ ...project, materialBatches: [first], activeBatchId: first.id }))));
+    return store.put('projects', projectProjection(migrateDocuments(withFunctions({ ...project, materialBatches: [withHistory(first)], activeBatchId: first.id }))));
   }
   function scoped(projectId, batchId, allowDeleted = false) {
     const project = ensure(get(projectId));
@@ -85,7 +92,9 @@ function createMaterialBatches({ store, changed, assetValid, assertIdle = () => 
     const target = project.materialBatches.find(row => row.id === batchId);
     if (!target || (!allowDeleted && target.deleted) || project.functionBatches.find(row => row.id === target.functionBatchId)?.deleted) fail('素材清单已删除或不存在。');
     const metadata = Object.fromEntries(Object.entries(value).filter(([key]) => !FIELDS.includes(key) && !DOCUMENT_FIELDS.includes(key) && !['materialBatches', 'activeBatchId', 'materialBatchId', 'functionBatches', 'activeFunctionBatchId', 'functionBatchId'].includes(key)));
-    const materialBatches = project.materialBatches.map(row => row.id === batchId ? { ...row, ...fields(value) } : row);
+    const updated = withHistory({ ...target, ...fields(value) });
+    updated.materialLists = updated.materialLists.map(list => list.id === updated.activeMaterialListId ? { ...list, materials: structuredClone(updated.materials) } : list);
+    const materialBatches = project.materialBatches.map(row => row.id === batchId ? updated : row);
     const functionBatches = project.functionBatches.map(row => row.id === target.functionBatchId ? { ...row, ...documentFields(value) } : row);
     return store.put('projects', projectProjection({ ...project, ...metadata, materialBatches, functionBatches }));
   }
@@ -292,6 +301,18 @@ function createMaterialBatches({ store, changed, assetValid, assertIdle = () => 
     if (store.list('tasks').some(task => sameFunction(project, task) && ['queued', 'running'].includes(task.status)) ||
         store.list('batchRuns').some(run => sameFunction(project, run) && ['running', 'pausing'].includes(run.status))) fail('当前功能批次还有活动请求，请结束后再选择结果。');
   }
+  function selectVersion(input) {
+    const saved = store.transaction(() => {
+      const project = scoped(input.projectId, input.materialBatchId); editable(project);
+      if (input.revision !== project.materialsRevision) fail('素材清单已更新，请刷新后重新选择。');
+      const list = project.materialLists.find(row => row.id === checkId(input.materialListId));
+      if (!list) fail('素材清单版本不属于此批次。');
+      const rows = list.materials.map(row => ({ ...structuredClone(row), selected: current(project, row.id).valid ? false : row.selected }));
+      return save({ ...project, activeMaterialListId: list.id, materials: rows, materialsRevision: project.materialsRevision + 1,
+        materialsConfirmedRevision: null, expectedCount: rows.filter(row => row.selected).length || null, updatedAt: now() });
+    });
+    changed(); return saved;
+  }
   function choose(input) {
     const { project } = resultScope(input); editable(project);
     const versionId = input.versionId || outputVersion(store.get('batchOutputs', input.outputId));
@@ -321,7 +342,8 @@ function createMaterialBatches({ store, changed, assetValid, assertIdle = () => 
     save(selectedResult(project, version.id, input.itemId, selection, !input.versionId || !project.resultSelections?.[input.itemId] || project.generationVersionId === version.id), true);
     changed(); return results(input);
   }
-  return { ensure, scoped, sameFunction, save, migrate, current, original, snapshot, recordSuccess, results, handlers: {
+  return { ensure, scoped, sameFunction, editable, save, migrate, current, original, snapshot, recordSuccess, results, handlers: {
+    'project.materials.selectVersion': selectVersion,
     'project.batch.create': create, 'project.batch.select': select, 'project.batch.delete': input => remove(input),
     'project.functionBatch.create': createFunction, 'project.functionBatch.select': selectFunction, 'project.functionBatch.delete': input => remove(input, true),
     'batch.results': results, 'batch.output.choose': choose, 'project.material.reuse': reuse,

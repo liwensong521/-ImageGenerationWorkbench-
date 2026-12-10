@@ -45,7 +45,7 @@ function buildFinalPrompt(common, item) {
 
 // No I/O or ID generation here. The service assigns IDs when accepting a candidate.
 // structuralErrors reject draft writes; capability/completeness errors stay visible on drafts.
-function validatePlan(candidate, { model, models = [], assets = [], expectedCount, sharedReferenceAssetIds = [], preserveFinalPrompts = false } = {}) {
+function validatePlan(candidate, { model, models = [], assets = [], expectedCount, sharedReferenceAssetIds = [], preserveFinalPrompts = false, allowIncomplete = false } = {}) {
   const errors = [], structuralErrors = [];
   const add = (itemIndex, field, message, structural = true) => {
     const error = { itemIndex, field, message };
@@ -90,8 +90,12 @@ function validatePlan(candidate, { model, models = [], assets = [], expectedCoun
     numbers.add(row.number);
     const name = stringField(row.name, 'name', index, 200);
     const group = stringField(row.group ?? '', 'group', index, 200, true);
-    const scene = stringField(row.scene, 'scene', index, 32000);
-    const prompt = stringField(row.finalPrompt, 'finalPrompt', index, 32000);
+    const scene = stringField(row.scene, 'scene', index, 32000, allowIncomplete);
+    const prompt = stringField(row.finalPrompt, 'finalPrompt', index, 32000, allowIncomplete);
+    if (allowIncomplete && !scene) add(index, 'scene', '请完善画面要求。', false);
+    if (allowIncomplete && !prompt) add(index, 'finalPrompt', '请完善最终提示词。', false);
+    const metadata = {};
+    for (const key of ['description', 'baseInstruction']) if (Object.hasOwn(row, key)) metadata[key] = stringField(row[key], key, index, 32000, true);
     const finalPrompt = preserveFinalPrompts ? prompt : buildFinalPrompt(commonRequirements, { finalPrompt: prompt });
     if (finalPrompt.length > 32000) add(index, 'finalPrompt', '合成后的完整提示词最多 32000 字符，请缩小范围。');
     const size = stringField(row.size, 'size', index, 100);
@@ -104,7 +108,7 @@ function validatePlan(candidate, { model, models = [], assets = [], expectedCoun
       if (refs.some(ref => !assetMap.has(ref) || assetMap.get(ref).missing)) add(index, 'referenceAssetIds', '参考素材不存在或文件已丢失。', false);
       if (refs.length && !capableModels.some(value => value.referenceImages && value.sizes?.includes(size))) add(index, 'referenceAssetIds', '所选尺寸的图片模型不支持参考图。', false);
     }
-    return { ...(typeof row.itemId === 'string' ? { itemId: row.itemId } : {}), number: row.number, name, group, scene,
+    return { ...(typeof row.itemId === 'string' ? { itemId: row.itemId } : {}), number: row.number, name, group, scene, ...metadata,
       finalPrompt, size, count: row.count, referenceAssetIds: validRefs ? [...refs] : [] };
   });
   const plan = { schemaVersion: 1, title, commonRequirements, expectedCount: count ?? null, items, questions };

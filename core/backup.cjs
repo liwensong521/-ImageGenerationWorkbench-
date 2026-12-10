@@ -252,6 +252,7 @@ function checkMaterialBatchRelations(maps) {
   const sameBatch = (record, other, project) => {
     if (batchOf(record, project)?.id !== batchOf(other, project)?.id) fail('备份记录素材批次关联不一致。');
   };
+  const listIds = new Set();
   const allIds = new Set(), requests = new Set(), functionRequests = new Set();
   for (const project of maps.projects.values()) {
     if (!own(project, 'materialBatches')) {
@@ -287,6 +288,27 @@ function checkMaterialBatchRelations(maps) {
       if (batch.requestId !== undefined) { checkId(batch.requestId); if (requests.has(batch.requestId)) fail('备份素材批次请求标识重复。'); requests.add(batch.requestId); }
       if (!Array.isArray(batch.materials)) fail('备份素材清单缺失。');
       checkMaterials(batch);
+      if (own(batch, 'materialLists') || own(batch, 'activeMaterialListId')) {
+        if (!Array.isArray(batch.materialLists) || batch.materialLists.length > MAX_ENTRIES) fail('备份素材清单历史无效。');
+        let previousNumber = 0;
+        for (const list of batch.materialLists) {
+          if (!object(list)) fail('备份素材清单版本格式无效。');
+          checkId(list.id);
+          if (listIds.has(list.id) || !Number.isSafeInteger(list.number) || list.number <= previousNumber || previousNumber === 0 && list.number !== 1) fail('备份素材清单标识或编号重复无效。');
+          listIds.add(list.id); previousNumber = list.number;
+          if (typeof list.createdAt !== 'string' || !Number.isFinite(Date.parse(list.createdAt)) || !Array.isArray(list.materials)) fail('备份素材清单版本字段无效。');
+          checkMaterials({ materials: list.materials, materialsRevision: 0, materialsConfirmedRevision: null });
+          if (list.sourceTaskId !== null) {
+            const source = required('tasks', list.sourceTaskId);
+            if (source.projectId !== project.id || batchOf(source, project)?.id !== batch.id) fail('备份素材清单来源任务不属于此批次。');
+          }
+        }
+        const activeList = batch.materialLists.find(list => list.id === batch.activeMaterialListId);
+        if (batch.materialLists.length ? !activeList || JSON.stringify(activeList.materials) !== JSON.stringify(batch.materials)
+          : batch.activeMaterialListId !== null || batch.materials.length) fail('备份素材清单当前版本投影不一致。');
+        const selectedCount = batch.materials.filter(row => row.selected).length || null;
+        if (batch.materialLists.length && batch.expectedCount !== selectedCount) fail('备份素材清单选择数量与预期数量不一致。');
+      }
       if (!(batch.expectedCount === null || Number.isInteger(batch.expectedCount) && batch.expectedCount >= 1 && batch.expectedCount <= 200) || typeof batch.summary !== 'string') fail('备份素材批次数量或摘要无效。');
       idArray(batch.referenceAssetIds);
       if (batch.referenceAssetIds.length > 4 || !Array.isArray(batch.sourceSnapshot)) fail('备份素材批次来源无效。');
@@ -403,10 +425,16 @@ function checkBatchRelations(tables) {
       if (version.projectId !== project.id || field === 'confirmedVersionId' && !version.confirmedAt) fail('备份项目文档关联无效。');
     }
   }
-  const versions = new Set();
+  const versions = new Set(), planRequests = new Set();
   for (const version of maps.planVersions.values()) {
     required('projects', version.projectId);
-    const check = validatePlan(version, { preserveFinalPrompts: true });
+    if (version.requestId !== undefined) { checkId(version.requestId); if (planRequests.has(version.requestId)) fail('备份文档请求标识重复。'); planRequests.add(version.requestId); }
+    const check = validatePlan(version, { preserveFinalPrompts: true, allowIncomplete: !version.confirmedAt });
+    if (version.materialListId != null) {
+      checkId(version.materialListId);
+      const source = required('projects', version.projectId).materialBatches?.find(row => row.id === version.materialBatchId);
+      if (!source?.materialLists?.some(list => list.id === version.materialListId)) fail('备份文档素材清单版本不属于此批次。');
+    }
     if (version.schemaVersion !== 1 || check.structuralErrors.length || version.items.some(item => !item.itemId) || !validHash(version.contentChecksum) || planChecksum(version) !== version.contentChecksum || !Array.isArray(version.validationErrors)) fail('备份计划结构或内容校验无效。');
     if (own(version, 'materialSnapshot')) {
       const snapshot = version.materialSnapshot, project = required('projects', version.projectId), source = project.materialBatches?.find(batch => batch.id === version.materialBatchId);

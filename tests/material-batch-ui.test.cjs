@@ -989,3 +989,19 @@ test('result version changes isolate refinement suggestions even when both versi
   h.input('resultVersionId', 'v1'); await h.action('refine-open', { itemId: 'i1' });
   assert.match(h.markup(), /更简洁的头像框/);
 });
+
+
+test('history selection uses scoped revision and local document creation makes no model request', async () => {
+  const state = fixture(), b = state.projects[0].materialBatches[0];
+  b.materialLists = [{ id: 'list1', number: 1, materials: copy(b.materials) }, { id: 'list2', number: 2, materials: copy(b.materials) }]; b.activeMaterialListId = 'list2';
+  const h = harness((method, payload, data) => {
+    if (method === 'project.materials.selectVersion') { const p = copy(data.projects[0]); p.materialBatches[0].activeMaterialListId = payload.materialListId; p.materialBatches[0].materialsRevision++; return p; }
+    if (method === 'plan.create') return { ...copy(data.planVersions[0]), id: 'local', version: 3, confirmedAt: null, items: [{ ...copy(data.planVersions[0].items[0]), finalPrompt: '' }] };
+  }, state);
+  await h.batch.open('p'); await h.action('results-tab', { tab: 'materials' }); assert.match(h.markup(), /data-batch-field="materialListId"/);
+  await h.input('materialListId', 'list1');
+  assert.deepEqual(h.calls.find(c => c.method === 'project.materials.selectVersion').payload, { projectId: 'p', materialBatchId: 'b1', revision: 1, materialListId: 'list1' });
+  await h.action('results-tab', { tab: 'document' }); assert.match(h.markup(), /data-batch-action="new-document"/);
+  await h.action('new-document'); assert.equal(h.batch.state.versionId, 'local');
+  assert.equal(h.calls.filter(c => c.method === 'plan.create').length, 1); assert.equal(h.calls.some(c => c.method === 'plan.generate'), false);
+});
