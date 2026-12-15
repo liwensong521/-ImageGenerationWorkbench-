@@ -9,6 +9,7 @@ const { validatePlan, planChecksum } = require('./plan.cjs');
 const { validateBaseUrl } = require('./network.cjs');
 const { FIELDS: MATERIAL_FIELDS } = require('./material-batches.cjs');
 const { checkRefinementRelations } = require('./refinement-backup.cjs');
+const validPrompt = value => typeof value === 'string' && Boolean(value.trim()) && value.length <= 32000;
 
 const FORMAT = 'imagine-workbench-backup';
 const VERSION = 1;
@@ -158,7 +159,7 @@ function checkMaterials(record) {
 function checkRecord(record, table) {
   if (!object(record)) fail('备份记录必须是对象。');
   checkId(record.id);
-  for (const key of ['providerId', 'modelBindingId', 'conversationId', 'taskId', 'requestId', 'userMessageId', 'assistantMessageId', 'materialBatchId', 'requestedMaterialBatchId', 'functionBatchId']) {
+  for (const key of ['providerId', 'modelBindingId', 'conversationId', 'taskId', 'refinementTaskId', 'requestId', 'userMessageId', 'assistantMessageId', 'materialBatchId', 'requestedMaterialBatchId', 'functionBatchId']) {
     if (own(record, key) && record[key] !== null) checkId(record[key]);
   }
   for (const key of ['name', 'title', 'modelId', 'upstreamModel', 'content', 'error', 'prompt', 'protocol', 'status', 'createdAt', 'updatedAt']) optionalType(record, key, 'string');
@@ -236,6 +237,24 @@ function checkRecord(record, table) {
   }
   if (Buffer.byteLength(JSON.stringify(record)) > MAX_RECORD) fail('备份单条记录超过 8 MB 上限。');
 }
+// A current instruction and a later redraw both point to immutable evidence,
+// not to whichever prompt happens to be displayed at restore time.
+function checkPromptSource(maps, project, batchId, version, itemId, prompt, source) {
+  const inScope = record => record?.projectId === project.id && (record.materialBatchId || project.materialBatches?.[0]?.id) === batchId;
+  if (own(source, 'sourceRunId')) {
+    checkId(source.sourceRunId);
+    const run = maps.batchRuns.get(source.sourceRunId);
+    if (!inScope(run) || run.planVersionId !== version.id || run.manualPromptEdit !== true ||
+        !Array.isArray(run.items) || !run.items.some(row => row.itemId === itemId && row.finalPrompt === prompt)) fail('备份手动指令覆盖与已审阅的请求不匹配。');
+    return;
+  }
+  checkId(source.sourceTaskId);
+  const task = maps.tasks.get(source.sourceTaskId), details = task?.snapshot?.refinement;
+  const message = task?.assistantMessageId && maps.messages.get(task.assistantMessageId), suggestion = message?.refinement;
+  if (!inScope(task) || task.purpose !== 'material-refine' || task.status !== 'succeeded' || task.itemId !== itemId || details?.versionId !== version.id ||
+      details?.itemId !== itemId || !message || message.taskId !== task.id || message.role !== 'assistant' || message.status !== 'succeeded' ||
+      suggestion?.versionId !== version.id || suggestion?.itemId !== itemId || suggestion?.finalPrompt !== prompt) fail('备份素材批次指令覆盖修改建议关联无效。');
+}
 function checkMaterialBatchRelations(maps) {
   const required = (table, id) => { checkId(id); const row = maps[table].get(id); if (!row) fail('备份素材批次关联不存在。'); return row; };
   const batchOf = (record, project) => {
@@ -263,39 +282,40 @@ function checkMaterialBatchRelations(maps) {
     const owners = new Map();
     if (own(project, 'functionBatches')) {
       if (!Array.isArray(project.functionBatches) || !project.functionBatches.length || project.functionBatches.length > MAX_ENTRIES) fail('备份功能批次列表无效。');
-      const functionNumbers = new Set();
+      const functionNumbers = new Map();
       for (const owner of project.functionBatches) {
         if (!object(owner)) fail('备份功能批次格式无效。');
         checkId(owner.id); checkId(owner.activeMaterialBatchId);
-        if (allIds.has(owner.id) || owners.has(owner.id) || !Number.isSafeInteger(owner.number) || owner.number < 1 || functionNumbers.has(owner.number)) fail('备份功能批次标识或编号重复无效。');
+        const deleted = owner.deleted === true || Boolean(owner.deletedAt), activeNumber = functionNumbers.get(owner.number) === true;
+        if (allIds.has(owner.id) || owners.has(owner.id) || !Number.isSafeInteger(owner.number) || owner.number < 1 || !deleted && activeNumber) fail('备份功能批次标识或编号重复无效。');
         if (typeof owner.name !== 'string' || !owner.name.trim() || owner.name.length > 100 || !Number.isFinite(Date.parse(owner.createdAt))) fail('备份功能批次名称或时间无效。');
-        if (owner.deleted !== undefined && typeof owner.deleted !== 'boolean' || owner.deleted && !Number.isFinite(Date.parse(owner.deletedAt))) fail('备份功能批次删除状态无效。');
+        if (owner.deleted !== undefined && typeof owner.deleted !== 'boolean' || (owner.deleted || owner.deletedAt) && !Number.isFinite(Date.parse(owner.deletedAt))) fail('备份功能批次删除状态无效。');
         if (owner.requestId !== undefined) { checkId(owner.requestId); if (functionRequests.has(owner.requestId)) fail('备份功能批次请求标识重复。'); functionRequests.add(owner.requestId); }
-        owners.set(owner.id, owner); allIds.add(owner.id); functionNumbers.add(owner.number);
+        owners.set(owner.id, owner); allIds.add(owner.id); functionNumbers.set(owner.number, activeNumber || !deleted);
       }
       if (!owners.has(project.activeFunctionBatchId) || owners.get(project.activeFunctionBatchId).deleted) fail('备份当前功能批次不存在。');
     } else if (own(project, 'activeFunctionBatchId')) fail('备份当前功能批次不存在。');
-    const numbers = new Set();
+    const activeNumbers = new Map();
     for (const batch of project.materialBatches) {
       if (!object(batch)) fail('备份素材批次格式无效。');
       checkId(batch.id);
-      const numberKey = owners.size ? `${batch.functionBatchId}:${batch.number}` : batch.number;
+      const numberKey = owners.size ? `${batch.functionBatchId}:${batch.number}` : batch.number, deleted = batch.deleted === true || Boolean(batch.deletedAt);
       if (owners.size && !owners.has(batch.functionBatchId) || !owners.size && batch.functionBatchId) fail('备份素材清单功能批次归属无效。');
-      if (batch.deleted !== undefined && typeof batch.deleted !== 'boolean' || batch.deleted && !Number.isFinite(Date.parse(batch.deletedAt))) fail('备份素材清单删除状态无效。');
-      if (allIds.has(batch.id) || !Number.isSafeInteger(batch.number) || batch.number < 1 || numbers.has(numberKey)) fail('备份素材批次标识或编号重复无效。');
-      allIds.add(batch.id); numbers.add(numberKey);
+      if (batch.deleted !== undefined && typeof batch.deleted !== 'boolean' || (batch.deleted || batch.deletedAt) && !Number.isFinite(Date.parse(batch.deletedAt))) fail('备份素材清单删除状态无效。');
+      if (allIds.has(batch.id) || !Number.isSafeInteger(batch.number) || batch.number < 1 || !deleted && activeNumbers.get(numberKey) === true) fail('备份素材批次标识或编号重复无效。');
+      allIds.add(batch.id); activeNumbers.set(numberKey, activeNumbers.get(numberKey) === true || !deleted);
       if (typeof batch.name !== 'string' || !batch.name.trim() || batch.name.length > 100 || !Number.isFinite(Date.parse(batch.createdAt))) fail('备份素材批次名称或时间无效。');
       if (batch.requestId !== undefined) { checkId(batch.requestId); if (requests.has(batch.requestId)) fail('备份素材批次请求标识重复。'); requests.add(batch.requestId); }
       if (!Array.isArray(batch.materials)) fail('备份素材清单缺失。');
       checkMaterials(batch);
       if (own(batch, 'materialLists') || own(batch, 'activeMaterialListId')) {
         if (!Array.isArray(batch.materialLists) || batch.materialLists.length > MAX_ENTRIES) fail('备份素材清单历史无效。');
-        let previousNumber = 0;
+        const listNumbers = new Set();
         for (const list of batch.materialLists) {
           if (!object(list)) fail('备份素材清单版本格式无效。');
           checkId(list.id);
-          if (listIds.has(list.id) || !Number.isSafeInteger(list.number) || list.number <= previousNumber || previousNumber === 0 && list.number !== 1) fail('备份素材清单标识或编号重复无效。');
-          listIds.add(list.id); previousNumber = list.number;
+          if (listIds.has(list.id) || !Number.isSafeInteger(list.number) || list.number < 1 || listNumbers.has(list.number) || listNumbers.size === 0 && list.number !== 1) fail('备份素材清单标识或编号重复无效。');
+          listIds.add(list.id); listNumbers.add(list.number);
           if (typeof list.createdAt !== 'string' || !Number.isFinite(Date.parse(list.createdAt)) || !Array.isArray(list.materials)) fail('备份素材清单版本字段无效。');
           checkMaterials({ materials: list.materials, materialsRevision: 0, materialsConfirmedRevision: null });
           if (list.sourceTaskId !== null) {
@@ -327,6 +347,21 @@ function checkMaterialBatchRelations(maps) {
         if (batch.candidate.appliedVersionId) {
           const version = required('planVersions', batch.candidate.appliedVersionId);
           if (version.projectId !== project.id || batchOf(version, project).id !== batch.id) fail('备份素材批次候选文档关联无效。');
+        }
+      }
+      if (own(batch, 'instructionOverrides')) {
+        if (!Array.isArray(batch.instructionOverrides) || batch.instructionOverrides.length > MAX_ENTRIES) fail('备份素材批次指令覆盖列表无效。');
+        const overrideKeys = new Set();
+        for (const override of batch.instructionOverrides) {
+          keys(override, ['versionId', 'itemId', 'finalPrompt', object(override) && own(override, 'sourceRunId') ? 'sourceRunId' : 'sourceTaskId', 'updatedAt']);
+          checkId(override.versionId); checkId(override.itemId);
+          if (!validPrompt(override.finalPrompt) || typeof override.updatedAt !== 'string' || !Number.isFinite(Date.parse(override.updatedAt))) fail('备份素材批次指令覆盖字段无效。');
+          const key = `${override.versionId}\0${override.itemId}`;
+          if (overrideKeys.has(key)) fail('备份素材批次指令覆盖重复。');
+          overrideKeys.add(key);
+          const version = required('planVersions', override.versionId);
+          if (version.projectId !== project.id || batchOf(version, project)?.id !== batch.id || !version.items.some(item => item.itemId === override.itemId)) fail('备份素材批次指令覆盖文档或条目关联无效。');
+          checkPromptSource(maps, project, batch.id, version, override.itemId, override.finalPrompt, override);
         }
       }
       if (!object(batch.resultSelections) || !object(batch.outputChoices)) fail('备份素材批次结果选择格式无效。');
@@ -370,7 +405,7 @@ function checkMaterialBatchRelations(maps) {
       if (!chosen || chosen.functionBatchId !== owner.id || !owner.deleted && chosen.deleted || owner.deleted && project.materialBatches.some(batch => batch.functionBatchId === owner.id && !batch.deleted)) fail('备份功能批次当前清单关联无效。');
       for (const field of ['draftVersionId', 'confirmedVersionId', 'generationVersionId']) if (own(owner, field) && owner[field] !== null) {
         const version = required('planVersions', owner[field]);
-        if (version.projectId !== project.id || batchOf(version, project).functionBatchId !== owner.id || version.deletedAt || field !== 'draftVersionId' && !version.confirmedAt) fail('备份功能批次文档关联无效。');
+        if (version.projectId !== project.id || batchOf(version, project).functionBatchId !== owner.id || version.deletedAt || version.supersededBy || field !== 'draftVersionId' && !version.confirmedAt) fail('备份功能批次文档关联无效。');
       }
     }
     const active = project.materialBatches.find(batch => batch.id === project.activeBatchId);
@@ -409,6 +444,7 @@ function checkMaterialBatchRelations(maps) {
 }
 function checkBatchRelations(tables) {
   const maps = Object.fromEntries(TABLES.map(table => [table, new Map((tables[table] || []).map(row => [row.id, row]))]));
+  require('./planning-answers.cjs').checkPlanningBackup(maps);
   const required = (table, id) => { checkId(id); const row = maps[table].get(id); if (!row) fail('备份批量创作记录关联不存在。'); return row; };
   const validHash = value => typeof value === 'string' && HASH.test(value);
   const quantity = value => value === null || Number.isInteger(value) && value >= 1 && value <= 200;
@@ -422,10 +458,10 @@ function checkBatchRelations(tables) {
     if (project.sourceChecksum !== null && !validHash(project.sourceChecksum)) fail('备份来源校验值无效。');
     for (const field of ['draftVersionId', 'confirmedVersionId']) if (project[field] !== null) {
       const version = required('planVersions', project[field]);
-      if (version.projectId !== project.id || field === 'confirmedVersionId' && !version.confirmedAt) fail('备份项目文档关联无效。');
+      if (version.projectId !== project.id || version.supersededBy || field === 'confirmedVersionId' && !version.confirmedAt) fail('备份项目文档关联无效。');
     }
   }
-  const versions = new Set(), planRequests = new Set();
+  const versions = new Map(), planRequests = new Set();
   for (const version of maps.planVersions.values()) {
     required('projects', version.projectId);
     if (version.requestId !== undefined) { checkId(version.requestId); if (planRequests.has(version.requestId)) fail('备份文档请求标识重复。'); planRequests.add(version.requestId); }
@@ -444,8 +480,9 @@ function checkBatchRelations(tables) {
       for (const assetId of snapshot.referenceAssetIds) required('assets', assetId);
       if (version.materialsRevision !== undefined && snapshot.materialsRevision !== version.materialsRevision) fail('备份文档素材快照版本无效。');
     }
-    const key = `${version.projectId}:${version.version}`;
-    if (versions.has(key)) fail('备份包含重复文档版本。'); versions.add(key);
+    const key = `${version.projectId}:${version.version}`, deleted = Boolean(version.deletedAt || version.supersededBy), activeVersion = versions.get(key) === true;
+    if (!deleted && activeVersion) fail('备份包含重复文档版本。'); versions.set(key, activeVersion || !deleted);
+    if (version.deletedAt !== undefined && (typeof version.deletedAt !== 'string' || !Number.isFinite(Date.parse(version.deletedAt)))) fail('备份计划删除时间无效。');
     if (version.confirmedAt !== null && (typeof version.confirmedAt !== 'string' || !Number.isFinite(Date.parse(version.confirmedAt)))) fail('备份计划确认时间无效。');
     if (version.confirmedAt) { checkId(version.confirmedModelBindingId); if (version.questions.length || !Number.isInteger(version.expectedCount)) fail('备份已确认计划仍有待澄清项。'); }
   }
@@ -473,11 +510,13 @@ function checkBatchRelations(tables) {
       value.providerSnapshot.credentialRevision || null, value.modelBindingId, value.modelSnapshot.modelId, value.quality];
     if (JSON.stringify(configuration(run)) !== JSON.stringify(configuration(origin)) || JSON.stringify(item.referenceHashes) !== JSON.stringify(original.referenceHashes) || item.reusable) fail('备份原快照请求参数不一致。');
     if (JSON.stringify(item.modelSnapshot) !== JSON.stringify(original.modelSnapshot || origin.modelSnapshot)) fail('备份原快照逐项模型能力不一致。');
-    const expectedKey = crypto.createHash('sha256').update(JSON.stringify([item.itemId, item.finalPrompt, run.providerSnapshot.id,
-      run.providerSnapshot.baseUrl, requestProtocol(run.modelSnapshot, run.providerSnapshot), run.modelBindingId, run.modelSnapshot.modelId, item.size, run.quality || null, item.referenceHashes])).digest('hex');
-    if (item.executionKey !== expectedKey) fail('备份原快照执行校验无效。');
+    if (item.executionKey !== executionKey(run, item)) fail('备份原快照执行校验无效。');
     sourceEdges.set(run.id, [...(sourceEdges.get(run.id) || []), origin.id]);
     return original;
+  }
+  function executionKey(run, item) {
+    return crypto.createHash('sha256').update(JSON.stringify([item.itemId, item.finalPrompt, run.providerSnapshot.id,
+      run.providerSnapshot.baseUrl, requestProtocol(run.modelSnapshot, run.providerSnapshot), run.modelBindingId, run.modelSnapshot.modelId, item.size, run.quality || null, item.referenceHashes])).digest('hex');
   }
   for (const run of maps.batchRuns.values()) {
     if (run.sourceMode !== undefined && run.sourceMode !== 'original') fail('备份批次来源模式无效。');
@@ -488,11 +527,30 @@ function checkBatchRelations(tables) {
     checkId(run.providerSnapshot.id); checkRecord(run.modelSnapshot, 'models'); checkRecord(run.providerSnapshot, 'providers');
     if (!Array.isArray(run.modelSnapshot.sizes) || !run.modelSnapshot.sizes.length || typeof run.modelSnapshot.modelId !== 'string' || typeof run.providerSnapshot.baseUrl !== 'string' || typeof run.projectName !== 'string' || !Number.isInteger(run.batchSize) || run.batchSize < 1 || run.batchSize > 200 || !['batch', 'continuous'].includes(run.mode) || run.quality !== null && !imageQualities(modelProtocol(run.modelSnapshot)).includes(run.quality)) fail('备份批次请求配置无效。');
     if (run.outputDirectory !== null && typeof run.outputDirectory !== 'string' || typeof run.outputNeedsSelection !== 'boolean' || !Array.isArray(run.items) || !run.items.length || run.items.length > 200) fail('备份批次目录或条目无效。');
+    if (own(run, 'manualPromptEdit') && (run.manualPromptEdit !== true || !validHash(run.reviewedPreviewKey) || run.refinementTaskId !== undefined || run.sourceMode || run.redoneFrom)) fail('备份手动指令缺少独立的审阅授权。');
+    let refinementTask = null, refinementSuggestion = null;
+    if (run.refinementTaskId !== undefined) {
+      refinementTask = required('tasks', run.refinementTaskId);
+      const refinementDetails = refinementTask.snapshot?.refinement, refinementMessage = maps.messages.get(refinementTask.assistantMessageId);
+      refinementSuggestion = refinementMessage?.refinement;
+      if (refinementTask.purpose !== 'material-refine' || refinementTask.status !== 'succeeded' || refinementTask.projectId !== run.projectId || refinementTask.materialBatchId !== run.materialBatchId || refinementDetails?.versionId !== version.id || run.items.length !== 1 || run.items[0].itemId !== refinementDetails.itemId || !refinementSuggestion || !validPrompt(refinementSuggestion.finalPrompt) || refinementSuggestion.itemId !== refinementDetails.itemId || refinementSuggestion.outputId !== refinementDetails.outputId || refinementSuggestion.versionId !== refinementDetails.versionId) fail('备份单图修改生成任务关联无效。');
+    }
     const itemIds = new Set(), attempts = new Set(), requests = new Set();
     for (const item of run.items) {
       checkId(item.itemId); checkId(item.attemptId); checkId(item.requestId); optionalId(item.taskId); optionalId(item.outputId);
       const source = run.sourceMode === 'original' ? originalItem(run, item) : version.items.find(row => row.itemId === item.itemId);
-      if (!source || item.finalPrompt !== source.finalPrompt || item.size !== source.size || item.count !== 1 || JSON.stringify(item.referenceAssetIds) !== JSON.stringify(source.referenceAssetIds) || !status(item.status) || !validHash(item.executionKey) || !Array.isArray(item.referenceHashes) || item.referenceHashes.length !== item.referenceAssetIds.length || item.referenceHashes.some(hash => !validHash(hash))) fail('备份批次条目快照无效。');
+      let expectedPrompt = refinementTask ? refinementSuggestion.finalPrompt : source?.finalPrompt;
+      if (run.manualPromptEdit) {
+        if (item.reusable || !validPrompt(item.finalPrompt) || item.executionKey !== executionKey(run, item)) fail('备份手动指令执行校验无效。');
+        expectedPrompt = item.finalPrompt;
+      }
+      if (own(item, 'promptSource')) {
+        if (run.sourceMode || refinementTask || run.manualPromptEdit || !object(item.promptSource)) fail('备份批次提示词来源冲突。');
+        keys(item.promptSource, [own(item.promptSource, 'sourceRunId') ? 'sourceRunId' : 'sourceTaskId']);
+        checkPromptSource(maps, project, run.materialBatchId, version, item.itemId, item.finalPrompt, item.promptSource);
+        expectedPrompt = item.finalPrompt;
+      }
+      if (!source || item.finalPrompt !== expectedPrompt || item.size !== source.size || item.count !== 1 || JSON.stringify(item.referenceAssetIds) !== JSON.stringify(source.referenceAssetIds) || !status(item.status) || !validHash(item.executionKey) || !Array.isArray(item.referenceHashes) || item.referenceHashes.length !== item.referenceAssetIds.length || item.referenceHashes.some(hash => !validHash(hash))) fail('备份批次条目快照无效。');
       if (itemIds.has(item.itemId) || attempts.has(item.attemptId) || requests.has(item.requestId)) fail('备份批次条目或尝试标识重复。');
       itemIds.add(item.itemId); attempts.add(item.attemptId); requests.add(item.requestId);
       if (item.outputId) { const output = required('batchOutputs', item.outputId); if (output.runId !== run.id || output.itemId !== item.itemId || output.attemptId !== item.attemptId) fail('备份当前输出关联无效。'); }

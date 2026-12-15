@@ -352,7 +352,7 @@ test('lost accepted plan response is recovered by requestId and unchanged retrie
   assert.doesNotMatch(h.get('batch-notice').textContent, /未确认/);
 });
 
-test('recovered plan allows changed requirements as a new intent and same-context regeneration only after confirmation', async t => {
+test('changed summary rechecks the current plan locally; only an explicitly confirmed rewrite spends another request', async t => {
   const { setup, candidate } = require('./helpers/batch.cjs');
   let chatCalls = 0;
   const f = setup(t, { chat: async () => { chatCalls++; return { text: JSON.stringify(candidate()) }; } });
@@ -367,8 +367,14 @@ test('recovered plan allows changed requirements as a new intent and same-contex
   assert.equal(chatCalls, 1);
   const retry = batchAction(h, 'generate-new'); await settle(); h.finishConfirm(true); await retry;
   await f.idle(); await h.refresh(); assert.equal(chatCalls, 2);
+  assert.match(h.get('batch-content').innerHTML, /整份重写预览/);
+  const original = f.invoke('plan.list', { projectId: project.id });
   h.batch.input({ dataset: { batchField: 'summary' }, value: '改为另一组明确需求' });
-  await batchAction(h, 'generate'); await f.idle(); assert.equal(chatCalls, 3);
+  await batchAction(h, 'generate'); await f.idle(); assert.equal(chatCalls, 2);
+  assert.equal(f.invoke('project.get', { id: project.id }).summary, '改为另一组明确需求');
+  assert.match(h.get('batch-notice').textContent, /未发送模型请求/);
+  assert.equal(f.invoke('state.get').tasks.length, 2);
+  assert.deepEqual(f.invoke('plan.list', { projectId: project.id }), original);
   const ids = h.calls.filter(c => c.method === 'plan.generate').map(c => c.payload.requestId);
   assert.equal(new Set(ids).size, 3);
 });
@@ -389,15 +395,36 @@ test('recovering a lost project chat response never resends its retained draft',
   await batchAction(h, 'send'); await f.idle(); assert.equal(f.invoke('state.get').tasks.length, 2);
 });
 
-test('new ordinary project discussion changes a plan intent, while plan output messages do not', async t => {
-  const { setup } = require('./helpers/batch.cjs');
-  const f = setup(t), project = confirmedPlanningProject(f);
+test('ordinary discussion changes the request ID but only a changed material triggers a paid update', async t => {
+  const { setup, candidate } = require('./helpers/batch.cjs');
+  let reply;
+  const f = setup(t, { chat: async () => ({ text: JSON.stringify(reply) }) });
+  const projectId = f.project().id;
+  const discuss = async (requestId, prompt) => {
+    f.invoke('project.chat', { projectId, modelBindingId: f.chat.id, requestId, prompt }); await f.idle();
+  };
+  const rows = candidate().items.map(({ itemId: id, name, group, scene: description }) => ({ id, name, group, description, selected: true, sourceAssetIds: [] }));
+  reply = { reply: '清单', materials: rows }; await discuss('inventory', '生成素材清单');
   const h = await harness({ state: f.invoke('state.get'), invoke: (method, payload) => f.invoke(method, payload) });
-  await h.batch.open(project.id); await batchAction(h, 'generate'); await f.idle(); await h.refresh();
-  f.invoke('project.chat', { projectId: project.id, modelBindingId: f.chat.id, requestId: 'new-discussion', prompt: '新需求：加上花纹' }); await f.idle(); await h.refresh();
+  const intents = () => h.calls.filter(c => c.method === 'plan.generate').map(c => c.payload.requestId);
+  const plans = () => f.invoke('state.get').tasks.filter(task => task.purpose === 'plan');
+  reply = candidate(); await h.batch.open(projectId); await batchAction(h, 'generate'); await f.idle(); await h.refresh();
+  const original = f.invoke('plan.list', { projectId })[0];
+  await batchAction(h, 'generate'); assert.equal(intents().length, 1); // Plan output is not a new intent.
+  reply = { reply: '先讨论，不改清单。' }; await discuss('new-discussion', '新需求：加上花纹'); await h.refresh();
   await batchAction(h, 'generate'); await f.idle();
-  const tasks = f.invoke('state.get').tasks.filter(task => task.purpose === 'plan');
-  assert.equal(tasks.length, 2); assert.notEqual(tasks[0].requestId, tasks[1].requestId);
+  assert.equal(new Set(intents()).size, 2); assert.equal(plans().length, 1);
+  assert.match(h.get('batch-notice').textContent, /未发送模型请求/);
+  reply = { reply: '已修改封面', materials: [{ ...rows[0], description: '白色桌面上的花纹' }, rows[1]] };
+  await discuss('edit-row', '生成素材清单'); await h.refresh();
+  assert.equal(f.invoke('project.get', { id: projectId }).materials[0].description, '白色桌面上的花纹');
+  reply = candidate({ expectedCount: 1, items: [{ ...candidate().items[0], finalPrompt: '带花纹的封面' }] });
+  await batchAction(h, 'generate'); await f.idle(); await h.refresh();
+  assert.equal(new Set(intents()).size, 3); assert.equal(plans().length, 2, h.get('batch-notice').textContent);
+  const update = plans().find(task => task.requestId === intents()[2]);
+  assert.deepEqual(update.snapshot.planContext.targetItemIds, ['cover']);
+  const live = f.invoke('plan.list', { projectId }); assert.equal(live.length, 1); assert.equal(live[0].version, 1);
+  assert.match(live[0].items[0].finalPrompt, /带花纹的封面/); assert.deepEqual(live[0].items[1], original.items[1]);
 });
 
 test('real core running task is shown as generating before output settlement', async t => {

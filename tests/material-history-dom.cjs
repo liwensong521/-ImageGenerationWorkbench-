@@ -40,8 +40,14 @@ if (!process.versions.electron) {
     calls.push({ method, payload });
     if (method === 'state.get') return { ok: true, data: state };
     if (method === 'project.materials.selectVersion') { b1.activeMaterialListId = payload.materialListId; b1.materialsRevision++; return { ok: true, data: projection() }; }
-     if (method === 'plan.create') { const v = { ...state.planVersions[0], id: 'local', version: 2, commonRequirements: '', materialListId: b1.activeMaterialListId, materialsRevision: b1.materialsRevision, items: items.map(i => ({ ...i, finalPrompt: '' })) }; state.planVersions.push(v); b1.draftVersionId = v.id; return { ok: true, data: v }; }
-     if (method === 'plan.update') { const v = { ...state.planVersions.find(v => v.id === payload.versionId), ...payload, id: 'saved', version: 3 }; state.planVersions.push(v); b1.draftVersionId = v.id; return { ok: true, data: v }; }
+     if (method === 'plan.create') { const v = { ...state.planVersions.find(row => row.id === b1.draftVersionId), id: 'local', version: 2, commonRequirements: '', materialListId: b1.activeMaterialListId, materialsRevision: b1.materialsRevision, items: items.map(i => ({ ...i, finalPrompt: '' })) }; state.planVersions.push(v); b1.draftVersionId = v.id; return { ok: true, data: v }; }
+     if (method === 'plan.update') {
+       const old = state.planVersions.find(v => v.id === payload.versionId);
+       assert.equal(old.materialListId, b1.activeMaterialListId);
+       const v = { ...old, ...payload, id: 'saved' };
+       old.supersededBy = v.id; state.planVersions.push(v); b1.draftVersionId = v.id;
+       return { ok: true, data: v };
+     }
      if (method === 'project.update') return { ok: true, data: project };
     if (method === 'project.batch.select') { project.activeBatchId = payload.batchId; return { ok: true, data: project }; }
     if (method === 'project.materials.update') { assert.equal(payload.materialBatchId, 'b1'); b1.materials = b1.materials.map(m => ({ ...m, selected: payload.selectedIds.includes(m.id) })); b1.materialsRevision++; return { ok: true, data: { ...project, ...b1, id: 'p', name: project.name } }; }
@@ -59,7 +65,7 @@ if (!process.versions.electron) {
     const click = selector => run(`document.querySelector(${JSON.stringify(selector)}).click()`);
     const checks = [];
     const check = async (expression, label) => { const result = await run(expression); assert.ok(result, label); checks.push(label); console.log('PASS ' + label); };
-    const output = path.resolve('ImagineWorkbench-builds/diagnostics/20261210-integration/ui'); fs.mkdirSync(output, { recursive: true });
+    const output = path.resolve('ImagineWorkbench-builds/diagnostics/material-history-' + Date.now() + '/ui'); fs.mkdirSync(output, { recursive: true });
     const screenshot = async name => { await paint(); fs.writeFileSync(path.join(output, name + '.png'), (await win.webContents.capturePage()).toPNG()); };
     const visible = selector => `(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return r.height > 0 && r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth; })()`;
     try {
@@ -73,12 +79,19 @@ if (!process.versions.electron) {
        await check('document.querySelector("[data-batch-field=materialListId]").value === "list1"', 'history selection updates through scoped IPC');
        await check(visible('.materials-footer'), 'wide selection actions remain reachable');
        await screenshot('task-3-ui-materials-wide');
+       await run('batchUI.input({dataset:{batchField:"materialListId"}, value:"list2"})'); await paint();
+       await check('document.querySelector("[data-batch-action=generate]").textContent === "更新当前指令" && document.querySelector("[data-batch-action=generate-new]").textContent.includes("预览")', 'existing list updates or previews a rewrite');
+       await check(visible('.materials-footer'), 'update and rewrite stay reachable together');
        await click('[data-batch-action="results-tab"][data-tab="document"]'); await paint();
-       await check('document.querySelector("[data-batch-action=save-document]").textContent === "保存为新版本" && document.querySelector("[data-batch-action=save-document]").disabled', 'clean persisted draft disables explicit save');
+       await check('document.querySelector("[data-batch-action=save-document]").textContent === "保存当前指令" && document.querySelector("[data-batch-action=save-document]").disabled', 'clean persisted draft disables explicit save');
        await run('const field = document.querySelector("[data-batch-field=commonRequirements]"); field.value = "本地编辑"; field.dispatchEvent(new Event("input", { bubbles: true }))');
-       await check('document.querySelector("[data-batch-action=save-document]").textContent === "保存为新版本" && !document.querySelector("[data-batch-action=save-document]").disabled', 'editing changes save label and enables action immediately');
+       await check('document.querySelector("[data-batch-action=save-document]").textContent === "保存当前指令" && !document.querySelector("[data-batch-action=save-document]").disabled', 'editing changes save label and enables action immediately');
        await click('[data-batch-action="save-document"]'); await paint();
-       await check('document.querySelector("[data-batch-action=save-document]").textContent === "保存为新版本"', 'saving returns document to persisted state');
+       await check('document.querySelector("[data-batch-action=save-document]").textContent === "保存当前指令"', 'saving returns document to persisted state');
+       await check('document.querySelector("[data-batch-field=versionId]").selectedOptions[0].textContent.startsWith("v1") && !document.querySelector("[data-batch-action=new-document]")', 'saving keeps one visible v1');
+       await click('[data-batch-action="results-tab"][data-tab="materials"]'); await paint();
+       await run('batchUI.input({dataset:{batchField:"materialListId"}, value:"list1"})'); await paint();
+       await click('[data-batch-action="results-tab"][data-tab="document"]'); await paint();
        await click('[data-batch-action="new-document"]'); await paint();
        await check('document.querySelector("[data-batch-item][data-item-field=finalPrompt]").value === ""', 'local new document has empty prompts');
        assert.equal(calls.filter(c => c.method === 'plan.create').length, 1); assert.equal(calls.some(c => c.method === 'plan.generate'), false);
@@ -86,7 +99,7 @@ if (!process.versions.electron) {
        win.setContentSize(900, 680); await paint();
        await click('[data-batch-action="mobile-results"]'); await paint();
        await check('document.documentElement.scrollWidth <= innerWidth', '900px layout has no horizontal overflow');
-       await check(visible('[data-batch-action="new-document"]'), 'narrow document management remains reachable');
+       await check(visible('[data-batch-action="delete-document"]'), 'narrow document management remains reachable');
        await screenshot('task-3-ui-document-narrow');
        await run('batchUI.click({ batchAction: "select-batch", batchId: "b2" })'); await paint();
        await click('[data-batch-action="results-tab"][data-tab="document"]'); await paint();

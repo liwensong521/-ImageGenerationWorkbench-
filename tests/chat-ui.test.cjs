@@ -458,10 +458,10 @@ test('editing a plan retry into discussion or adding attachments preserves chat 
   }
 });
 
-test('real UI full document request and failed plan retry create applied drafts without entering material discussion', async t => {
+test('real UI retries a failed rewrite as a preview and applies it to v1 without another request', async t => {
   const { setup, candidate } = require('./helpers/batch.cjs');
   let failNext = false, chatCount = 0;
-  const f = setup(t, { chat: async () => { chatCount++; if (failNext) { failNext = false; throw Object.assign(Error('HTTP 401 Unauthorized'), { status: 401, uncertain: false }); } return { text: JSON.stringify(chatCount === 1 ? { reply: '图片指令已整理。', plan: candidate() } : candidate()) }; } });
+  const f = setup(t, { chat: async () => { chatCount++; if (failNext) { failNext = false; throw Object.assign(Error('HTTP 401 Unauthorized'), { status: 401, uncertain: false }); } return { text: JSON.stringify(chatCount === 1 ? { reply: '图片指令已整理。', plan: candidate() } : candidate({ commonRequirements: '明亮光线' })) }; } });
   const p = f.project();
   f.store().put('projects', { ...p, materials: candidate().items.map(item => ({ id: item.itemId, name: item.name, description: item.scene, selected: true, sourceAssetIds: [] })), materialsRevision: 1, materialsConfirmedRevision: 1 });
   const h = harness(f.invoke('state.get'), (method, payload) => f.invoke(method, payload), { refresh: async data => Object.assign(data, f.invoke('state.get')) });
@@ -469,14 +469,23 @@ test('real UI full document request and failed plan retry create applied drafts 
   let state = f.invoke('state.get'), first = state.tasks[0];
   assert.equal(first.purpose, 'planning-chat'); assert.equal(first.status, 'succeeded'); assert.equal(state.planVersions.length, 1);
   assert.equal(state.messages.find(m => m.taskId === first.id && m.role === 'assistant').planVersionId, state.projects[0].draftVersionId);
-  failNext = true; const original = f.generate(p.id, { autoApply: true, prompt: '按刚才的选择整理成两项' }); await f.idle();
+  failNext = true; const original = f.generate(p.id, { autoApply: true, freshDocument: true, prompt: '按刚才的选择整理成两项' }); await f.idle();
   Object.assign(h.data, f.invoke('state.get')); h.batch.render(); h.input('chatPrompt', '尚未发送的主草稿');
   await h.action('retry-chat', { taskId: original.id }); assert.match(h.markup(), /可能产生费用/);
   await h.action('retry-send'); await h.action('retry-send'); await f.idle();
   state = f.invoke('state.get'); const retried = state.tasks.find(row => row.id !== first.id && row.id !== original.id);
   assert.equal(h.calls.at(-1).method, 'plan.generate'); assert.equal(retried.purpose, 'plan'); assert.equal(retried.status, 'succeeded'); assert.equal(retried.autoApply, true);
-  assert.equal(state.tasks.length, 3); assert.equal(state.tasks.find(row => row.id === original.id).status, 'failed'); assert.equal(state.planVersions.length, 2);
+  assert.equal(state.tasks.length, 3); assert.equal(state.tasks.find(row => row.id === original.id).status, 'failed'); assert.equal(state.planVersions.length, 1);
   assert.notEqual(retried.requestId, original.requestId); assert.equal(h.batch.current().chatPrompt, '尚未发送的主草稿');
+  assert.equal(h.calls.at(-1).payload.freshDocument, true);
+  Object.assign(h.data, state); h.batch.reconcile(); h.batch.render();
+  assert.match(h.markup(), /整份重写预览/); assert.match(h.markup(), /明亮光线/);
+  await h.action('apply-rewrite', { taskId: retried.id }); await f.idle();
+  state = f.invoke('state.get');
+  assert.equal(h.calls.at(-1).method, 'plan.apply');
+  assert.equal(state.tasks.length, 3); assert.equal(chatCount, 3); assert.equal(f.calls.length, 0);
+  const live = state.planVersions.filter(v => !v.supersededBy && !v.deletedAt);
+  assert.equal(live.length, 1); assert.equal(live[0].version, 1); assert.equal(live[0].commonRequirements, '明亮光线');
   assert.equal(state.messages.find(m => m.taskId === retried.id && m.role === 'assistant').planVersionId, state.projects[0].draftVersionId);
 });
 

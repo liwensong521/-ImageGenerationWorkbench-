@@ -23,20 +23,23 @@ function createBatchRefinement({ data, project, current, versions, scope, result
   };
   const eligible = r => Boolean(r?.currentOutput && !r.missing && r.instruction);
   const blocked = () => current().busy || locked() || taskBusy() || project().archived || maintenance();
+  const generationCommand = value => /^(?:请\s*)?(?:就)?按(?:这个|这版|这份)(?:指令)?生成[。！!]?$/u.test(value?.trim() || '');
   function canSend() {
+    if (generationCommand(draft()?.prompt)) return !blocked();
     const r = draft(), model = data.models.find(m => m.id === r?.modelId && m.enabled && m.kind === 'chat' && data.providers.some(p => p.id === m.providerId && p.enabled));
     return Boolean(r?.prompt.trim() && eligible(row()) && model?.vision && !blocked());
   }
   function generated(taskId) {
     if (current().requests.get('refine-start:' + taskId)?.accepted) return true;
-    // Recover accepted generation from durable plan/run links after a lost IPC
-    // receipt or renderer restart. A new session request ID must not rebill it.
-    const appliedVersions = new Set(versions().filter(v => v.sourceTaskId === taskId).map(v => v.id)), p = project();
+    const task = data.tasks.find(row => row.id === taskId), versionId = task?.snapshot?.refinement?.versionId, p = project();
+    if (data.batchRuns.some(run => run.projectId === p.id && run.materialBatchId === p.materialBatchId && run.refinementTaskId === taskId && run.planVersionId === versionId && run.items.some(item => item.itemId === current().refineItemId))) return true;
+    // Older accepted runs point to the applied suggestion version instead of the task.
+    const appliedVersions = new Set(versions().filter(version => version.sourceTaskId === taskId).map(version => version.id));
     return data.batchRuns.some(run => run.projectId === p.id && run.materialBatchId === p.materialBatchId && appliedVersions.has(run.planVersionId) && run.items.some(item => item.itemId === current().refineItemId));
   }
   function canGenerate() {
     const s = suggestion(), r = draft();
-    return Boolean(s && !blocked() && !r?.prompt.trim() && !generated(s.task.id) && eligible(row()));
+    return Boolean(s && !blocked() && (!r?.prompt.trim() || generationCommand(r.prompt)) && !generated(s.task.id) && eligible(row()) && reviewMatches(current()));
   }
   function recoverDraft() {
     const d = current(), r = draft();
@@ -44,26 +47,69 @@ function createBatchRefinement({ data, project, current, versions, scope, result
     const request = d.requests.get('refine:' + draftKey());
     if (request?.accepted && request.requestId === r.submitted.requestId && r.prompt === r.submitted.prompt) r.prompt = '';
   }
+  function reviewTarget() {
+    const d = current(), p = project(), r = row(), s = suggestion();
+    if (!s || !eligible(r) || generated(s.task.id)) return null;
+    const v = versions().find(v => v.id === s.candidate.versionId && !v.deletedAt);
+    if (!v) return null;
+    const payload = { ...preparePayload(), projectId: p.id, ...scope(p), versionId: v.id, refinementTaskId: s.task.id, itemIds: [r.itemId], forceItemIds: [r.itemId] };
+    return { payload, signature: JSON.stringify([payload, d.resultViewEpoch, r.currentOutputId, s.candidate.finalPrompt, v.contentChecksum, v.updatedAt]), taskId: s.task.id, prompt: s.candidate.finalPrompt };
+  }
+  function reviewMatches(d) {
+    const x = d?.refineReview;
+    return Boolean(x?.result?.requestCount === 1 && x.visible && x.signature === reviewTarget()?.signature);
+  }
+  function ensureReview(d) {
+    const target = reviewTarget();
+    if (!target) { d.refineReview = null; return null; }
+    if (d.refineReview?.signature === target.signature) return d.refineReview;
+    const review = d.refineReview = { ...target, pending: true };
+    const config = review.payload;
+    if (!config.modelBindingId || !config.outputAuthorizationId || !config.outputDirectory) {
+      review.pending = false; review.error = '先选择图片模型并授权输出目录。'; return review;
+    }
+    void Promise.resolve().then(() => api('batch.review', config)).then(result => {
+      if (current() !== d || d.refineReview !== review || reviewTarget()?.signature !== review.signature) return;
+      const selected = result?.items?.filter(item => item.selected);
+      if (!result?.previewKey || result.requestCount !== 1 || selected?.length !== 1 || selected[0].itemId !== config.itemIds[0] || selected[0].finalPrompt !== review.prompt) throw Error('修改建议与当前图片不匹配，请重新审阅。');
+      review.result = result;
+    }).catch(error => { if (d.refineReview === review) review.error = error.message || '生成预览暂不可用。'; }).finally(() => {
+      review.pending = false;
+      if (current() === d && d.refineReview === review) render();
+    });
+    return review;
+  }
+  function renderReview(d) {
+    const x = ensureReview(d);
+    if (!x) return '';
+    if (x.error) return '<p class="field-help">' + e(x.error) + '</p>';
+    if (!x.result) return '<p class="field-help">正在核对单图生成范围，尚未生图。</p>';
+    x.visible = true;
+    return '<p class="field-help">仅此图，新增 1 次图片请求 · ' + e(x.result.modelLabel) + ' · ' + e(x.result.outputDirectory) + '。按供应商实际计费。提交时更新当前文档的这条指令，不新建版本。满意后回复“就按这个生成”或点击生成按钮。</p>';
+  }
   function renderPanel() {
     const r = row(), d = current(), edit = draft();
     if (!r || !edit) return '<p class="empty-state">请先选择一张素材图片。</p>';
     recoverDraft();
     const ownTasks = tasks(), ids = new Set(ownTasks.map(t => t.id));
     const messages = data.messages.filter(m => ids.has(m.taskId) && m.refinementItemId === r.itemId);
-    const s = suggestion(), last = latest(), model = data.models.find(m => m.id === edit.modelId);
+    const s = suggestion(), last = latest(), preview = renderReview(d), model = data.models.find(m => m.id === edit.modelId);
     const thread = messages.map(message => {
       const task = ownTasks.find(t => t.id === message.taskId), assistant = message.role === 'assistant';
       const failure = assistant && ['failed','uncertain','cancelled'].includes(task?.status) ? `<p class="chat-failure">${e(task.error || '本轮未完成，请先核对请求记录与费用，再重新发送。')}</p>` : '';
       return `<article class="refinement-message ${assistant ? 'assistant' : 'user'}"><b>${assistant ? 'AI' : '你'}</b><p>${e(message.content)}</p>${failure}</article>`;
     }).join('');
     const active = ownTasks.find(t => ['queued','running'].includes(t.status));
-    return `<header class="batch-panel-heading"><h3>和 AI 讨论修改</h3>${button('run-settings', '返回设置')}</header><div class="refinement-body"><div class="refinement-source">${image(r.currentOutput, r.name)}<div><strong>${e(r.name)}</strong><small>仅修改这一张 · 原图保留</small></div></div><details class="refinement-original"><summary>原图实际生成指令</summary><pre>${e(r.currentOutput?.snapshot?.prompt || r.instruction?.finalPrompt || '')}</pre></details><div class="refinement-thread" aria-live="polite">${thread || '<p class="field-help">说说哪里不满意，例如“减少装饰、边框再细一点”。AI 会结合原图和原指令，与你讨论完整的新指令。</p>'}${active ? `<p role="status">AI 正在整理修改要求… ${button('refine-cancel', '取消等待', d.busy, 'data-task-id="' + e(active.id) + '"')}</p>` : ''}</div>${s ? `<section class="refinement-suggestion"><h4>最新建议指令</h4><pre>${e(s.candidate.finalPrompt)}</pre><p class="field-help">可以继续聊，满意后再生成。${generated(s.task.id) ? '本版已提交，请在图片中比较新旧结果。' : ''}</p></section>` : last && !active ? '<p class="field-help">本轮尚无可用的新指令，请继续说明修改要求。</p>' : ''}</div><div class="refinement-composer"><label class="sr-only" for="material-refine-prompt">描述这张图的修改要求</label><textarea id="material-refine-prompt" rows="3" maxlength="32000" data-batch-refine-field="prompt" placeholder="例如：装饰少一点，边框再细一点">${e(edit.prompt)}</textarea><div class="refinement-controls"><label><span class="sr-only">修改对话模型</span><select data-batch-refine-field="modelId" aria-label="修改对话模型">${modelOptions('chat', edit.modelId)}</select></label>${button('refine-send', '发送', !canSend(), '', true)}</div>${!model?.vision ? '<p class="chat-failure">请选择支持图片理解的聊天模型，才能结合原图讨论。</p>' : '<p class="field-help">对话按模型实际计费；讨论不会自动生成图片。</p>'}</div><footer class="batch-panel-footer refinement-footer"><p class="field-help">${e(d.directory || '生成前请选择输出目录')}</p>${button('pick-directory', '选择输出目录', d.busy || locked())}${r.candidates.length ? button('compare', '比较新旧结果', false, 'data-item-id="' + e(r.itemId) + '"') : ''}${button('refine-generate', '按这版指令生成', !canGenerate(), '', true)}</footer>`;
+    return `<header class="batch-panel-heading"><h3>和 AI 讨论修改</h3>${button('run-settings', '返回设置')}</header><div class="refinement-body"><div class="refinement-source">${image(r.currentOutput, r.name)}<div><strong>${e(r.name)}</strong><small>当前素材 · 原图保留</small></div></div><details class="refinement-original"><summary>原图实际生成指令</summary><pre>${e(r.currentOutput?.snapshot?.prompt || r.instruction?.finalPrompt || '')}</pre></details><div class="refinement-thread" aria-live="polite">${thread || '<p class="field-help">说说哪里不满意，例如“减少装饰、边框再细一点”。AI 会结合原图和原指令，与你讨论完整的新指令。</p>'}${active ? `<p role="status">AI 正在整理修改要求… ${button('refine-cancel', '取消等待', d.busy, 'data-task-id="' + e(active.id) + '"')}</p>` : ''}</div>${s ? `<section class="refinement-suggestion"><h4>最新建议指令</h4><pre>${e(s.candidate.finalPrompt)}</pre><p class="field-help">可以继续聊，满意后再生成。${generated(s.task.id) ? '本版已提交，请在图片中比较新旧结果。' : ''}</p>${preview}</section>` : last && !active && !last.snapshot?.refinement?.split ? '<p class="field-help">本轮尚无可用的新指令，请继续说明修改要求。</p>' : ''}</div><div class="refinement-composer"><label class="sr-only" for="material-refine-prompt">描述这张图的修改要求</label><textarea id="material-refine-prompt" rows="3" maxlength="32000" data-batch-refine-field="prompt" placeholder="例如：装饰少一点，边框再细一点">${e(edit.prompt)}</textarea><div class="refinement-controls"><label><span class="sr-only">修改对话模型</span><select data-batch-refine-field="modelId" aria-label="修改对话模型">${modelOptions('chat', edit.modelId)}</select></label>${button('refine-send', '发送', !canSend(), '', true)}</div>${!model?.vision ? '<p class="chat-failure">请选择支持图片理解的聊天模型，才能结合原图讨论。</p>' : '<p class="field-help">明确说“直接拆成 3 个素材条目”会直接更新已确认的清单和指令，不另建版本。对话按模型计费，不自动出图。</p>'}</div><footer class="batch-panel-footer refinement-footer"><p class="field-help">${e(d.directory || '生成前请选择输出目录')}</p>${button('pick-directory', '选择输出目录', d.busy || locked())}${r.candidates.length ? button('compare', '比较新旧结果', false, 'data-item-id="' + e(r.itemId) + '"') : ''}${button('refine-generate', '按这版指令生成', !canGenerate(), '', true)}</footer>`;
   }
   function input(target) {
     const key = target.dataset?.batchRefineField;
     if (!key) return false;
     const r = draft(); if (!r) return true;
-    if (key === 'prompt') r.prompt = target.value;
+    if (key === 'prompt') {
+      r.prompt = target.value;
+      r.visibleReviewAtInput = generationCommand(r.prompt) && reviewMatches(current()) ? current().refineReview.result.previewKey : null;
+    }
     if (key === 'modelId') { r.modelId = target.value; render(); }
     for (const el of $('batch-content').querySelectorAll('[data-batch-action="refine-send"]')) el.disabled = !canSend();
     for (const el of $('batch-content').querySelectorAll('[data-batch-action="refine-generate"]')) el.disabled = !canGenerate();
@@ -72,7 +118,12 @@ function createBatchRefinement({ data, project, current, versions, scope, result
   async function send() {
     if (!canSend()) return;
     const d = current(), p = project(), r = row(), edit = draft(), prompt = edit.prompt;
-    const payload = { projectId: p.id, ...scope(p), itemId: r.itemId, outputId: r.currentOutputId, versionId: p.functionBatches?.length ? preparePayload().versionId : p.draftVersionId || p.confirmedVersionId, modelBindingId: edit.modelId, prompt };
+    if (generationCommand(prompt)) {
+      if (!reviewMatches(d) || edit.visibleReviewAtInput !== d.refineReview.result.previewKey) { ensureReview(d); notice('先核对当前图片的生成预览，再重新输入“就按这个生成”；尚未发送图片请求。', d); return; }
+      if (await generate(true) && edit.prompt === prompt) { edit.prompt = ''; render(); }
+      return;
+    }
+    const payload = { projectId: p.id, ...scope(p), itemId: r.itemId, outputId: r.currentOutputId, versionId: modern() ? preparePayload().versionId : p.draftVersionId || p.confirmedVersionId, modelBindingId: edit.modelId, prompt };
     const key = 'refine:' + draftKey();
     d.busy = true; render();
     try {
@@ -82,34 +133,28 @@ function createBatchRefinement({ data, project, current, versions, scope, result
       if (accepted && edit.prompt === prompt) edit.prompt = '';
     } finally { d.busy = false; render(); }
   }
-  async function generate() {
-    if (!canGenerate()) return;
-    const d = current(), p = project(), r = row(), s = suggestion(), config = preparePayload();
-    let viewVersionId = d.resultVersionId, viewEpoch = d.resultViewEpoch;
-    const sameView = () => current() === d && d.resultVersionId === viewVersionId && d.resultViewEpoch === viewEpoch;
-    if (!config.outputAuthorizationId || !config.outputDirectory || !config.modelBindingId) { notice('请先选择图片模型，并通过系统选择器选择输出目录。', d); return; }
-    if (r.history.some(o => o.generationStatus === 'uncertain' && !o.resolution || o.saveStatus === 'failed')) { notice('请先在执行历史中核对未确定请求或补存失败图片。', d); return; }
+  async function generate(fromChat = false) {
+    if (!canGenerate()) return false;
+    const d = current(), x = d.refineReview, r = row();
+    if (r.history.some(o => o.generationStatus === 'uncertain' && !o.resolution || o.saveStatus === 'failed')) {
+      notice('请先在执行历史中核对未确定请求或补存失败图片。', d); return false;
+    }
     d.busy = true; render();
     try {
-      if (!await confirmAction('按 AI 建议生成这一张', `仅重新生成“${r.name}”，使用图片模型 ${config.modelBindingId}，目录 ${config.outputDirectory}。将新增 1 个图片请求并按供应商实际计费。原图和旧指令保留，新图由你比较采用。`, '明确生成')) return;
-      if (!sameView() || d.refineItemId !== r.itemId || latest()?.id !== s.task.id || row()?.currentOutputId !== r.currentOutputId) return;
-      const version = await api('project.material.refinement.apply', { projectId: p.id, ...scope(p), taskId: s.task.id });
-      remember('planVersions', version); patchProject(p, { draftVersionId: version.id });
-      if (!sameView()) return;
-      const confirmed = await api('plan.confirm', { projectId: p.id, ...scope(p), versionId: version.id, modelBindingId: config.modelBindingId });
-      remember('planVersions', confirmed); patchProject(p, { confirmedVersionId: confirmed.id, generationVersionId: confirmed.id });
-      if (!sameView()) return;
-      d.runVersionId = confirmed.id; d.followResultVersion?.(confirmed.id);
-      d.refineItemId = r.itemId; d.runPanel = 'refine'; d.runPanelOpen = true;
-      viewVersionId = d.resultVersionId; viewEpoch = d.resultViewEpoch;
-      const payload = { ...config, versionId: confirmed.id, itemIds: [r.itemId], forceItemIds: [r.itemId] };
-      const prepared = await api('batch.prepare', payload);
-      if (!sameView()) return;
-      d.prepared = prepared;
-      const accepted = await submit('batch.start', payload, 'refine-start:' + s.task.id, 'batchRuns');
-      if (accepted) { d.runGrants.set(accepted.id, { directory: config.outputDirectory, authorizationId: config.outputAuthorizationId }); await sync('已提交这一张的修改指令，原图保留；完成后可比较新旧结果。', d); }
-    } catch (error) { notice(error.message || '生成未完成，请核对请求记录。', d); }
-    finally { d.busy = false; render(); }
+      if (!fromChat && !await confirmAction('按这版指令生成这一张', '仅重新生成“' + r.name + '”；图片模型 ' + x.result.modelLabel + '，目录 ' + x.result.outputDirectory + '。更新当前文档中的这条指令，不新建版本。新增 1 次图片请求，按供应商实际计费。', '明确生成')) return false;
+      if (current() !== d || d.refineReview !== x || !reviewMatches(d)) return false;
+      const accepted = await submit('batch.start', { ...x.payload, previewKey: x.result.previewKey }, 'refine-start:' + x.taskId, 'batchRuns');
+      if (accepted) {
+        d.runGrants.set(accepted.id, { directory: x.payload.outputDirectory, authorizationId: x.payload.outputAuthorizationId });
+        await sync('已更新当前指令并提交这一张。原图和历史请求已保留，完成后可比较新旧结果。', d);
+        return true;
+      }
+      if (d.refineReview === x) d.refineReview = null;
+    } catch (error) {
+      if (d.refineReview === x) d.refineReview = null;
+      notice(error.message || '生成未完成，请核对请求记录。', d);
+    } finally { d.busy = false; render(); }
+    return false;
   }
   const handles = name => ['refine-open','refine-selected','refine-send','refine-generate','refine-cancel'].includes(name);
   async function action(ds) {

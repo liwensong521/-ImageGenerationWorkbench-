@@ -164,7 +164,8 @@ async function start() {
     if (closing || event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame || event.senderFrame.url !== rendererUrl) return { ok: false, error: '请求来源无效。' };
     try { return { ok: true, data: await service.invoke(method, payload) }; }
     catch (error) { return { ok: false, error: error.safe === true ? error.message : '操作未完成，请重试或检查本地数据目录。',
-      ...(error.safe === true && error.code === 'PROJECT_CONTEXT_LIMIT' ? { code: error.code } : {}) }; }
+      ...(error.safe === true && (error.code === 'PROJECT_CONTEXT_LIMIT' ||
+        method === 'project.material.chat' && error.code === 'MATERIAL_SPLIT_CONFLICT') ? { code: error.code } : {}) }; }
   });
   window = new BrowserWindow({ width: 1360, height: 900, minWidth: 900, minHeight: 680, show: !smoke, backgroundColor: '#f7f9fd', autoHideMenuBar: true, title: '绘境 · 个人 AI 创作工作台', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, offscreen: smoke, backgroundThrottling: !smoke } });
   window.on('close', event => { if (service?.isMaintaining()) event.preventDefault(); });

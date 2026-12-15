@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { setup, candidate, PNG } = require('./helpers/batch.cjs');
+const { createBackup, restoreBackup } = require('../core/backup.cjs');
 
 function renderer(f) {
   const data = f.invoke('state.get'), calls = [], nodes = new Map();
@@ -56,9 +57,11 @@ test('real material assistant persists screenshot direct plan, mixed edits, expl
   response = { reply: '已移除封面并修改晶石，重绘指令已整理。', materials: [{ id: 'detail', name: '晶石', group: '介绍', description: '紫色晶石', sourceAssetIds: [assetId] }], plan: revisedPlan };
   h.input('chatPrompt', '封面不要，细节改为紫色晶石，整理成重绘指令'); await h.action('send'); await f.idle(); await h.refresh();
   state = f.invoke('state.get'); current = state.projects.find(row => row.id === p.id);
-  const v2 = state.planVersions.find(v => v.id === current.draftVersionId);
+  const edited = state.planVersions.find(v => v.id === current.draftVersionId);
   assert.equal(chatCalls.length, 2); assert.equal(state.planVersions.length, 2); assert.equal(current.materials.length, 1);
-  assert.match(v2.items[0].finalPrompt, /紫色晶石/); assert.equal(v2.materialsRevision, current.materialsRevision);
+  assert.deepEqual(f.invoke('plan.list', { projectId: p.id }).map(v => v.version), [1]);
+  assert.match(edited.items.find(i => i.itemId === 'detail').finalPrompt, /紫色晶石/);
+  assert.equal(edited.materialsRevision, current.materialsRevision);
   await h.action('results-tab', { tab: 'materials' });
   assert.equal((h.markup().match(/class="material-row"/g) || []).length, 1);
   assert.match(h.markup(), /class="chat-results"/);
@@ -67,21 +70,23 @@ test('real material assistant persists screenshot direct plan, mixed edits, expl
   const beforeHandoff = h.calls.length;
   await h.action('confirm');
   assert.deepEqual(h.calls.slice(beforeHandoff).map(c => c.method), ['plan.confirm']);
-  assert.equal(h.batch.state.tab, 'run'); assert.equal(h.batch.current().runVersionId, v2.id);
+  assert.equal(h.batch.state.tab, 'run'); assert.equal(h.batch.current().runVersionId, edited.id);
   assert.equal(imageCalls, 0); assert.equal(f.invoke('state.get').batchRuns.length, 0);
 
   await h.action('pick-directory'); await h.action('prepare');
   const prepared = h.batch.current().prepared; assert.ok(prepared);
   const authorization = { outputDirectory: h.batch.current().directory, outputAuthorizationId: h.batch.current().authorizationId };
-  const later = f.invoke('plan.update', { projectId: p.id, versionId: v2.id, commonRequirements: '后来改成红色' });
-  await h.refresh();
-  assert.equal(h.batch.current().runVersionId, v2.id); assert.equal(h.batch.current().prepared, prepared);
-  assert.notEqual(later.id, v2.id); assert.equal(imageCalls, 0);
-  // Starting is a distinct explicit action and freezes the handed-off version, not the later draft.
-  const run = await f.invoke('batch.start', { projectId: p.id, versionId: v2.id, modelBindingId: f.image.id, batchSize: 4, mode: 'batch', ...authorization, requestId: 'flow-explicit-start' });
+  assert.equal(imageCalls, 0);
+  // Starting freezes the authorized instruction, even after later same-number edits.
+  const payload = { projectId: p.id, versionId: edited.id, modelBindingId: f.image.id, batchSize: 4, mode: 'batch', itemIds: ['detail'], ...authorization };
+  const run = await f.invoke('batch.start', { ...payload, requestId: 'flow-explicit-start' });
   await f.idle();
+  const later = f.invoke('plan.update', { projectId: p.id, versionId: edited.id, commonRequirements: '后来改成红色' });
+  await h.refresh();
+  assert.equal(later.version, edited.version); assert.notEqual(later.id, edited.id);
+  await assert.rejects(async () => f.invoke('batch.start', { ...payload, requestId: 'flow-stale-start' }), /更新|文档|交接/);
   const settled = f.invoke('state.get').batchRuns.find(r => r.id === run.id);
-  assert.equal(settled.planVersionId, v2.id); assert.equal(imageCalls, 1);
+  assert.equal(settled.planVersionId, edited.id); assert.equal(imageCalls, 1);
   const imageTask = f.invoke('state.get').tasks.find(task => task.purpose === 'batch');
   assert.match(imageTask.snapshot.prompt, /紫色晶石/); assert.doesNotMatch(imageTask.snapshot.prompt, /后来改成红色/);
 });
@@ -116,4 +121,36 @@ test('new screenshot follows V2 and answering its questions refreshes the same d
   assert.deepEqual(updated.questions, []); assert.match(h.markup(), /透明背景，金色描边/);
   assert.doesNotMatch(h.markup(), /蓝色游戏风格/);
   assert.deepEqual(f.invoke('plan.get', { projectId: p.id, versionId: first.id }), first);
+});
+
+test('supplement keeps the active list number and legacy numbered history survives backup', async t => {
+  let response;
+  const f = setup(t, { chat: async () => ({ text: JSON.stringify(response) }) });
+  const p = f.project(), h = renderer(f);
+  await h.batch.open(p.id);
+  const materials = () => candidate().items.map(item => ({ id: item.itemId, name: item.name, group: item.group, description: item.scene, sourceAssetIds: [] }));
+  response = { reply: '第一份清单', materials: materials() };
+  h.input('chatPrompt', '整理第一份素材清单'); await h.action('send'); await f.idle(); await h.refresh();
+  response = { reply: '第二份清单', materials: materials() };
+  h.input('chatPrompt', '整理第二份素材清单'); await h.action('send'); await f.idle(); await h.refresh();
+
+  const state = f.invoke('state.get'), savedProject = state.projects.find(row => row.id === p.id), batch = savedProject.materialBatches.find(row => row.id === savedProject.activeBatchId);
+  assert.equal(batch.materialLists.length, 1, 'ordinary discussion did not create a second list');
+  const firstListId = batch.activeMaterialListId;
+  const withGap = { ...batch, materialLists: [...batch.materialLists,
+    { ...structuredClone(batch.materialLists[0]), id: 'historical-list-three', number: 3 }] };
+  f.store().put('projects', { ...savedProject, materialBatches: savedProject.materialBatches.map(row => row.id === batch.id ? withGap : row), materialLists: withGap.materialLists });
+  await h.refresh();
+
+  response = { reply: '第三份清单', materials: materials() };
+  h.input('chatPrompt', '整理第三份素材清单'); await h.action('send'); await f.idle(); await h.refresh();
+  const after = f.invoke('state.get').projects.find(row => row.id === p.id), resultBatch = after.materialBatches.find(row => row.id === after.activeBatchId);
+  assert.equal(resultBatch.activeMaterialListId, firstListId);
+  assert.deepEqual(resultBatch.materialLists.map(list => list.number), [1, 3]);
+
+  const destination = path.join(f.outputDirectory, 'material-list-sequence');
+  await createBackup({ store: f.store(), destination });
+  await restoreBackup({ store: f.store(), source: destination }); f.reopen();
+  const restored = f.store().get('projects', p.id), restoredBatch = restored.materialBatches.find(row => row.id === restored.activeBatchId);
+  assert.deepEqual(restoredBatch.materialLists.map(list => list.number), [1, 3]);
 });

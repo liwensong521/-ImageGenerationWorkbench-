@@ -157,7 +157,14 @@ test('historical refinement uses the viewed version image and isolates same-imag
   assert.ok(!JSON.stringify(requests.at(-1).messages).includes('VERSION_ONE_ONLY'));
   const changed = x.invoke('project.material.refinement.apply', { projectId: input.projectId, materialBatchId, taskId: task.id });
   assert.equal(changed.items[0].finalPrompt, '完整修改指令');
+  assert.equal(changed.version, 1); assert.equal(changed.supersedes, input.versionId);
+  assert.deepEqual(x.invoke('plan.list', { projectId: input.projectId, materialBatchId }).map(v => [v.version, v.id]),
+    [[1, changed.id], [2, second.id], [3, third.id]]);
   assert.equal(getProject(x, input.projectId).generationVersionId, third.id);
-  assert.equal(results(x, input).items[0].currentOutputId, old.id);
+  // v1 remains visible through its successor. Its prior ID is immutable run evidence only.
+  assert.equal(results(x, input, changed.id).items[0].currentOutputId, old.id);
+  assert.equal(results(x, input, second.id).items[0].currentOutputId, old.id);
+  assert.equal(x.store().get('batchRuns', old.runId).planVersionId, input.versionId);
+  assert.throws(() => send(input.versionId, 'SUPERSEDED_V1'), /已更新/);
 });
 

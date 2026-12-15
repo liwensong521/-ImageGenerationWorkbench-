@@ -68,7 +68,7 @@ test('list deletion is confirmed, keeps chat and pinned history, and chooses the
   assert.equal(x.invoke('batch.results', { projectId: p.id }).items[0].currentOutputId, output);
   const last = x.invoke('project.batch.delete', { projectId: p.id, batchId: second.activeBatchId, confirm: true });
   assert.equal(last.materialBatches.filter(b => !b.deleted).length, 1);
-  assert.equal(last.materialBatches.find(b => b.id === last.activeBatchId).number, 3);
+  assert.equal(last.materialBatches.find(b => b.id === last.activeBatchId).number, 1);
 });
 
 test('function deletion preserves other conversations and last deletion creates a fresh V1', t => {
@@ -80,6 +80,28 @@ test('function deletion preserves other conversations and last deletion creates 
   assert.equal(fresh.functionBatches.filter(b => !b.deleted).length, 1);
   assert.equal(fresh.materialBatches.find(b => b.id === fresh.activeBatchId).number, 1);
   assert.deepEqual(fresh.materials, []);
+});
+
+test('deleted function and material batches reuse the first available number', async t => {
+  const x = setup(t), p = x.project(), firstFunctionId = p.activeFunctionBatchId;
+  const secondFunction = createFunction(x, p), secondFunctionId = secondFunction.activeFunctionBatchId;
+  assert.equal(secondFunction.functionBatches.find(row => row.id === secondFunctionId).number, 2);
+  const afterDeleteFunction = x.invoke('project.functionBatch.delete', { projectId: p.id, functionBatchId: secondFunctionId, confirm: true });
+  const replacementFunction = createFunction(x, afterDeleteFunction);
+  assert.equal(replacementFunction.functionBatches.find(row => row.id === replacementFunction.activeFunctionBatchId).number, 2);
+
+  const secondList = x.invoke('project.batch.create', { projectId: p.id, materialBatchId: p.activeBatchId, requestId: 'second-material-list' });
+  assert.equal(secondList.materialBatches.find(row => row.id === secondList.activeBatchId).number, 2);
+  x.invoke('project.batch.delete', { projectId: p.id, batchId: secondList.activeBatchId, confirm: true });
+  const replacementList = x.invoke('project.batch.create', { projectId: p.id, materialBatchId: p.activeBatchId, requestId: 'replacement-material-list' });
+  assert.equal(replacementList.materialBatches.find(row => row.id === replacementList.activeBatchId).number, 2);
+  const destination = path.join(x.outputDirectory, 'reused-batch-numbers');
+  await createBackup({ store: x.store(), destination });
+  await restoreBackup({ store: x.store(), source: destination }); x.reopen();
+  const restored = get(x, p.id);
+  assert.equal(restored.functionBatches.find(row => !row.deleted && row.number === 2).number, 2);
+  assert.equal(restored.materialBatches.find(row => row.functionBatchId === firstFunctionId && !row.deleted && row.number === 2).number, 2);
+  assert.equal(x.invoke('project.functionBatch.select', { projectId: p.id, functionBatchId: firstFunctionId }).activeFunctionBatchId, firstFunctionId);
 });
 
 test('list creation captures its source function even after selection changes and rejects foreign request reuse', t => {

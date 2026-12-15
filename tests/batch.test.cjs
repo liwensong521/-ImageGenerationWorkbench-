@@ -287,6 +287,20 @@ test('Markdown export uses the selected version and controlled native bridge', a
   assert.match(received.markdown, /花瓶瓶口特写/);
 });
 
+test('Markdown export overlays only the matching instruction override without changing the document version', t => {
+  const x = setup(t), p = x.project(), version = x.apply(p.id);
+  x.invoke('plan.confirm', { projectId: p.id, versionId: version.id, modelBindingId: x.image.id });
+  const project = x.store().get('projects', p.id), batch = project.materialBatches.find(row => row.id === version.materialBatchId);
+  const prompt = '导出使用的持久化提示词';
+  batch.instructionOverrides = [{ versionId: version.id, itemId: version.items[0].itemId, finalPrompt: prompt, sourceTaskId: 'refinement', updatedAt: new Date().toISOString() }];
+  x.store().put('projects', project);
+  const exported = x.invoke('plan.exportMarkdown', { projectId: p.id, materialBatchId: batch.id, versionId: version.id });
+  assert.match(exported.markdown, new RegExp(prompt));
+  assert.match(exported.markdown, /花瓶瓶口特写/);
+  assert.equal(x.store().get('planVersions', version.id).contentChecksum, version.contentChecksum);
+  assert.equal(x.store().get('planVersions', version.id).items[0].finalPrompt, version.items[0].finalPrompt);
+});
+
 function gate() {
   let entered, release;
   const started = new Promise(resolve => { entered = resolve; });
@@ -295,6 +309,22 @@ function gate() {
   } };
 }
 const runState = (x, run) => x.invoke('batch.get', { runId: run.id });
+
+test('Markdown export resolves overrides from the selected version batch', t => {
+  const x = setup(t), p = x.project(), v1 = x.apply(p.id);
+  const batch2 = x.invoke('project.batch.create', { projectId: p.id, materialBatchId: v1.materialBatchId, requestId: 'export-second-batch' }).activeBatchId;
+  const v2 = x.apply(p.id);
+  const project = x.store().get('projects', p.id);
+  project.materialBatches.find(batch => batch.id === v1.materialBatchId).instructionOverrides = [{ versionId: v1.id, itemId: v1.items[0].itemId, finalPrompt: 'V1 批次导出覆盖', sourceTaskId: 'refine-v1', updatedAt: '2026-12-11T00:00:00.000Z' }];
+  project.materialBatches.find(batch => batch.id === batch2).instructionOverrides = [{ versionId: v2.id, itemId: v2.items[0].itemId, finalPrompt: 'V2 批次导出覆盖', sourceTaskId: 'refine-v2', updatedAt: '2026-12-11T00:00:00.000Z' }];
+  x.store().put('projects', project);
+
+  const exported = x.invoke('plan.exportMarkdown', { projectId: p.id, materialBatchId: batch2, versionId: v1.id });
+  assert.match(exported.markdown, /V1 批次导出覆盖/);
+  assert.doesNotMatch(exported.markdown, /V2 批次导出覆盖/);
+  assert.match(exported.markdown, /花瓶瓶口特写/);
+  assert.equal(x.store().get('planVersions', v1.id).contentChecksum, v1.contentChecksum);
+});
 
 test('batch 12 by 4 persists one intent at a time; repeated start/resume never duplicates and whenIdle includes all tails', async t => {
   let active = 0, maximum = 0, calls = 0;

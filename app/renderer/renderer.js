@@ -12,7 +12,7 @@ let refreshing = null;
 
 const api = async (method, payload = {}) => {
   const result = await window.workbench.invoke(method, payload, { envelope: true });
-  if (!result.ok) throw Object.assign(new Error(result.error), ['PROJECT_CONTEXT_LIMIT', 'CREDENTIAL_TARGET_CONFIRMATION_REQUIRED'].includes(result.code) ? { code: result.code } : {});
+  if (!result.ok) throw Object.assign(new Error(result.error), ['PROJECT_CONTEXT_LIMIT', 'CREDENTIAL_TARGET_CONFIRMATION_REQUIRED', 'MATERIAL_SPLIT_CONFLICT'].includes(result.code) ? { code: result.code } : {});
   return result.data;
 };
 const byId = (collection, id) => data[collection].find((item) => item.id === id);

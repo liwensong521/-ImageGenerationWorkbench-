@@ -96,28 +96,29 @@ test('a late continuation cannot overwrite a newer draft or bypass protection th
   const task = f.x.generate(f.p.id, { autoApply: true, prompt: '确认背景透明，重新生成' });
   const newer = f.x.invoke('plan.update', { projectId: f.p.id, versionId: f.first.id, itemId: 'cover', changes: { finalPrompt: '用户后续手动修改' } });
   await f.x.idle();
-  assert.equal(f.versions().length, 2);
+  assert.equal(f.versions().length, 1);
+  assert.equal(newer.version, f.first.version);
   assert.equal(f.x.invoke('project.get', { id: f.p.id }).draftVersionId, newer.id);
-  assert.deepEqual(f.x.invoke('plan.get', { projectId: f.p.id, versionId: f.first.id }), f.first);
+  assert.equal(f.x.invoke('plan.get', { projectId: f.p.id }).items.find(item => item.itemId === 'cover').finalPrompt, '用户后续手动修改');
   assert.match(f.x.store().get('messages', task.assistantMessageId).content, /草稿.*变化|后续草稿/);
   assert.throws(() => f.x.invoke('plan.apply', { projectId: f.p.id, taskId: task.id, recover: true }), /草稿.*变化|后续草稿/);
 });
 
-// Catches the pending-document rule swallowing an explicit request for another standalone document.
-test('explicit new independent document remains a new revision even when the current draft has questions', async t => {
+test('explicit rewrite of a structured list stages a preview without making another document', async t => {
   const f = await pendingDraft(t); f.reply(candidate({ title: '另一份独立文档' }));
   const task = f.x.generate(f.p.id, { autoApply: true, prompt: '根据当前素材生成一份全新独立的指令文档' }); await f.x.idle();
-  assert.equal(task.snapshot.planContext.currentPlan, null);
-  assert.equal(f.versions().length, 2); assert.deepEqual(f.versions()[0], f.first);
+  assert.ok(task.id);
+  assert.equal(f.versions().length, 1); assert.deepEqual(f.versions()[0], f.first);
 });
 
 test('explicit new instruction document wording does not overwrite the pending draft', async t => {
   for (const prompt of ['重新生成一份独立的指令文档', '重新生成一份新的指令文档']) await t.test(prompt, async t => {
     const f = await pendingDraft(t); f.reply({ reply: '独立的新文档。', plan: candidate({ title: '独立文档' }) });
+    const calls = f.calls.length;
     const task = f.chat(prompt); await f.x.idle();
-    assert.equal(task.snapshot.planContext.currentPlan, null);
-    assert.equal(task.snapshot.planContext.draftUpdate, undefined);
-    assert.equal(f.versions().length, 2); assert.deepEqual(f.versions()[0], f.first);
+    assert.equal(task.localPlanning, true);
+    assert.equal(f.calls.length, calls);
+    assert.equal(f.versions().length, 1); assert.deepEqual(f.versions()[0], f.first);
   });
 });
 

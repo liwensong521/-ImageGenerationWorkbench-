@@ -50,22 +50,31 @@ test('successful but structurally invalid reply reports specific diagnostics and
   assert.deepEqual(after.project.candidate.questions, ['背景用哪种颜色？']);
 });
 
-test('historical recovery is local, persisted and idempotent after reopen and later edits', async t => {
+test('an unbound historical candidate cannot overwrite a newer confirmed document or fork its list', t => {
   const x = historical(t);
   const old = x.apply(x.project.id, candidate());
   x.invoke('plan.confirm', { projectId: x.project.id, versionId: old.id, modelBindingId: x.image.id });
+  const before = x.store().exportData();
+  assert.throws(() => x.recover(), /已确认文档/);
+  assert.deepEqual(x.store().exportData(), before);
+  assert.equal(x.count(), 0);
+});
+
+test('historical recovery is local, idempotent before edits and cannot overwrite a later revision', async t => {
+  const x = historical(t);
   const v = x.recover();
-  assert.equal(v.version, 2); assert.equal(v.confirmedAt, null); assert.equal(v.materialsRevision, 1);
+  assert.equal(v.version, 1); assert.equal(v.confirmedAt, null); assert.equal(v.materialsRevision, 1);
   assert.deepEqual(v.questions, ['背景用哪种颜色？']); assert.deepEqual(v.items.map(row => row.itemId), ['cover', 'detail']);
   assert.equal(v.commonRequirements, '柔和光线\n统一配色'); assert.deepEqual(v.items.map(row => row.number), [1, 2]);
   assert.throws(() => x.invoke('plan.confirm', { projectId: x.project.id, versionId: v.id, modelBindingId: x.image.id }), /待确认问题/);
   await assert.rejects(x.invoke('batch.prepare', { projectId: x.project.id, versionId: v.id, modelBindingId: x.image.id }), /确认/);
   assert.equal(x.recover().id, v.id);
   const edited = x.invoke('plan.update', { projectId: x.project.id, versionId: v.id, itemId: 'cover', changes: { scene: '用户修改后的场景' } });
-  assert.equal(x.recover().id, v.id); x.reopen(); assert.equal(x.recover().id, v.id);
+  assert.throws(() => x.recover(), /已更新/); x.reopen(); assert.throws(() => x.recover(), /已更新/);
   const state = x.invoke('state.get'), p = state.projects.find(row => row.id === x.project.id);
-  assert.equal(p.draftVersionId, edited.id); assert.equal(p.confirmedVersionId, old.id);
-  assert.equal(p.candidate.rawReply, x.rawReply); assert.equal(state.planVersions.length, 3);
+  assert.equal(p.draftVersionId, edited.id); assert.equal(p.confirmedVersionId, null);
+  assert.equal(p.candidate.rawReply, x.rawReply); assert.equal(state.planVersions.length, 2);
+  assert.equal(edited.version, v.version); assert.equal(x.invoke('plan.list', { projectId: p.id }).length, 1);
   assert.equal(state.messages.find(row => row.id === x.task.assistantMessageId).planVersionId, v.id);
   assert.equal(state.tasks.length, 1); assert.equal(x.count(), 0);
 });
@@ -85,7 +94,8 @@ test('recovery may replace the unchanged draft from its task snapshot', t => {
   const original = x.apply(x.project.id, candidate());
   x.store().put('tasks', { ...x.task, snapshot: { ...x.task.snapshot, planContext: { ...x.task.snapshot.planContext, currentPlan: original } } });
   const restored = x.recover();
-  assert.equal(restored.version, 2); assert.equal(x.invoke('project.get', { id: x.project.id }).draftVersionId, restored.id);
+  assert.equal(restored.version, original.version); assert.equal(restored.id, original.id);
+  assert.equal(x.invoke('project.get', { id: x.project.id }).draftVersionId, restored.id);
   assert.equal(x.count(), 0);
 });
 

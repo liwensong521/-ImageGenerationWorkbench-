@@ -2,11 +2,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const path = require('node:path');
 const { setup } = require('./helpers/batch.cjs');
+const { createBackup, restoreBackup } = require('../core/backup.cjs');
 
 const remove = (h, projectId, versionId, extra = {}) => h.invoke('plan.delete', { projectId, versionId, confirm: true, ...extra });
 
-test('document deletion requires confirmation and scope, falls back through revisions and persists the empty state', t => {
+test('document deletion requires confirmation and scope, falls back through revisions and persists the empty state', async t => {
   const h = setup(t), p = h.project(), first = h.apply(p.id);
   h.invoke('plan.confirm', { projectId: p.id, versionId: first.id, modelBindingId: h.image.id });
   const second = h.invoke('plan.update', { projectId: p.id, versionId: first.id, commonRequirements: '第二版风格' });
@@ -24,6 +26,13 @@ test('document deletion requires confirmation and scope, falls back through revi
   assert.equal(saved.activeBatchId, sibling.activeBatchId);
   assert.deepEqual(h.invoke('plan.list', { projectId: p.id, ...scope }).map(v => v.id), [first.id, draft.id]);
   assert.ok(h.store().get('planVersions', second.id).deletedAt);
+  const replacement = h.invoke('plan.update', { projectId: p.id, ...scope, versionId: draft.id, commonRequirements: '重新占用 v2' });
+  assert.equal(replacement.version, 2);
+  const destination = path.join(h.outputDirectory, 'reused-plan-number');
+  await createBackup({ store: h.store(), destination });
+  await restoreBackup({ store: h.store(), source: destination }); h.reopen();
+  assert.equal(h.store().get('planVersions', replacement.id).version, 2);
+  remove(h, p.id, replacement.id, scope);
   for (const method of ['plan.get', 'plan.update', 'plan.confirm', 'plan.exportMarkdown']) {
     assert.throws(() => h.invoke(method, { projectId: p.id, versionId: second.id, modelBindingId: h.image.id, ...scope }), /已删除/);
   }

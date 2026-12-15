@@ -75,6 +75,15 @@ body:has(#batch-view:not([hidden]) #batch-project-header:not([hidden])) .new-but
 .chat-composer { flex-shrink: 0; border: 1px solid #dbe4f2; border-radius: 14px; padding: 10px 12px; background: white; box-shadow: 0 5px 20px #23314a06; margin-top: 8px; max-height: 62%; overflow: auto; }
 .chat-composer:focus-within { border-color: #98b6f1; box-shadow: 0 0 0 3px #2563eb08; }
 .chat-context-line { font-size: 11px; color: #8291aa; border-bottom: 1px solid #f0f3f8; padding-bottom: 5px; }
+.planning-receipt { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 8px; padding: 8px 10px; border-radius: 8px; color: #196950; background: #eaf8f2; font-size: 12px; }
+.planning-receipt.not-applied { color: #913d25; background: #fff3eb; }
+.planning-review { margin-top: 10px; padding: 12px; border: 1px solid #cdddfb; background: #f6f9ff; border-radius: 12px; font-size: 13px; overflow-wrap: anywhere; }
+.planning-review .batch-toolbar { flex-wrap: wrap; gap: 8px; align-items: end; }
+.planning-review .batch-field { flex: 1; min-width: 130px; }
+.planning-review .batch-directory p:first-of-type { max-height: 10em; overflow: auto; }
+.plan-questions ol { padding-left: 24px; line-height: 1.6; font-size: 13px; overflow-wrap: anywhere; }
+.plan-questions li { margin-block: 8px; }
+.plan-questions li p { margin: 2px 0; color: #3f6197; }
 .chat-composer .batch-field { margin: 0; }.chat-composer .batch-field>span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
 .chat-composer textarea { border: 0; background: transparent; min-height: 52px; max-height: 100px; padding: 5px 2px; outline: none; resize: vertical; }
 .chat-composer-controls { display: flex; align-items: center; gap: 6px; margin-top: 6px; flex-wrap: wrap; }.chat-model { flex: 1; min-width: 80px; }

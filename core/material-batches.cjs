@@ -1,13 +1,14 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { nextSequenceNumber } = require('./sequence-numbers.cjs');
 const now = () => new Date().toISOString();
 const fail = message => { throw Object.assign(new Error(message), { safe: true }); };
 const checkId = value => { if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(value)) fail('素材批次或结果 ID 无效。'); return value; };
 const DOCUMENT_FIELDS = ['draftVersionId', 'confirmedVersionId', 'generationVersionId'];
 const documentFields = value => Object.fromEntries(DOCUMENT_FIELDS.map(key => [key, value[key] ?? null]));
 const FIELDS = ['materialLists', 'activeMaterialListId', 'materials', 'materialsRevision', 'materialsConfirmedRevision', 'candidate',
-  'referenceAssetIds', 'summary', 'expectedCount', 'sourceSnapshot', 'resultSelections', 'versionResultSelections', 'outputChoices'];
+  'referenceAssetIds', 'summary', 'expectedCount', 'sourceSnapshot', 'resultSelections', 'versionResultSelections', 'outputChoices', 'instructionOverrides'];
 const fields = value => Object.fromEntries(FIELDS.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 function emptyBatch(number, name = `V${number}`) {
   return { id: crypto.randomUUID(), number, name, materialLists: [], activeMaterialListId: null, materials: [], materialsRevision: 0, materialsConfirmedRevision: null,
@@ -51,7 +52,7 @@ function createMaterialBatches({ store, changed, assetValid, assertIdle = () => 
     return { ...project, functionBatches: project.functionBatches.map(owner => {
       if (DOCUMENT_FIELDS.every(key => Object.hasOwn(owner, key))) return owner;
       const lists = project.materialBatches.filter(row => row.functionBatchId === owner.id);
-      const versions = store.list('planVersions').filter(row => row.projectId === project.id && lists.some(list => list.id === (row.materialBatchId || project.materialBatches[0].id)) && !row.deletedAt);
+      const versions = store.list('planVersions').filter(row => row.projectId === project.id && lists.some(list => list.id === (row.materialBatchId || project.materialBatches[0].id)) && !row.deletedAt && !row.supersededBy);
       const latest = key => versions.filter(row => lists.some(list => list[key] === row.id)).sort((a, b) => b.version - a.version)[0]?.id || null;
       return { ...owner, draftVersionId: Object.hasOwn(owner, 'draftVersionId') ? owner.draftVersionId : latest('draftVersionId'), confirmedVersionId: Object.hasOwn(owner, 'confirmedVersionId') ? owner.confirmedVersionId : latest('confirmedVersionId'),
         generationVersionId: Object.hasOwn(owner, 'generationVersionId') ? owner.generationVersionId : latest('confirmedVersionId') };
@@ -109,8 +110,8 @@ function createMaterialBatches({ store, changed, assetValid, assertIdle = () => 
     }
     if (project.archived) fail('请先恢复归档项目。');
     if (input.name !== undefined && (typeof input.name !== 'string' || !input.name.trim() || input.name.length > 100)) fail('批次名称不能为空且最多 100 个字符。');
-    const siblings = project.materialBatches.filter(row => row.functionBatchId === source.functionBatchId);
-    const next = { ...emptyBatch(Math.max(0, ...siblings.map(row => row.number)) + 1, input.name?.trim()), functionBatchId: source.functionBatchId, requestId: input.requestId };
+    const siblings = project.materialBatches.filter(row => row.functionBatchId === source.functionBatchId && !row.deleted && !row.deletedAt);
+    const next = { ...emptyBatch(nextSequenceNumber(siblings.map(row => row.number)), input.name?.trim()), functionBatchId: source.functionBatchId, requestId: input.requestId };
     const saved = store.put('projects', projectProjection({ ...project, materialBatches: [...project.materialBatches, next], activeBatchId: next.id, updatedAt: now() }));
     changed(); return saved;
   }
@@ -121,7 +122,7 @@ function createMaterialBatches({ store, changed, assetValid, assertIdle = () => 
     changed(); return saved;
   }
   function addFunction(project, requestId) {
-    const number = Math.max(0, ...project.functionBatches.map(row => row.number)) + 1;
+    const number = nextSequenceNumber(project.functionBatches.filter(row => !row.deleted && !row.deletedAt).map(row => row.number));
     const owner = { id: crypto.randomUUID(), number, name: `批次 ${number}`, draftVersionId: null, confirmedVersionId: null, generationVersionId: null, createdAt: now(), ...(requestId ? { requestId } : {}) };
     const list = { ...emptyBatch(1), functionBatchId: owner.id };
     owner.activeMaterialBatchId = list.id;
@@ -159,7 +160,7 @@ function createMaterialBatches({ store, changed, assetValid, assertIdle = () => 
       if (!wholeFunction) {
         let remaining = next.materialBatches.filter(row => row.functionBatchId === ownerId && !row.deleted);
         if (!remaining.length) {
-          const number = Math.max(...next.materialBatches.filter(row => row.functionBatchId === ownerId).map(row => row.number)) + 1;
+          const number = nextSequenceNumber(next.materialBatches.filter(row => row.functionBatchId === ownerId && !row.deleted && !row.deletedAt).map(row => row.number));
           const list = { ...emptyBatch(number), functionBatchId: ownerId }; next.materialBatches.push(list); remaining = [list];
         }
         next.functionBatches = next.functionBatches.map(row => row.id === ownerId && ids.has(row.activeMaterialBatchId) ? { ...row, activeMaterialBatchId: remaining.at(-1).id } : row);
@@ -267,23 +268,42 @@ function createMaterialBatches({ store, changed, assetValid, assertIdle = () => 
     save({ ...selectedResult(project, versionId, output.itemId, selection, !project.resultSelections?.[output.itemId]),
       outputChoices: { ...project.outputChoices, [output.id]: 'adopt' } }, true);
   }
+  function instructionOverride(project, versionId, itemId) {
+    return (project.instructionOverrides || []).find(row => row.versionId === versionId && row.itemId === itemId) || null;
+  }
+  function effectiveItems(project, version) {
+    return version.items.map(item => {
+      const override = instructionOverride(project, version.id, item.itemId);
+      return override ? { ...item, finalPrompt: override.finalPrompt } : item;
+    });
+  }
+  function setInstructionOverride(project, record) {
+    const instructionOverrides = (project.instructionOverrides || []).filter(row => row.versionId !== record.versionId || row.itemId !== record.itemId);
+    instructionOverrides.push(record);
+    return save({ ...project, instructionOverrides });
+  }
   function sourceVersion(project) {
-    return store.list('planVersions').filter(row => row.projectId === project.id && row.materialBatchId === project.materialBatchId && !row.deletedAt).sort((a, b) => b.version - a.version)[0] || null;
+    return store.list('planVersions').filter(row => row.projectId === project.id && row.materialBatchId === project.materialBatchId && !row.deletedAt && !row.supersededBy).sort((a, b) => b.version - a.version)[0] || null;
   }
   function resultScope(input) {
     const selected = scoped(input.projectId, input.materialBatchId, true);
     if (!input.versionId) return { project: selected, version: sourceVersion(selected) };
     const version = store.get('planVersions', checkId(input.versionId));
+    if (version?.supersededBy) fail('图片指令文档已更新，请使用当前内容。');
     if (!version || version.deletedAt || !sameFunction(selected, version)) fail('文档版本不属于此功能批次或已删除。');
     return { project: scoped(selected.id, version.materialBatchId, true), version };
   }
   function results(input) {
-    const { project, version } = resultScope(input), versionId = input.versionId && version.id;
+    const { project, version } = resultScope(input);
+    // A retired composite still owns paid outputs in history. Do not append
+    // it to the live inventory through the unscoped legacy results API.
+    const versionId = input.versionId || (version?.supersedes ? version.id : undefined);
+    const effective = version ? effectiveItems(project, version) : [];
     const outputs = store.list('batchOutputs').filter(row => row.projectId === project.id && row.materialBatchId === project.materialBatchId && (!versionId || outputVersion(row) === versionId));
-    const ids = versionId ? version.items.map(row => row.itemId) : [...new Set([...(project.materials || []).map(row => row.id), ...(version?.items || []).map(row => row.itemId), ...outputs.map(row => row.itemId), ...Object.keys(project.resultSelections || {})])];
+    const ids = versionId ? effective.map(row => row.itemId) : [...new Set([...(project.materials || []).map(row => row.id), ...effective.map(row => row.itemId), ...outputs.map(row => row.itemId), ...Object.keys(project.resultSelections || {})])];
     const runs = store.list('batchRuns').filter(run => run.projectId === project.id && run.materialBatchId === project.materialBatchId && (!versionId || run.planVersionId === versionId));
     const items = ids.map(itemId => {
-      const material = (versionId ? version.materialSnapshot?.materials || project.materials : project.materials).find(row => row.id === itemId), instruction = version?.items.find(row => row.itemId === itemId);
+      const material = (versionId ? version.materialSnapshot?.materials || project.materials : project.materials).find(row => row.id === itemId), instruction = effective.find(row => row.itemId === itemId);
       const { selection, output, valid } = current(project, itemId, versionId);
       const history = outputs.filter(row => row.itemId === itemId).map(row => ({ ...outputView(row), choice: project.outputChoices?.[row.id] || null }));
       const candidates = history.filter(row => row.generationStatus === 'succeeded' && row.id !== output?.id && !row.reusedFrom && !row.choice);
@@ -334,7 +354,7 @@ function createMaterialBatches({ store, changed, assetValid, assertIdle = () => 
     const sourceSelection = current(origin, source.itemId, sourceVersionId).selection;
     if (sourceSelection?.outputId !== source.id || sourceSelection.type !== 'generated') fail('来源图片尚未在其文档版本中采用，请先采用。');
     const handedOff = project.generationVersionId && store.get('planVersions', project.generationVersionId);
-    const version = input.versionId ? viewedVersion : handedOff && !handedOff.deletedAt && handedOff.materialBatchId === project.materialBatchId ? handedOff : sourceVersion(project);
+    const version = input.versionId ? viewedVersion : handedOff && !handedOff.deletedAt && !handedOff.supersededBy && handedOff.materialBatchId === project.materialBatchId ? handedOff : sourceVersion(project);
     const item = version?.items?.find(row => row.itemId === input.itemId);
     if (!item) fail('目标素材需要已有指令以核对尺寸与关联。');
     if (snapshot(source)?.size !== item.size) fail('来源与目标素材尺寸不兼容。');
@@ -342,7 +362,7 @@ function createMaterialBatches({ store, changed, assetValid, assertIdle = () => 
     save(selectedResult(project, version.id, input.itemId, selection, !input.versionId || !project.resultSelections?.[input.itemId] || project.generationVersionId === version.id), true);
     changed(); return results(input);
   }
-  return { ensure, scoped, sameFunction, editable, save, migrate, current, original, snapshot, recordSuccess, results, handlers: {
+  return { ensure, scoped, sameFunction, editable, save, migrate, current, original, snapshot, recordSuccess, instructionOverride, effectiveItems, setInstructionOverride, results, handlers: {
     'project.materials.selectVersion': selectVersion,
     'project.batch.create': create, 'project.batch.select': select, 'project.batch.delete': input => remove(input),
     'project.functionBatch.create': createFunction, 'project.functionBatch.select': selectFunction, 'project.functionBatch.delete': input => remove(input, true),

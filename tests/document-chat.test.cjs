@@ -19,6 +19,41 @@ test('documents import as metadata, send without vision, and remain readable aft
   x.reopen(); assert.equal(x.invoke('document.get', { id: d.id }).text, '需要金币图标和任务面板。');
 });
 
+test('document-only 新素材 creates a fresh list scope; 补充当前 stays in the selected scope', async t => {
+  let contents = 'ORIGINAL_DOCUMENT_ONLY_MATERIALS';
+  const x = setup(t, {}, { importDocuments: async () => [doc(contents)] });
+  const p = x.project();
+  const initial = x.invoke('state.get').projects.find(row => row.id === p.id);
+  const oldId = initial.activeBatchId;
+  const [oldDoc] = await x.invoke('document.import');
+  const initialTask = chat(x, p, { materialBatchId: oldId, attachmentMode: 'new', documentIds: [oldDoc.id] });
+  await x.idle();
+  assert.equal(initialTask.materialBatchId, oldId, 'first upload uses the empty v1 scope');
+
+  contents = 'SUPPLEMENT_ONLY_MATERIALS';
+  const [supplementDoc] = await x.invoke('document.import');
+  const supplement = chat(x, p, { materialBatchId: oldId, attachmentMode: 'current', documentIds: [supplementDoc.id] });
+  await x.idle();
+  assert.equal(supplement.materialBatchId, oldId);
+  assert.match(payloadText(x.calls.at(-1)), /ORIGINAL_DOCUMENT_ONLY_MATERIALS/);
+
+  contents = 'NEW_INDEPENDENT_MATERIALS';
+  const [newDoc] = await x.invoke('document.import');
+  const input = { materialBatchId: oldId, attachmentMode: 'new', documentIds: [newDoc.id], requestId: 'new-materials-from-document' };
+  const fresh = chat(x, p, input);
+  await x.idle();
+  const updated = x.invoke('state.get').projects.find(row => row.id === p.id);
+  assert.equal(updated.activeBatchId, fresh.materialBatchId);
+  assert.notEqual(fresh.materialBatchId, oldId);
+  assert.equal(updated.materialBatches.length, 2);
+  assert.equal(fresh.requestedMaterialBatchId, oldId);
+  assert.match(payloadText(x.calls.at(-1)), /NEW_INDEPENDENT_MATERIALS/);
+  assert.doesNotMatch(payloadText(x.calls.at(-1)), /ORIGINAL_DOCUMENT_ONLY_MATERIALS|SUPPLEMENT_ONLY_MATERIALS/);
+  assert.equal(chat(x, p, input).id, fresh.id, 'retry reuses the original accepted task');
+  await x.idle();
+  assert.equal(x.calls.length, 3);
+});
+
 test('history older than 12 turns pins document content exactly once for chat and plan generation', async t => {
   const x = setup(t, {}, { importDocuments: async () => [doc('UNIQUE_REQUIREMENT_485')] }); const p = x.project();
   const [d] = await x.invoke('document.import'); chat(x, p, { documentIds: [d.id] }); await x.idle();

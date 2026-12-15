@@ -29,6 +29,14 @@ function harness(invoke, state = fixture(), confirm = async () => true) {
     if (method === 'project.batch.select') { const p = state.projects[0], b = p.materialBatches.find(b => b.id === payload.batchId); const functions = p.functionBatches?.map(f => f.id === b.functionBatchId ? { ...f, activeMaterialBatchId: b.id } : f); return { ...p, ...copy(b), id: p.id, name: p.name, activeBatchId: b.id, ...(functions ? { functionBatches: functions, activeFunctionBatchId: b.functionBatchId } : {}) }; }
     if (method === 'project.update') return state.projects[0];
     if (method === 'batch.pickDirectory') return { directory: 'chosen', authorizationId: 'grant' };
+    if (method === 'batch.review') {
+      const task = state.tasks.find(t => t.id === payload.refinementTaskId);
+      const suggestion = state.messages.find(m => m.taskId === task?.id && m.role === 'assistant')?.refinement;
+      return { versionId: payload.versionId, materialBatchId: payload.materialBatchId, requestCount: payload.itemIds.length,
+        modelLabel: '图片', outputDirectory: payload.outputDirectory, previewKey: 'displayed-review',
+        items: state.planVersions.find(v => v.id === payload.versionId).items.map(i => ({ ...i,
+          selected: payload.itemIds.includes(i.itemId), finalPrompt: payload.manualPrompts?.find(row => row.itemId === i.itemId)?.finalPrompt ?? (suggestion?.itemId === i.itemId ? suggestion.finalPrompt : i.finalPrompt) })) };
+    }
     if (method === 'batch.prepare') return { materialBatchId: payload.materialBatchId, versionId: payload.versionId, items: state.planVersions.find(v => v.id === payload.versionId).items.map(i => ({ ...i, selectedByDefault: payload.materialBatchId === 'b2', reusable: payload.materialBatchId === 'b1', currentOutputId: payload.materialBatchId === 'b1' ? 'old' : null })) };
     throw Error('Unexpected IPC ' + method);
   };
@@ -250,16 +258,26 @@ test('explicit multi redo uses batch.start force IDs and respects native grant a
   const calls = h.calls.filter(c => c.method === 'batch.start'); assert.equal(calls.length, 1); assert.deepEqual(calls[0].payload.itemIds, ['i1']); assert.deepEqual(calls[0].payload.forceItemIds, ['i1']); assert.equal(calls[0].payload.materialBatchId, 'b1'); assert.equal(calls[0].payload.outputAuthorizationId, 'grant');
 });
 
-test('edited selected prompts save a new confirmed revision before one explicit paid start', async () => {
+test('manual edits review the effective prompt and start once without creating a document or list', async () => {
+  const state = fixture();
+  state.projects[0].materialBatches[0].instructionOverrides = [{ versionId: 'v1', itemId: 'i1', finalPrompt: 'current frame', sourceTaskId: 'previous' }];
+  let approve = false;
   const h = harness(async (method, payload) => {
-    if (method === 'plan.update') return { ...fixture().planVersions[0], id: 'edited', version: 3, confirmedAt: null, items: copy(payload.items) };
-    if (method === 'plan.confirm') return { ...fixture().planVersions[0], id: 'edited', version: 3, items: [item('i1', '头像框')] };
     if (method === 'batch.start') return { id: 'edit-run', projectId: 'p', materialBatchId: 'b1', status: 'running', requestId: payload.requestId, items: [] };
-  }); await h.batch.open('p'); h.check('batchSelect', 'i1', true); await h.action('edit-selected');
-  assert.equal(h.calls.some(c => c.method === 'batch.start'), false); h.batch.input({ dataset: { batchEditPrompt: 'i1' }, value: 'thin gold frame' });
+  }, state, async () => approve);
+  await h.batch.open('p'); await h.action('tab', { tab: 'run' }); h.check('batchSelect', 'i1', true); await h.action('edit-selected');
+  assert.match(h.markup(), /current frame/); assert.match(h.markup(), /不新建版本/);
+  h.batch.input({ dataset: { batchEditPrompt: 'i1' }, value: 'thin gold frame' });
   await h.action('pick-directory'); await h.action('generate-edited');
-  const update = h.calls.find(c => c.method === 'plan.update'); assert.equal(update.payload.items[0].finalPrompt, 'thin gold frame'); assert.equal(update.payload.materialBatchId, 'b1');
-  const start = h.calls.find(c => c.method === 'batch.start'); assert.equal(start.payload.versionId, 'edited'); assert.deepEqual(start.payload.forceItemIds, ['i1']); assert.equal(h.state.planVersions.find(v => v.id === 'v1').items[0].finalPrompt, '头像框 prompt');
+  assert.equal(h.calls.some(c => c.method === 'batch.start'), false);
+  approve = true; await h.action('generate-edited');
+  assert.equal(h.calls.some(c => ['plan.update', 'plan.confirm'].includes(c.method)), false);
+  const starts = h.calls.filter(c => c.method === 'batch.start'); assert.equal(starts.length, 1);
+  const start = starts[0].payload, review = h.calls.find(c => c.method === 'batch.review').payload;
+  assert.deepEqual(review.manualPrompts, [{ itemId: 'i1', basePrompt: 'current frame', finalPrompt: 'thin gold frame' }]);
+  assert.deepEqual(start, { ...review, previewKey: 'displayed-review', requestId: start.requestId });
+  assert.equal(start.versionId, 'v1'); assert.equal(start.materialBatchId, 'b1'); assert.deepEqual(start.forceItemIds, ['i1']);
+  assert.equal(h.state.planVersions.find(v => v.id === 'v1').items[0].finalPrompt, '头像框 prompt');
 });
 
 for (const versioned of [false, true]) test('reuse is explicitly pinned to another batch adopted output and source changes require another click' + (versioned ? ' with version selections' : ''), async () => {
@@ -338,6 +356,99 @@ test('manual list change cancels follow after source acceptance and before targe
   h.state.projects[0].materialBatches.push({ ...copy(h.state.projects[0].materialBatches[0]), id: 'b3', number: 3, materials: [] });
   h.state.tasks.find(t => t.id === 'new-chat').materialBatchId = 'b3'; h.batch.reconcile(); h.batch.render();
   assert.equal(h.batch.state.batchId, 'b2');
+});
+
+function scopedDocFixture() {
+  const state = fixture(), b = state.projects[0].materialBatches[0], v = state.planVersions[0];
+  b.activeMaterialListId = 'l1';
+  Object.assign(v, { materialListId: 'l1', contentChecksum: 'checksum', materialsRevision: 1 });
+  return state;
+}
+
+test('generation targets current list, not the function-wide selected document or an older list reply', async () => {
+  const state = groupedFixture(), p = state.projects[0], b = p.materialBatches[0];
+  p.functionBatches[0].draftVersionId = 'v2'; b.activeMaterialListId = 'l1';
+  const v = state.planVersions[0]; v.materialListId = 'older';
+  const h = harness(undefined, state); await h.batch.open('p'); await h.action('results-tab', { tab: 'materials' });
+  assert.match(h.markup(), /生成图片指令/); assert.doesNotMatch(h.markup(), /整份重写|更新当前指令/);
+  v.materialListId = 'l1'; h.batch.render();
+  assert.match(h.markup(), /更新当前指令/); assert.match(h.markup(), /整份重写（先预览）/);
+  assert.match(h.markup(), /指令修订 1/); assert.doesNotMatch(h.markup(), /指令修订 2/);
+  await h.action('new-document'); assert.equal(h.calls.some(c => c.method === 'plan.create'), false);
+  v.supersededBy = 'other'; h.batch.render(); assert.doesNotMatch(h.markup(), /更新当前指令/);
+});
+
+test('local no-op is not tracked as a task and rewrite always asks before starting after reopening', async () => {
+  const state = scopedDocFixture(); let approved = false;
+  const h = harness((method, payload) => {
+    if (method === 'plan.generate') return payload.freshDocument
+      ? { id: 'rewrite', status: 'succeeded', materialBatchId: 'b1', projectId: 'p', requestId: payload.requestId }
+      : { id: 'v1', unchanged: true, versionId: 'v1', notice: '指令已是最新，未发送模型请求。' };
+  }, state, async (title, body) => { assert.match(title, /预览/); assert.match(body, /可能产生费用/); return approved; });
+  await h.batch.open('p'); await h.action('generate-new'); assert.equal(h.calls.length, 0);
+  await h.action('generate'); assert.equal(state.tasks.length, 0); assert.match(h.notices.at(-1), /未发送模型请求/);
+  approved = true; await h.action('generate-new');
+  assert.deepEqual(h.calls.map(c => [c.method, Boolean(c.payload.freshDocument)]), [['plan.generate', false], ['plan.generate', true]]);
+  assert.equal(state.tasks[0].id, 'rewrite');
+});
+
+function rewriteFixture() {
+  const state = scopedDocFixture();
+  state.projects[0].materialBatches[0].candidate = {
+    taskId: 'rewrite', plan: { items: [item('i1', '新头像框')] },
+    rewritePreview: { versionId: 'v1', materialListId: 'l1', contentChecksum: 'checksum', materialsRevision: 1,
+      changes: [{ itemId: 'i1', name: '头像框', before: '<原文>', after: '新指令 & 描述' }] }
+  };
+  state.messages.push({ taskId: 'rewrite', conversationId: 'c', materialBatchId: 'b1', role: 'assistant', content: '预览' });
+  return state;
+}
+
+test('rewrite shows escaped before/after, applies the displayed task once, and never starts an image or model request', async () => {
+  const state = rewriteFixture();
+  const h = harness(method => method === 'plan.apply' ? { ...copy(state.planVersions[0]), id: 'new-snapshot' } : undefined, state);
+  await h.batch.open('p'); assert.match(h.markup(), /整份重写预览.*&lt;原文&gt;.*新指令 &amp; 描述/);
+  assert.match(h.markup(), /data-batch-action="apply-rewrite" data-task-id="rewrite"/);
+  await h.action('apply'); await h.action('apply-rewrite', { taskId: 'wrong' }); assert.equal(h.calls.length, 0);
+  await h.action('apply-rewrite', { taskId: 'rewrite' }); await h.action('apply-rewrite', { taskId: 'rewrite' });
+  assert.deepEqual(h.calls, [{ method: 'plan.apply', payload: { projectId: 'p', materialBatchId: 'b1', recover: true, taskId: 'rewrite' } }]);
+  assert.doesNotMatch(h.markup(), /data-batch-action="apply-rewrite"/);
+  assert.equal(h.batch.state.versionId, 'new-snapshot');
+});
+
+test('stale previews and dirty document edits cannot be overwritten by apply or generation', async () => {
+  for (const kind of ['dirty', 'checksum', 'list', 'revision']) {
+    const state = rewriteFixture(), v = state.planVersions[0], b = state.projects[0].materialBatches[0];
+    v.confirmedAt = null;
+    if (kind === 'checksum') v.contentChecksum = 'other';
+    if (kind === 'list') b.activeMaterialListId = 'new-list';
+    if (kind === 'revision') b.materialsRevision++;
+    const h = harness(undefined, state); await h.batch.open('p'); await h.action('results-tab', { tab: 'document' });
+    if (kind === 'dirty') {
+      h.input('commonRequirements', '手改保留'); h.batch.render();
+      await h.action('generate'); await h.action('generate-new');
+      assert.equal(h.batch.current().documents.get('v1').commonRequirements, '手改保留');
+    }
+    assert.match(h.markup(), /data-batch-action="apply-rewrite"[^>]*disabled/);
+    await h.action('apply-rewrite', { taskId: 'rewrite' }); assert.equal(h.calls.length, 0);
+  }
+});
+
+test('document-only upload defaults to new and follows that scope; retry supplements the allocated scope', async () => {
+  const state = groupedFixture(); state.documents.push({ id: 'doc', fileName: '需求.md', format: 'md' });
+  const h = harness((method, payload) => {
+    if (method !== 'project.chat') return;
+    return { id: 'doc-' + payload.requestId, projectId: 'p', conversationId: 'c', materialBatchId: 'b2', requestedMaterialBatchId: payload.materialBatchId,
+      requestId: payload.requestId, purpose: 'planning-chat', status: 'failed', snapshot: { kind: 'chat', modelBindingId: 'vision' } };
+  }, state);
+  await h.batch.open('p'); h.batch.current().documentIds = ['doc']; h.batch.render();
+  assert.match(h.markup(), /data-batch-field="attachmentMode"><option value="new" selected>新素材（默认，新建清单）/);
+  await h.action('send'); assert.equal(h.batch.state.batchId, 'b2');
+  const taskId = state.tasks[0].id;
+  state.messages.push({ taskId, conversationId: 'c', materialBatchId: 'b2', role: 'user', documentIds: ['doc'], content: '重新分析' });
+  await h.action('retry-chat', { taskId }); await h.action('retry-send');
+  h.batch.current().documentIds = ['doc']; h.input('attachmentMode', 'current'); await h.action('send');
+  assert.deepEqual(h.calls.filter(c => c.method === 'project.chat').map(c => [c.payload.materialBatchId, c.payload.attachmentMode, c.payload.documentIds]),
+    [['b1', 'new', ['doc']], ['b2', 'current', ['doc']], ['b2', 'current', ['doc']]]);
 });
 
 test('only explicit fresh-document generation marks the request as fresh', async () => {
@@ -477,18 +588,29 @@ test('first result view selects only ungenerated confirmed items and never resto
 });
 
 
-test('accepted edited generation preserves text entered while the submitted revision is saving', async () => {
+test('changed manual input during fee confirmation cannot spend on a stale review', async () => {
+  const h = harness(undefined, fixture(), async () => {
+    h.batch.input({ dataset: { batchEditPrompt: 'i1' }, value: 'later B' }); return true;
+  });
+  await h.batch.open('p'); h.check('batchSelect', 'i1', true); await h.action('edit-selected'); await h.action('pick-directory');
+  h.batch.input({ dataset: { batchEditPrompt: 'i1' }, value: 'reviewed A' }); await h.action('generate-edited');
+  assert.equal(h.calls.filter(c => c.method === 'batch.review').length, 1);
+  assert.equal(h.calls.some(c => ['plan.update', 'plan.confirm', 'batch.start'].includes(c.method)), false);
+  assert.equal(h.batch.current().edit.items[0].finalPrompt, 'later B');
+});
+
+test('accepted edited generation preserves text entered while the submitted run is saving', async () => {
   let accept, entered; const saving = new Promise(resolve => { entered = resolve; });
-  const h = harness((method, payload, state) => {
-    if (method === 'plan.update') return new Promise(resolve => { accept = () => resolve({ ...copy(state.planVersions[0]), id: 'edited', version: 3, confirmedAt: null, items: copy(payload.items) }); entered(); });
-    if (method === 'plan.confirm') return { ...copy(state.planVersions.find(v => v.id === payload.versionId)), confirmedAt: 'now' };
-    if (method === 'batch.start') return { id: 'edited-run', projectId: 'p', materialBatchId: 'b1', status: 'running', requestId: payload.requestId, items: [] };
+  const h = harness((method, payload) => {
+    if (method === 'batch.start') return new Promise(resolve => {
+      accept = () => resolve({ id: 'edited-run', projectId: 'p', materialBatchId: 'b1', status: 'running', requestId: payload.requestId, items: [] }); entered();
+    });
   });
   await h.batch.open('p'); await h.action('tab', { tab: 'run' }); h.check('batchSelect', 'i1', true); await h.action('edit-selected'); await h.action('pick-directory');
   h.batch.input({ dataset: { batchEditPrompt: 'i1' }, value: 'submitted A' }); const pending = h.action('generate-edited'); await saving;
   h.batch.input({ dataset: { batchEditPrompt: 'i1' }, value: 'unsent B' }); accept(); await pending;
-  assert.equal(h.calls.find(c => c.method === 'plan.update').payload.items[0].finalPrompt, 'submitted A');
-  assert.equal(h.state.planVersions.find(v => v.id === 'edited').items[0].finalPrompt, 'submitted A');
+  assert.equal(h.calls.find(c => c.method === 'batch.start').payload.manualPrompts[0].finalPrompt, 'submitted A');
+  assert.equal(h.batch.current().edit?.items[0].basePrompt, 'submitted A');
   assert.equal(h.batch.current().edit?.items[0].finalPrompt, 'unsent B'); assert.match(h.markup(), />unsent B<\/textarea>/);
   assert.equal(h.calls.filter(c => c.method === 'batch.start').length, 1);
 });
@@ -597,6 +719,30 @@ function refineReply(state, payload, id = 'refine-task', finalPrompt = '更简�
   return task;
 }
 
+test('confirmed document and material detail show persisted overrides while history keeps the frozen prompt', async () => {
+  const state = fixture(), prompt = '当前版本的持久化修改指令';
+  state.projects[0].materialBatches[0].instructionOverrides = [{ versionId: 'v1', itemId: 'i1', finalPrompt: prompt, sourceTaskId: 'refine-task', updatedAt: '2026-12-11T00:00:00.000Z' }];
+  const h = harness(undefined, state); await h.batch.open('p'); await h.action('results-tab', { tab: 'document' });
+  assert.match(h.markup(), new RegExp(prompt));
+  assert.equal(h.state.planVersions.find(v => v.id === 'v1').items[0].finalPrompt, '头像框 prompt');
+  await h.action('tab', { tab: 'run' }); await h.action('result-detail', { itemId: 'i1' });
+  assert.match(h.markup(), new RegExp(prompt));
+  assert.match(h.markup(), /头像框 prompt/);
+  assert.equal(h.state.batchRuns[0].items[0].finalPrompt, '头像框 prompt');
+});
+
+test('cross-batch document view uses overrides from the viewed version batch', async () => {
+  const state = groupedFixture(), v1Prompt = 'V1 批次自己的持久化修改';
+  state.projects[0].materialBatches.find(batch => batch.id === 'b1').instructionOverrides = [{ versionId: 'v1', itemId: 'i1', finalPrompt: v1Prompt, sourceTaskId: 'refine-v1', updatedAt: '2026-12-11T00:00:00.000Z' }];
+  state.projects[0].materialBatches.find(batch => batch.id === 'b2').instructionOverrides = [{ versionId: 'v2', itemId: 'i2', finalPrompt: 'V2 批次自己的持久化修改', sourceTaskId: 'refine-v2', updatedAt: '2026-12-11T00:00:00.000Z' }];
+  const h = harness(undefined, state); await h.batch.open('p'); h.input('materialBatchId', 'b2');
+  await h.action('open-document', { versionId: 'v1' });
+  assert.equal(h.batch.state.batchId, 'b2'); assert.equal(h.batch.state.versionId, 'v1');
+  assert.match(h.markup(), new RegExp(v1Prompt));
+  assert.doesNotMatch(h.markup(), /V2 批次自己的持久化修改/);
+  assert.equal(h.state.planVersions.find(version => version.id === 'v1').items[0].finalPrompt, '头像框 prompt');
+});
+
 test('image discussion carries the selected source and does not alter instructions or generate automatically', async () => {
   const h = harness((method, payload, state) => method === 'project.material.chat' ? refineReply(state, payload) : undefined);
   await h.batch.open('p'); await h.action('tab', { tab: 'run' }); await h.action('result-detail', { itemId: 'i1' });
@@ -610,37 +756,64 @@ test('image discussion carries the selected source and does not alter instructio
   await h.action('tab', { tab: 'plan' }); assert.doesNotMatch(h.markup(), /装饰少一点|已减少装饰/);
 });
 
-test('refinement generation requires confirmation and targets just the discussed image', async () => {
+test('refinement generation requires confirmation and targets just the discussed image in the same version', async () => {
   let approve = false;
   const h = harness((method, payload, state) => {
     if (method === 'project.material.chat') return refineReply(state, payload);
-    if (method === 'project.material.refinement.apply') return { ...copy(state.planVersions[0]), id: 'refined', version: 3, confirmedAt: null, items: [{ ...state.planVersions[0].items[0], finalPrompt: '更简洁的头像框' }] };
-    if (method === 'plan.confirm') return { ...copy(state.planVersions.find(v=>v.id===payload.versionId)), confirmedAt:'now' };
-    if (method === 'batch.start') return { id:'refine-run', projectId:'p', materialBatchId:'b1', status:'running', requestId:payload.requestId, items:[] };
+    if (method === 'batch.prepare') return { versionId: payload.versionId, items: state.planVersions.find(v => v.id === payload.versionId).items.map(item => item.itemId === payload.itemIds[0] ? { ...copy(item), finalPrompt: '更简洁的头像框' } : copy(item)) };
+    if (method === 'batch.start') return { id:'refine-run', projectId:'p', materialBatchId:'b1', status:'running', requestId:payload.requestId, refinementTaskId:payload.refinementTaskId, planVersionId:payload.versionId, items:[] };
   }, fixture(), async () => approve);
   await h.batch.open('p'); await h.action('tab', {tab:'run'}); await h.action('refine-open', {itemId:'i1'});
   h.batch.input({dataset:{batchRefineField:'prompt'},value:'装饰少一点'}); await h.action('refine-send'); await h.action('pick-directory');
-  await h.action('refine-generate'); assert.equal(h.calls.some(c=>c.method==='project.material.refinement.apply'),false);
+  await new Promise(setImmediate);
+  await h.action('refine-generate'); assert.equal(h.calls.some(c=>c.method==='batch.start'),false);
   approve=true; await h.action('refine-generate');
-  assert.deepEqual(h.calls.find(c=>c.method==='project.material.refinement.apply').payload,{projectId:'p',materialBatchId:'b1',taskId:'refine-task'});
+  assert.equal(h.calls.some(c=>['project.material.refinement.apply','plan.confirm'].includes(c.method)),false);
+  const prepared = h.calls.find(c=>c.method==='batch.review').payload;
+  assert.equal(prepared.versionId,'v1'); assert.equal(prepared.refinementTaskId,'refine-task');
   const started=h.calls.find(c=>c.method==='batch.start').payload;
-  assert.deepEqual(started.itemIds,['i1']); assert.deepEqual(started.forceItemIds,['i1']); assert.equal(started.versionId,'refined');
+  assert.equal(started.previewKey,'displayed-review');
+  assert.deepEqual(started.itemIds,['i1']); assert.deepEqual(started.forceItemIds,['i1']);
+  assert.equal(started.versionId,'v1'); assert.equal(started.refinementTaskId,'refine-task');
+  assert.equal(h.state.planVersions.length,2);
   assert.equal(h.state.projects[0].materialBatches[0].resultSelections.i1.outputId,'old');
+});
+
+test('refinement chat authorizes only the shown single-image review without extra model or dialog', async () => {
+  let dialogs = 0;
+  const h = harness((method, payload, state) => {
+    if (method === 'project.material.chat') return refineReply(state, payload);
+    if (method === 'batch.start') return { id: 'chat-single-run', projectId: 'p', materialBatchId: 'b1', requestId: payload.requestId,
+      refinementTaskId: payload.refinementTaskId, planVersionId: payload.versionId, status: 'running', items: [] };
+  }, fixture(), async () => { dialogs++; return false; });
+  await h.batch.open('p'); await h.action('tab', { tab: 'run' }); await h.action('refine-open', { itemId: 'i1' });
+  const type = value => h.batch.input({ dataset: { batchRefineField: 'prompt' }, value });
+  type('减少装饰'); await h.action('refine-send');
+  type('就按这个生成'); await h.action('refine-send');
+  assert.equal(h.calls.filter(c => c.method === 'batch.start').length, 0);
+  await h.action('pick-directory');
+  await new Promise(setImmediate);
+  assert.match(h.markup(), /新增 1 次图片请求/);
+  await h.action('refine-send'); // The old typed approval predates the review.
+  assert.equal(h.calls.filter(c => c.method === 'batch.start').length, 0);
+  type('就按这个生成'); await h.action('refine-send');
+  const starts = h.calls.filter(c => c.method === 'batch.start');
+  assert.equal(starts.length, 1); assert.deepEqual(starts[0].payload.itemIds, ['i1']);
+  assert.equal(h.calls.filter(c => c.method === 'project.material.chat').length, 1); assert.equal(dialogs, 0);
 });
 
 test('accepted refinement generation is recovered from persisted runs after a lost receipt and restart', async () => {
   const state = fixture();
   const h = harness((method, payload, data) => {
     if (method === 'project.material.chat') return refineReply(data, payload);
-    if (method === 'project.material.refinement.apply') return { ...copy(data.planVersions[0]), id: 'refined', sourceTaskId: payload.taskId, version: 3, confirmedAt: null, items: [{ ...data.planVersions[0].items[0], finalPrompt: '更简洁的头像框' }] };
-    if (method === 'plan.confirm') return { ...copy(data.planVersions.find(v => v.id === payload.versionId)), confirmedAt: 'now' };
+    if (method === 'batch.prepare') return { versionId: payload.versionId, items: data.planVersions.find(v => v.id === payload.versionId).items.map(item => item.itemId === payload.itemIds[0] ? { ...copy(item), finalPrompt: '更简洁的头像框' } : copy(item)) };
     if (method === 'batch.start') {
-      data.batchRuns.push({ id: 'accepted-refine-run', projectId: payload.projectId, materialBatchId: payload.materialBatchId, planVersionId: payload.versionId, status: 'completed', requestId: payload.requestId, items: [copy(data.planVersions.find(v => v.id === payload.versionId).items[0])] });
+      data.batchRuns.push({ id: 'accepted-refine-run', projectId: payload.projectId, materialBatchId: payload.materialBatchId, planVersionId: payload.versionId, refinementTaskId: payload.refinementTaskId, status: 'completed', requestId: payload.requestId, items: [{ ...copy(data.planVersions.find(v => v.id === payload.versionId).items[0]), finalPrompt: '更简洁的头像框' }] });
       throw Error('lost IPC receipt');
     }
   }, state);
   await h.batch.open('p'); await h.action('tab', { tab: 'run' }); await h.action('refine-open', { itemId: 'i1' });
-  h.batch.input({ dataset: { batchRefineField: 'prompt' }, value: '减少装饰' }); await h.action('refine-send'); await h.action('pick-directory'); await h.action('refine-generate');
+  h.batch.input({ dataset: { batchRefineField: 'prompt' }, value: '减少装饰' }); await h.action('refine-send'); await h.action('pick-directory'); await new Promise(setImmediate); await h.action('refine-generate');
   assert.equal(h.calls.filter(c => c.method === 'batch.start').length, 1);
   // A fresh renderer has no session request map. Only persisted records remain.
   const restarted = harness(undefined, copy(h.state));
@@ -650,7 +823,21 @@ test('accepted refinement generation is recovered from persisted runs after a lo
   assert.match(restarted.markup(), /本版已提交/);
   await restarted.action('pick-directory'); await restarted.action('refine-generate');
   assert.equal(restarted.calls.some(c => ['project.material.refinement.apply', 'plan.confirm', 'batch.prepare', 'batch.start'].includes(c.method)), false);
-  assert.equal(restarted.state.batchRuns.filter(r => r.planVersionId === 'refined').length, 1);
+  assert.equal(restarted.state.batchRuns.filter(r => r.planVersionId === 'v1' && r.refinementTaskId === 'refine-task').length, 1);
+});
+
+test('legacy applied refinement runs remain recognized after restart', async () => {
+  const state = fixture(), task = refineReply(state, { itemId: 'i1', outputId: 'old', versionId: 'v1', prompt: '减少装饰' });
+  state.tasks.push(task);
+  state.planVersions.push({ ...copy(state.planVersions[0]), id: 'refined-v2', version: 2, sourceTaskId: task.id,
+    items: [{ ...copy(state.planVersions[0].items[0]), finalPrompt: '更简洁的头像框' }] });
+  state.batchRuns.push({ ...copy(state.batchRuns[0]), id: 'legacy-refine-run', planVersionId: 'refined-v2',
+    items: [{ ...copy(state.batchRuns[0].items[0]), finalPrompt: '更简洁的头像框' }] });
+
+  const h = harness(undefined, copy(state));
+  await h.batch.open('p'); await h.action('tab', { tab: 'run' }); await h.action('refine-open', { itemId: 'i1' });
+  assert.match(h.markup(), /data-batch-action="refine-generate"[^>]*disabled/);
+  assert.match(h.markup(), /本版已提交/);
 });
 
 test('refinement discussion uses the current draft while original-image context remains unchanged', async () => {
@@ -671,6 +858,8 @@ test('unrelated persisted generation never consumes another material refinement 
   state.planVersions.push({ ...copy(state.planVersions[0]), id: 'refined', sourceTaskId: task.id });
   state.batchRuns.push({ ...copy(state.batchRuns[0]), id: 'wrong-list', materialBatchId: 'b2', planVersionId: 'refined' }, { ...copy(state.batchRuns[0]), id: 'wrong-item', planVersionId: 'refined', items: [item('i9', '另一素材')] });
   const h = harness(undefined, state); await h.batch.open('p'); await h.action('tab', { tab: 'run' }); await h.action('refine-open', { itemId: 'i1' });
+  await h.action('pick-directory');
+  await new Promise(setImmediate);
   assert.doesNotMatch(h.markup(), /data-batch-action="refine-generate"[^>]*disabled/);
 });
 
@@ -731,6 +920,46 @@ test('changing adopted source disables a previous refinement candidate and keeps
   await h.action('refine-open',{itemId:'i1'}); assert.match(h.markup(), /留下草稿/);
   h.batch.input({dataset:{batchRefineField:'prompt'},value:''}); state.projects[0].materialBatches[0].resultSelections.i1.outputId='candidate'; h.batch.render();
   assert.match(h.markup(), /data-batch-action="refine-generate"[^>]*disabled/);
+});
+
+test('reopening with a cleared handoff shows the remaining adopted image and keeps the run paused', async () => {
+  const state = independentFixture(), p = state.projects[0], owner = p.functionBatches[0];
+  p.lastTab = 'run';
+  Object.assign(owner, { draftVersionId: 'v1', generationVersionId: null });
+  state.planVersions[1].deletedAt = '2026-12-10T12:00:00Z';
+  p.materialBatches[0].versionResultSelections = { v1: { i1: { type: 'generated', outputId: 'old' } } };
+  state.batchRuns[0].status = 'paused';
+  state.batchOutputs.push({ ...state.batchOutputs[0], id: 'pending-check', generationStatus: 'uncertain', assetId: null });
+  const h = harness(undefined, state);
+  await h.batch.open('p');
+  assert.equal(h.batch.current().resultVersionId, 'v1');
+  assert.match(h.markup(), /value="v1" selected>v1/);
+  assert.match(h.markup(), /已生成 1 项 · 未生成 0 项/);
+  assert.match(h.markup(), /<img src="asset:\/\/local\/a1" alt="头像框"/);
+  assert.match(h.markup(), /待人工核对/);
+  assert.equal(h.batch.current().selected.size, 0);
+  assert.equal(h.batch.current().runVersionId, '');
+  assert.equal(owner.generationVersionId, null);
+  assert.equal(state.batchRuns[0].status, 'paused');
+  assert.deepEqual(h.calls, []);
+});
+
+test('refresh restores the confirmed result revision and preserves later manual browsing', async () => {
+  const state = independentFixture(), owner = state.projects[0].functionBatches[0];
+  owner.generationVersionId = null;
+  const versions = state.planVersions;
+  state.planVersions = [];
+  state.projects[0].lastTab = 'run';
+  const h = harness(undefined, state); await h.batch.open('p');
+  assert.equal(h.batch.current().resultVersionId, '');
+  state.planVersions = versions; h.batch.render();
+  assert.equal(h.batch.current().resultVersionId, 'v1');
+  assert.match(h.markup(), /已生成 1 项 · 未生成 0 项/);
+  h.input('resultVersionId', 'v2'); h.batch.render();
+  assert.equal(h.batch.current().resultVersionId, 'v2');
+  assert.match(h.markup(), /已生成 0 项 · 未生成 1 项/);
+  assert.equal(owner.generationVersionId, null);
+  assert.deepEqual(h.calls, []);
 });
 
 test('result revision browsing keeps per-version selections and execution handoff independent', async () => {
@@ -938,29 +1167,28 @@ test('sending another document preserves configured image model and generation s
   assert.equal(d.batchSize, 7); assert.equal(d.directory, 'retained'); assert.equal(d.authorizationId, 'retained-grant');
 });
 
-for (const stage of ['dialog', 'project.material.refinement.apply', 'plan.confirm', 'batch.prepare']) {
+for (const stage of ['dialog', 'batch.review']) {
   test('switching result version during refinement ' + stage + ' stops subsequent generation', async () => {
     let release;
     const state = independentFixture();
     const h = harness((method, payload, data) => {
-      let result;
       if (method === 'project.material.chat') return refineReply(data, payload);
-      if (method === 'project.material.refinement.apply') result = { ...copy(data.planVersions[0]), id: 'refined', version: 3, confirmedAt: null };
-      if (method === 'plan.confirm') result = { ...copy(data.planVersions.find(v => v.id === payload.versionId)), confirmedAt: 'now' };
-      if (method === 'batch.prepare') result = { versionId: payload.versionId, items: [] };
-      if (method === stage) return new Promise(resolve => { release = () => resolve(result); });
-      if (result) return result;
+      if (method === 'batch.review' && stage === 'batch.review') {
+        return new Promise(resolve => { release = () => resolve({ versionId: payload.versionId, items: [], requestCount: 1, previewKey: 'old-preview' }); });
+      }
+      if (method === stage) return new Promise(resolve => { release = () => resolve(undefined); });
     }, state, async () => stage === 'dialog' ? new Promise(resolve => { release = () => resolve(true); }) : true);
     await h.batch.open('p'); await h.action('tab', { tab: 'run' }); await h.action('refine-open', { itemId: 'i1' });
     h.batch.input({ dataset: { batchRefineField: 'prompt' }, value: '减少装饰' });
     await h.action('refine-send'); await h.action('pick-directory');
+    await new Promise(setImmediate);
     const pending = h.action('refine-generate');
     for (let n = 0; n < 40 && !release; n++) await Promise.resolve();
     assert.equal(typeof release, 'function', 'reached deferred stage');
     h.input('resultVersionId', 'v2'); release(); await pending;
     assert.equal(h.batch.current().resultVersionId, 'v2');
     assert.equal(h.batch.current().prepared, null);
-    const forbidden = stage === 'dialog' ? 'project.material.refinement.apply' : stage === 'project.material.refinement.apply' ? 'plan.confirm' : stage === 'plan.confirm' ? 'batch.prepare' : 'batch.start';
+    const forbidden = 'batch.start';
     assert.equal(h.calls.some(c => c.method === forbidden), false);
   });
 }

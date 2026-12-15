@@ -423,3 +423,27 @@ test('new batch fields and adopted/reused results survive backup restore and pro
   fs.unlinkSync(path.join(x.store().assetsDirectory, x.store().get('assets', item.currentAssetId).fileName));
   assert.equal(results(x, input.projectId, second).items[0].missing, true);
 });
+
+test('instruction overrides project by version and item in results and generation preparation', async t => {
+  const x = setup(t), input = await x.ready(2), version = x.store().get('planVersions', input.versionId);
+  const projectRow = x.store().get('projects', input.projectId), materialBatchId = projectRow.activeBatchId, batch = projectRow.materialBatches.find(row => row.id === materialBatchId);
+  const prompt = '第一项的持久化修改指令';
+  batch.instructionOverrides = [{ versionId: version.id, itemId: 'item-1', finalPrompt: prompt, sourceTaskId: 'refinement-task', updatedAt: '2026-12-11T00:00:00.000Z' }];
+  x.store().put('projects', projectRow);
+
+  const projected = x.invoke('batch.results', { projectId: input.projectId, materialBatchId, versionId: version.id });
+  assert.equal(projected.items.find(row => row.itemId === 'item-1').instruction.finalPrompt, prompt);
+  assert.equal(projected.items.find(row => row.itemId === 'item-2').instruction.finalPrompt, version.items[1].finalPrompt);
+
+  const preview = await x.invoke('batch.prepare', { ...input, materialBatchId, itemIds: ['item-2'], versionMode: 'selected' });
+  assert.equal(preview.items.find(row => row.itemId === 'item-1').finalPrompt, prompt);
+  assert.equal(preview.items.find(row => row.itemId === 'item-2').finalPrompt, version.items[1].finalPrompt);
+
+  const next = x.invoke('plan.update', { projectId: input.projectId, materialBatchId, commonRequirements: '第二版本公共要求' });
+  x.invoke('plan.confirm', { projectId: input.projectId, materialBatchId, versionId: next.id, modelBindingId: x.image.id });
+  const nextResults = x.invoke('batch.results', { projectId: input.projectId, materialBatchId, versionId: next.id });
+  assert.equal(nextResults.items.find(row => row.itemId === 'item-1').instruction.finalPrompt, next.items[0].finalPrompt);
+  const nextPreview = await x.invoke('batch.prepare', { ...input, materialBatchId, versionId: next.id, itemIds: ['item-1'] });
+  assert.equal(nextPreview.items.find(row => row.itemId === 'item-1').finalPrompt, next.items[0].finalPrompt);
+  assert.equal(x.store().get('planVersions', version.id).contentChecksum, version.contentChecksum);
+});

@@ -24,6 +24,12 @@ test('IPC forwards only the safe pre-submission context rejection code', async (
   assert.equal(result.ok, false); assert.equal(result.code, 'PROJECT_CONTEXT_LIMIT'); assert.equal(result.error, '文档超过上下文预算。');
 });
 
+test('IPC labels only a confirmed local split rejection on the item chat method', async () => {
+  const x = ipc(() => { throw Object.assign(new Error('冲突'), { safe: true, code: 'MATERIAL_SPLIT_CONFLICT' }); });
+  assert.equal((await x.handle(x.event, 'project.material.chat', {})).code, 'MATERIAL_SPLIT_CONFLICT');
+  assert.equal((await x.handle(x.event, 'project.chat', {})).code, undefined);
+});
+
 test('IPC does not expose arbitrary exception codes or classify unsafe failures as definite rejection', async () => {
   for (const error of [Object.assign(new Error('secret-path'), { code: 'PROJECT_CONTEXT_LIMIT' }), Object.assign(new Error('可显示的本地错误。'), { safe: true, code: 'secret-code' })]) {
     const x = ipc(() => { throw error; }); const result = await x.handle(x.event, 'project.chat', {});

@@ -45,7 +45,7 @@ function buildFinalPrompt(common, item) {
 
 // No I/O or ID generation here. The service assigns IDs when accepting a candidate.
 // structuralErrors reject draft writes; capability/completeness errors stay visible on drafts.
-function validatePlan(candidate, { model, models = [], assets = [], expectedCount, sharedReferenceAssetIds = [], preserveFinalPrompts = false, allowIncomplete = false } = {}) {
+function validatePlan(candidate, { model, models = [], assets = [], expectedCount, sharedReferenceAssetIds = [], preserveFinalPrompts = false, allowIncomplete = false, checkImageCapabilities = true } = {}) {
   const errors = [], structuralErrors = [];
   const add = (itemIndex, field, message, structural = true) => {
     const error = { itemIndex, field, message };
@@ -99,14 +99,14 @@ function validatePlan(candidate, { model, models = [], assets = [], expectedCoun
     const finalPrompt = preserveFinalPrompts ? prompt : buildFinalPrompt(commonRequirements, { finalPrompt: prompt });
     if (finalPrompt.length > 32000) add(index, 'finalPrompt', '合成后的完整提示词最多 32000 字符，请缩小范围。');
     const size = stringField(row.size, 'size', index, 100);
-    if (!capableModels.some(value => value.sizes?.includes(size))) add(index, 'size', '尺寸尚未映射到可用图片模型支持的尺寸。', false);
+    if (checkImageCapabilities && !capableModels.some(value => value.sizes?.includes(size))) add(index, 'size', '尺寸尚未映射到可用图片模型支持的尺寸。', false);
     if (row.count !== 1) add(index, 'count', '每条指令的 count 必须为 1。');
     const refs = row.referenceAssetIds === undefined ? sharedReferenceAssetIds : row.referenceAssetIds;
     const validRefs = Array.isArray(refs) && refs.length <= 4 && new Set(refs).size === refs.length && refs.every(ref => typeof ref === 'string' && ID.test(ref));
     if (!validRefs) add(index, 'referenceAssetIds', '每条指令最多引用 4 张不同的参考图，引用 ID 必须有效。');
     else {
       if (refs.some(ref => !assetMap.has(ref) || assetMap.get(ref).missing)) add(index, 'referenceAssetIds', '参考素材不存在或文件已丢失。', false);
-      if (refs.length && !capableModels.some(value => value.referenceImages && value.sizes?.includes(size))) add(index, 'referenceAssetIds', '所选尺寸的图片模型不支持参考图。', false);
+      if (checkImageCapabilities && refs.length && !capableModels.some(value => value.referenceImages && value.sizes?.includes(size))) add(index, 'referenceAssetIds', '所选尺寸的图片模型不支持参考图。', false);
     }
     return { ...(typeof row.itemId === 'string' ? { itemId: row.itemId } : {}), number: row.number, name, group, scene, ...metadata,
       finalPrompt, size, count: row.count, referenceAssetIds: validRefs ? [...refs] : [] };

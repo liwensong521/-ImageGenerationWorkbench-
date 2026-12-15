@@ -66,7 +66,15 @@ test('editing local historical draft retains its original list and frozen materi
   assert.ok(f.invoke('plan.confirm', { ...f.scope(p), versionId: next.id, modelBindingId: f.image.id }).confirmedAt);
 });
 test('backup preserves blank local drafts and rejects duplicate creation request IDs', async t => {
-  const f = fixture(t), p = f.seed(); f.create(p); f.create(p);
+  const f = fixture(t), p = f.seed(), first = f.create(p);
+  const unchanged = f.store().exportData();
+  assert.throws(() => f.create(p), /已有图片指令文档/);
+  assert.deepEqual(f.store().exportData(), unchanged);
+  const other = f.invoke('project.batch.create', { ...f.scope(p), requestId: requestId() });
+  f.store().put('projects', { ...other, materials: p.materials, materialsRevision: 1, expectedCount: 1 });
+  const second = f.create(f.get(p.id));
+  assert.notEqual(first.materialListId, second.materialListId);
+  assert.equal(second.version, first.version + 1);
   const destination = path.join(f.outputDirectory, 'blank-drafts');
   await createBackup({ store: f.store(), destination });
   const before = f.store().exportData(); await restoreBackup({ store: f.store(), source: destination }); assert.deepEqual(f.store().exportData(), before);
@@ -82,5 +90,8 @@ test('editing a legacy document cannot invent a current reply-history link', asy
  delete original.materialListId; f.store().put('planVersions', original);
  const next = f.invoke('plan.update', { ...f.scope(p), versionId: original.id, itemId: 'cover', changes: { finalPrompt: '白色桌面' } });
  assert.equal(next.materialListId ?? null, null); assert.deepEqual(next.materialSnapshot, original.materialSnapshot);
+ assert.equal(next.version, original.version);
+ assert.deepEqual(f.invoke('plan.list', f.scope(p)), [next]);
+ assert.throws(() => f.create(p), /已有图片指令文档/);
  await createBackup({ store: f.store(), destination: path.join(f.outputDirectory, 'legacy-document') });
 });

@@ -21,22 +21,29 @@ function fixture(t) {
   return f;
 }
 
-// A server that overwrites only project.materials loses V1 and collapses identical replies.
-test('each materials reply saves a complete numbered snapshot; discussion and plan-only replies do not', async t => {
+function seedHistoricalList(f, id, historical, number = 2) {
+  const p = f.store().get('projects', id);
+  const lists = [...p.materialLists, { ...structuredClone(historical), id: crypto.randomUUID(), number }];
+  f.store().put('projects', { ...p, materialLists: lists,
+    materialBatches: p.materialBatches.map(b => b.id === p.activeBatchId ? { ...b, materialLists: lists } : b) });
+  return lists.at(-1).id;
+}
+
+test('materials replies update the same numbered live list; identical and plan-only replies do not add lists', async t => {
   const f = fixture(t), p = f.project();
   assert.deepEqual(p.materialLists, []);
   const first = await f.reply(p.id, { reply: '第一份', materials: rows(['封面', '细节']) });
+  const firstListId = f.get(p.id).activeMaterialListId;
   await f.reply(p.id, { reply: '第二份', materials: rows(['新封面', '新细节']) });
   await f.reply(p.id, { reply: '相同内容', materials: rows(['新封面', '新细节']) });
   await f.reply(p.id, { reply: '讨论' });
   await f.reply(p.id, { reply: '文档', plan: candidate({ items: candidate().items.map((item, i) => ({ ...item, name: ['新封面', '新细节'][i] })) }) });
   const saved = f.get(p.id);
-  assert.deepEqual(saved.materialLists.map(v => v.number), [1, 2, 3]);
-  assert.deepEqual(saved.materialLists[0].materials.map(r => r.name), ['封面', '细节']);
-  assert.deepEqual(saved.materialLists[1].materials.map(r => r.name), ['新封面', '新细节']);
+  assert.deepEqual(saved.materialLists.map(v => v.number), [1]);
+  assert.deepEqual(saved.materialLists[0].materials.map(r => r.name), ['新封面', '新细节']);
   assert.equal(saved.materialLists[0].sourceTaskId, first.id);
   assert.deepEqual(Object.keys(saved.materialLists[0]).sort(), ['createdAt', 'id', 'materials', 'number', 'sourceTaskId']);
-  assert.equal(saved.activeMaterialListId, saved.materialLists[2].id);
+  assert.equal(saved.activeMaterialListId, firstListId);
   assert.equal(f.store().list('planVersions')[0].materialListId, saved.activeMaterialListId);
   f.reopen();
   assert.deepEqual(f.get(p.id).materialLists, saved.materialLists);
@@ -49,10 +56,10 @@ test('switch restores snapshot selection, increments revision even for identical
   saved = f.invoke('project.materials.update', { projectId: p.id, revision: saved.materialsRevision, selectedIds: ['detail'], confirm: true });
   assert.equal(saved.materialLists.length, 1);
   assert.deepEqual(saved.materialLists[0].materials.map(r => r.selected), [false, true]);
-  await f.reply(p.id, { reply: '二', materials: rows(['新封面', '新细节']) });
-  await f.reply(p.id, { reply: '三', materials: rows(['新封面', '新细节']) });
+  const v2 = seedHistoricalList(f, p.id, { ...saved.materialLists[0],
+    materials: rows(['新封面', '新细节']).map(row => ({ ...row, selected: true })) });
   saved = f.get(p.id);
-  const v2 = saved.materialLists[1].id, rev = saved.materialsRevision;
+  const rev = saved.materialsRevision;
   saved = f.select(saved, v2);
   assert.equal(saved.materialsRevision, rev + 1);
   assert.equal(saved.materialsConfirmedRevision, null);
@@ -170,14 +177,17 @@ async function generateCover(f, p) {
   assert.equal(f.invoke('batch.results', { projectId: p.id }).items.find(i => i.itemId === 'cover').status, 'succeeded');
 }
 
-test('valid generated items stay in full history but default off; mixed plan excludes only them; manual reselection works', async t => {
+test('valid generated items retain their current prompt and default off; manual reselection works', async t => {
   const f = fixture(t), p = f.project(); await generateCover(f, p);
   const first = f.get(p.id).materialLists[0].id;
+  const original = f.invoke('plan.get', { projectId: p.id });
   await f.reply(p.id, { reply: '新清单和文档', materials: rows(['封面', '细节']), plan: candidate() });
   let saved = f.get(p.id);
   assert.deepEqual(saved.materials.map(r => [r.id, r.selected]), [['cover', false], ['detail', true]]);
   const version = f.store().get('planVersions', saved.draftVersionId);
-  assert.deepEqual(version.items.map(i => i.itemId), ['detail']); assert.equal(version.expectedCount, 1);
+  assert.deepEqual(version.items.map(i => i.itemId), ['cover', 'detail']);
+  assert.equal(version.items[0].finalPrompt, original.items[0].finalPrompt);
+  assert.equal(version.expectedCount, 2);
   assert.equal(version.materialListId, saved.activeMaterialListId);
   saved = f.invoke('project.materials.update', { projectId: p.id, revision: saved.materialsRevision, selectedIds: ['cover', 'detail'] });
   assert.deepEqual(saved.materialLists.at(-1).materials.map(r => r.selected), [true, true]);
@@ -198,7 +208,7 @@ test('all-generated reply saves the full list and readable empty selection witho
   const f = fixture(t), p = f.project(); await generateCover(f, p);
   const before = f.store().list('planVersions').length;
   const task = await f.reply(p.id, { reply: '完成', materials: rows(['封面']), plan: candidate({ expectedCount: 1, items: [candidate().items[0]] }) });
-  assert.equal(f.get(p.id).materialLists.length, 2);
+  assert.equal(f.get(p.id).materialLists.length, 1);
   assert.deepEqual(f.get(p.id).materials.map(r => [r.id, r.selected]), [['cover', false]]);
   assert.equal(f.store().list('planVersions').length, before);
   assert.match(f.store().get('messages', task.assistantMessageId).content, /暂无选中项/);
@@ -275,7 +285,9 @@ function tamper(destination, edit) {
 test('backup roundtrip retains history and rejects forged history relations before any restore writes', async t => {
   const f = fixture(t), p = f.project();
   await f.reply(p.id, { reply: '一', materials: rows(['封面', '细节']), plan: candidate() });
-  await f.reply(p.id, { reply: '二', materials: rows(['新封面']) });
+  const listed = f.get(p.id);
+  const old = seedHistoricalList(f, p.id, { ...listed.materialLists[0], materials: rows(['新封面']).map(row => ({ ...row, selected: true })) });
+  f.select(f.get(p.id), old);
   const before = f.store().exportData(), destination = path.join(f.outputDirectory, 'history-backup');
   await createBackup({ store: f.store(), destination });
   await restoreBackup({ store: f.store(), source: destination });
@@ -323,13 +335,13 @@ for (const [name, mutate] of [
   assert.deepEqual(f.store().exportData(), before);
 });
 
-test('identical reply after material confirmation clears obsolete confirmation and remains backupable', async t => {
+test('identical reply does not invalidate confirmation for an unchanged current list', async t => {
  const f = fixture(t), p = f.project();
  await f.reply(p.id, { reply: 'first', materials: rows(['封面']) });
  let saved = f.get(p.id);
  saved = f.invoke('project.materials.update', { projectId: p.id, revision: saved.materialsRevision, selectedIds: ['cover'], confirm: true });
  await f.reply(p.id, { reply: 'same', materials: rows(['封面']) });
- const next = f.get(p.id); assert.equal(next.materialsRevision, saved.materialsRevision + 1); assert.equal(next.materialsConfirmedRevision, null);
+ const next = f.get(p.id); assert.equal(next.materialsRevision, saved.materialsRevision); assert.equal(next.materialsConfirmedRevision, saved.materialsConfirmedRevision);
  await createBackup({ store: f.store(), destination: path.join(f.outputDirectory, 'same-list') });
 });
 

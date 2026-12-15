@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { setup, candidate } = require('./helpers/batch.cjs');
+const { setup, candidate, PNG } = require('./helpers/batch.cjs');
 const { createBackup, restoreBackup } = require('../core/backup.cjs');
 const getProject = (x, id) => x.invoke('project.get', { id });
 const send = (x, input, extra = {}) => x.invoke('project.material.chat', { ...input, requestId: crypto.randomUUID(), modelBindingId: x.chat.id, prompt: '只把花瓶改为蓝色', ...extra });
@@ -60,27 +60,139 @@ test('refinement carries adopted image and actual prompt, persists two isolated 
   assert.ok(!JSON.stringify(requests[3].messages).includes('完整新指令'));
 });
 
-test('apply changes only the chosen item in a new draft and is idempotent without replacing adopted outputs', async t => {
+test('apply changes only the chosen item in the current confirmed document and is idempotent without replacing adopted outputs', async t => {
   const x = setup(t, { chat: async () => ({ text: JSON.stringify({ reply: '蓝色建议', finalPrompt: '蓝色花瓶，保留构图与柔和光线' }) }) });
   const input = await ready(x), before = x.store().exportData();
   const task = send(x, input); await x.idle();
   const version = apply(x, input, task);
-  assert.equal(version.confirmedAt, null); assert.equal(version.materialBatchId, input.materialBatchId);
+  assert.ok(version.confirmedAt); assert.equal(version.materialBatchId, input.materialBatchId);
   assert.equal(version.items[0].finalPrompt, '蓝色花瓶，保留构图与柔和光线');
   const base = before.tables.planVersions.find(v => v.id === input.versionId);
   assert.deepEqual({ ...version.items[0], finalPrompt: base.items[0].finalPrompt }, base.items[0]);
   assert.deepEqual(version.items[1], base.items[1]); assert.equal(version.commonRequirements, base.commonRequirements);
-  assert.deepEqual(x.store().get('planVersions', base.id), base);
+  assert.equal(version.version, base.version); assert.equal(version.supersedes, base.id);
+  assert.deepEqual(x.invoke('plan.list', { projectId: input.projectId, materialBatchId: input.materialBatchId }), [version]);
+  assert.deepEqual(x.store().get('planVersions', base.id), { ...base, supersededBy: version.id, supersededAt: version.confirmedAt });
   assert.equal(apply(x, input, task).id, version.id); assert.equal(x.store().list('planVersions').length, 2);
   const p = getProject(x, input.projectId), old = before.tables.projects[0];
-  assert.equal(p.materialBatches.length, 1); assert.equal(p.confirmedVersionId, old.confirmedVersionId);
+  assert.equal(p.materialBatches.length, 1); assert.equal(p.confirmedVersionId, version.id);
   assert.deepEqual(p.materials, old.materials); assert.deepEqual(p.resultSelections, old.resultSelections);
   for (const table of ['assets', 'batchRuns', 'batchOutputs']) assert.deepEqual(x.store().list(table), before.tables[table]);
   x.invoke('plan.confirm', { projectId: input.projectId, materialBatchId: input.materialBatchId, versionId: version.id, modelBindingId: x.image.id });
   const run = await x.invoke('batch.start', { ...input, requestId: 'refined-single-run', versionId: version.id, itemIds: [input.itemId], force: true }); await x.idle();
   assert.equal(run.items.length, 1); assert.equal(run.items[0].finalPrompt, version.items[0].finalPrompt);
   assert.equal(apply(x, input, task).id, version.id); // Lost generation receipt after confirmation remains an idempotent retry.
-  assert.equal(x.invoke('batch.results', input).items[1].currentOutputId, input.items[1].currentOutputId);
+  assert.equal(x.invoke('batch.results', { ...input, versionId: version.id }).items[1].currentOutputId, input.items[1].currentOutputId);
+});
+
+test('manual reviewed prompt edits are scoped, atomic and replayable without a visible version or history rewrite', async t => {
+  const x = setup(t, { chat: async () => ({ text: JSON.stringify({ reply: '建议', finalPrompt: 'AI 蓝色' }) }) });
+  const input = await ready(x), { projectId, materialBatchId, versionId, itemId } = input;
+  const scope = { projectId, materialBatchId, versionId }, ids = [itemId];
+  const start = { ...input, itemIds: ids, forceItemIds: ids };
+  const original = x.store().get('planVersions', versionId), originalRun = x.store().get('batchRuns', input.runId);
+  const task = send(x, input); await x.idle();
+  await x.invoke('batch.start', { ...start, requestId: 'ai-before-manual', refinementTaskId: task.id }); await x.idle();
+  const aiRedo = await x.invoke('batch.start', { ...start, requestId: 'ai-redo' }); await x.idle();
+  assert.equal(aiRedo.items[0].finalPrompt, 'AI 蓝色');
+  const row = { itemId, basePrompt: 'AI 蓝色', finalPrompt: '手动改成绿色' };
+  const edit = { ...start, manualPrompts: [row] };
+  const before = x.store().exportData(), calls = x.calls.length;
+  await assert.rejects(x.invoke('batch.start', { ...edit, requestId: 'no-review' }), /审阅/);
+  await assert.rejects(x.invoke('batch.review', { ...edit, forceItemIds: [] }), /审阅/);
+  await assert.rejects(x.invoke('batch.review', { ...edit, manualPrompts: [{ ...row, itemId: 'item-2' }] }), /范围/);
+  await assert.rejects(x.invoke('batch.review', { ...edit, manualPrompts: [{ ...row, basePrompt: 'old' }] }), /已变化/);
+  await assert.rejects(x.invoke('batch.review', { ...edit, refinementTaskId: task.id }), /审阅/);
+  const preview = await x.invoke('batch.review', edit);
+  assert.equal(preview.requestCount, 1); assert.equal(preview.items[0].finalPrompt, row.finalPrompt);
+  const approved = { ...edit, previewKey: preview.previewKey, requestId: 'manual-reviewed' };
+  await assert.rejects(x.invoke('batch.start', { ...approved, manualPrompts: [{ ...row, finalPrompt: 'stale' }] }), /预览/);
+  assert.deepEqual(x.store().exportData(), before); assert.equal(x.calls.length, calls);
+  const run = await x.invoke('batch.start', approved); await x.idle();
+  assert.equal((await x.invoke('batch.start', { ...approved, requestId: 'duplicate' })).id, run.id);
+  assert.equal(x.calls.length, calls + 1); assert.equal(x.calls.at(-1).prompt, row.finalPrompt);
+  assert.equal(run.planVersionId, versionId); assert.equal(run.planVersion, 1); assert.equal(run.items.length, 1);
+  const out = x.store().list('batchOutputs').find(output => output.runId === run.id);
+  const root = path.dirname(path.dirname(out.actualPath));
+  assert.match(fs.readFileSync(path.join(root, '图片指令文档-v1.md'), 'utf8'), /手动改成绿色/);
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'generation-manifest.json'), 'utf8'));
+  assert.equal(manifest.contentChecksum, original.contentChecksum); assert.match(manifest.executionChecksum, /^[a-f0-9]{64}$/);
+  assert.deepEqual(x.store().get('planVersions', versionId), original); assert.deepEqual(x.store().get('batchRuns', input.runId), originalRun);
+  const results = x.invoke('batch.results', scope).items;
+  assert.equal(results[0].instruction.finalPrompt, row.finalPrompt); assert.equal(results[0].currentOutputId, input.outputId);
+  assert.deepEqual(results[1], input.items[1]); assert.deepEqual(x.invoke('plan.list', scope), [original]);
+  const redraw = await x.invoke('batch.start', { ...start, requestId: 'redraw-manual' }); await x.idle();
+  assert.equal(redraw.items[0].finalPrompt, row.finalPrompt);
+  const next = { ...start, manualPrompts: [{ ...row, basePrompt: row.finalPrompt, finalPrompt: '第二次手动编辑' }] };
+  const nextReview = await x.invoke('batch.review', next);
+  const last = await x.invoke('batch.start', { ...next, requestId: 'manual-again', previewKey: nextReview.previewKey }); await x.idle();
+  const redo = await x.invoke('batch.redo', { runId: run.id, itemId, requestId: 'historical-manual' }); await x.idle();
+  assert.equal(redo.items[0].finalPrompt, row.finalPrompt);
+  const destination = path.join(x.outputDirectory, 'manual-edit-backup');
+  await createBackup({ store: x.store(), destination }); await restoreBackup({ store: x.store(), source: destination }); x.reopen();
+  assert.equal(x.invoke('batch.results', scope).items[0].instruction.finalPrompt, '第二次手动编辑');
+  assert.equal(x.store().get('batchRuns', redraw.id).items[0].finalPrompt, row.finalPrompt);
+  for (const [index, mutation] of [
+    tables => { tables.projects[0].materialBatches[0].instructionOverrides[0].sourceRunId = run.id; },
+    tables => { tables.batchRuns.find(r => r.id === last.id).items[0].finalPrompt = 'forged'; },
+    tables => { tables.batchRuns.find(r => r.id === run.id).reviewedPreviewKey = ''; },
+    tables => { tables.batchRuns.find(r => r.id === redraw.id).items[0].promptSource.sourceRunId = last.id; },
+  ].entries()) {
+    const tampered = path.join(x.outputDirectory, 'manual-forged-' + index);
+    fs.cpSync(destination, tampered, { recursive: true }); rewriteBackup(tampered, mutation);
+    await assert.rejects(restoreBackup({ store: x.store(), source: tampered }), /备份/);
+  }
+});
+
+test('generating a refinement suggestion keeps the original version and stores its prompt only in the new image request', async t => {
+  const prompt = '蓝色花瓶，保留构图与柔和光线';
+  const x = setup(t, {
+    chat: async () => ({ text: JSON.stringify({ reply: '蓝色建议', finalPrompt: prompt }) }),
+    generate: async request => {
+      if (request.prompt === prompt) throw Object.assign(new Error('controlled unknown outcome'), { uncertain: true, safe: true });
+      return { images: [{ bytes: PNG }] };
+    },
+  });
+  const input = await ready(x), original = input.items[0].currentOutput;
+  const materialBatchId = getProject(x, input.projectId).activeBatchId;
+  input.materialBatchId = materialBatchId;
+  const task = send(x, input); await x.idle();
+  const oneItemPayload = { ...input, itemIds: [input.itemId], forceItemIds: [input.itemId], refinementTaskId: task.id };
+  await assert.rejects(x.invoke('batch.prepare', { ...oneItemPayload, itemIds: ['item-2'], forceItemIds: ['item-2'] }), /单张图片/);
+  const preview = await x.invoke('batch.prepare', oneItemPayload);
+  assert.equal(preview.versionId, input.versionId);
+  assert.equal(preview.items.find(row => row.itemId === input.itemId).finalPrompt, prompt);
+  const versionsBefore = x.store().list('planVersions'), versionChecksum = x.store().get('planVersions', input.versionId).contentChecksum;
+  const run = await x.invoke('batch.start', { ...oneItemPayload, requestId: 'refinement-one-off' });
+  await x.idle();
+  const savedRun = x.store().get('batchRuns', run.id);
+  assert.equal(savedRun.planVersionId, input.versionId);
+  assert.equal(savedRun.refinementTaskId, task.id);
+  assert.equal(savedRun.items[0].finalPrompt, prompt);
+  assert.equal(savedRun.modelSnapshot.modelId, x.image.modelId);
+  assert.equal(savedRun.items[0].status, 'uncertain');
+  assert.equal(x.store().list('planVersions').length, versionsBefore.length);
+  assert.equal(x.store().get('planVersions', input.versionId).contentChecksum, versionChecksum);
+  assert.equal(x.store().get('planVersions', input.versionId).items[0].finalPrompt, original.snapshot.prompt);
+  assert.ok(x.store().get('batchOutputs', original.id));
+  assert.equal(x.store().get('batchOutputs', original.id).id, original.id);
+  const storedBatch = x.store().get('projects', input.projectId).materialBatches.find(row => row.id === input.materialBatchId);
+  const overrides = storedBatch.instructionOverrides || [];
+  const storedOverride = overrides.find(row => row.versionId === input.versionId && row.itemId === input.itemId);
+  assert.deepEqual({ versionId: storedOverride.versionId, itemId: storedOverride.itemId, finalPrompt: storedOverride.finalPrompt, sourceTaskId: storedOverride.sourceTaskId },
+    { versionId: input.versionId, itemId: input.itemId, finalPrompt: prompt, sourceTaskId: task.id });
+  assert.equal(storedBatch.instructionOverrides.length, 1);
+  const results = x.invoke('batch.results', { projectId: input.projectId, materialBatchId: input.materialBatchId, versionId: input.versionId });
+  assert.equal(results.items.find(row => row.itemId === input.itemId).instruction.finalPrompt, prompt);
+  assert.equal(results.items.find(row => row.itemId === 'item-2').instruction.finalPrompt, versionsBefore[0].items[1].finalPrompt);
+  const updatedAt = storedOverride.updatedAt;
+  const runCountBefore = x.store().list('batchRuns').length;
+  await assert.rejects(x.invoke('batch.start', { ...oneItemPayload, requestId: 'refinement-blocked-by-uncertain' }), /核对/);
+  assert.equal(x.store().get('projects', input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].updatedAt, updatedAt);
+  assert.equal(x.store().list('batchRuns').length, runCountBefore);
+  x.reopen();
+  assert.equal(x.store().get('projects', input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].finalPrompt, prompt);
+  assert.equal(x.store().get('batchRuns', run.id).items[0].finalPrompt, prompt);
 });
 
 test('an applied suggestion cannot rewind a subsequent draft or supersede a newer discussion', async t => {
@@ -213,12 +325,52 @@ test('refinement of a reused output isolates the target item and survives deleti
   assert.equal(apply(x, target, task).id, draft.id);
 });
 
+test('backup restores an applied refinement at v2 without reviving deleted v1', async t => {
+  const x = setup(t, { chat: async () => ({ text: JSON.stringify({ reply: '建议', finalPrompt: 'v2 上的新完整指令' }) }) });
+  const input = await ready(x, 1), firstVersion = x.store().get('planVersions', input.versionId);
+  const secondVersion = x.invoke('plan.update', { projectId: input.projectId, materialBatchId: input.materialBatchId, versionId: firstVersion.id, commonRequirements: '第二个版本' });
+  x.invoke('plan.confirm', { projectId: input.projectId, materialBatchId: input.materialBatchId, versionId: secondVersion.id, modelBindingId: x.image.id });
+  const run = await x.invoke('batch.start', { ...input, versionId: secondVersion.id, requestId: 'base-v2-image' }); await x.idle();
+  const result = x.invoke('batch.results', { projectId: input.projectId, materialBatchId: input.materialBatchId, versionId: secondVersion.id }).items[0];
+  const scoped = { ...input, versionId: secondVersion.id, itemId: result.itemId, outputId: result.currentOutputId };
+  x.invoke('plan.delete', { projectId: input.projectId, materialBatchId: input.materialBatchId, versionId: firstVersion.id, confirm: true });
+  const task = send(x, scoped); await x.idle();
+  const applied = apply(x, scoped, task);
+  assert.equal(applied.version, secondVersion.version);
+  assert.ok(applied.version > firstVersion.version);
+  const destination = path.join(x.outputDirectory, 'refinement-reused-lower-version');
+  await createBackup({ store: x.store(), destination });
+  await restoreBackup({ store: x.store(), source: destination }); x.reopen();
+  assert.equal(x.store().get('planVersions', applied.id).sourceTaskId, task.id);
+  assert.equal(x.store().get('planVersions', applied.id).version, secondVersion.version);
+  assert.equal(apply(x, scoped, task).id, applied.id);
+});
 test('backup roundtrips refinement discussion and apply links, rejecting forged relationships atomically', async t => {
   const x = setup(t, { chat: async () => ({ text: JSON.stringify({ reply: '建议', finalPrompt: '备份完整指令' }) }) }), input = await ready(x);
+  const otherTask = send(x, { ...input, itemId: 'item-2', outputId: input.items[1].currentOutputId }); await x.idle();
   const task = send(x, input); await x.idle(); const version = apply(x, input, task);
+  const anotherVersion = x.invoke('plan.update', { projectId: input.projectId, materialBatchId: input.materialBatchId, versionId: version.id, commonRequirements: '另一个版本' });
+  x.invoke('project.batch.create', { projectId: input.projectId, materialBatchId: input.materialBatchId, requestId: 'override-other-batch' });
+  const otherBatchVersion = x.apply(input.projectId);
+  const foreignProject = x.project(), foreignVersion = x.apply(foreignProject.id);
+  const project = x.store().get('projects', input.projectId), batch = project.materialBatches.find(row => row.id === input.materialBatchId);
+  batch.instructionOverrides = [{ versionId: input.versionId, itemId: input.itemId, finalPrompt: '备份完整指令', sourceTaskId: task.id, updatedAt: '2026-12-11T00:00:00.000Z' }];
+  x.store().put('projects', project);
   const destination = path.join(x.outputDirectory, 'refinement-good'); await createBackup({ store: x.store(), destination });
   await restoreBackup({ store: x.store(), source: destination }); x.reopen();
-  assert.equal(reply(x, task).refinement.finalPrompt, '备份完整指令'); assert.equal(apply(x, input, task).id, version.id);
+  assert.equal(reply(x, task).refinement.finalPrompt, '备份完整指令');
+  assert.equal(x.store().get('projects', input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].finalPrompt, '备份完整指令');
+
+  const legacy = path.join(x.outputDirectory, 'refinement-legacy-override');
+  fs.cpSync(destination, legacy, { recursive: true });
+  rewriteBackup(legacy, tables => {
+    const row = tables.projects.find(row => row.id === input.projectId);
+    delete row.instructionOverrides;
+    for (const materialBatch of row.materialBatches) delete materialBatch.instructionOverrides;
+  });
+  await restoreBackup({ store: x.store(), source: legacy }); x.reopen();
+  assert.deepEqual(x.store().get('projects', input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides, undefined);
+
   const mutations = [
     tables => { tables.tasks.find(row => row.id === task.id).itemId = 'item-2'; },
     tables => { tables.tasks.find(row => row.id === task.id).snapshot.refinement.outputId = input.items[1].currentOutputId; },
@@ -229,12 +381,319 @@ test('backup roundtrips refinement discussion and apply links, rejecting forged 
     tables => { tables.messages.find(row => row.id === task.assistantMessageId).refinement.outputId = input.items[1].currentOutputId; },
     tables => { delete tables.tasks.find(row => row.id === task.id).snapshot.refinement; },
     tables => { tables.planVersions.find(row => row.id === version.id).sourceTaskId = tables.tasks[0].id; },
+    tables => { tables.projects.find(row => row.id === input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].itemId = 'absent-item'; },
+    tables => { tables.projects.find(row => row.id === input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].versionId = anotherVersion.id; },
+    tables => { tables.projects.find(row => row.id === input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].versionId = otherBatchVersion.id; },
+    tables => { tables.projects.find(row => row.id === input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].versionId = foreignVersion.id; },
+    tables => { tables.projects.find(row => row.id === input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].sourceTaskId = otherTask.id; },
+    tables => { tables.projects.find(row => row.id === input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].finalPrompt = '伪造覆盖指令'; },
+    tables => { const rows = tables.projects.find(row => row.id === input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides; rows.push({ ...rows[0] }); },
+    tables => { delete tables.projects.find(row => row.id === input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].versionId; },
+    tables => { tables.projects.find(row => row.id === input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].finalPrompt = ' '.repeat(32001); },
+    tables => { tables.projects.find(row => row.id === input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].finalPrompt = '   '; },
+    tables => { tables.projects.find(row => row.id === input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].updatedAt = 0; },
+    tables => { tables.projects.find(row => row.id === input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides[0].unexpected = true; },
+    tables => { tables.projects.find(row => row.id === input.projectId).materialBatches.find(row => row.id === input.materialBatchId).instructionOverrides = null; },
   ];
   for (const [index, mutation] of mutations.entries()) {
     const tampered = path.join(x.outputDirectory, `refinement-tampered-${index}`);
     fs.cpSync(destination, tampered, { recursive: true }); rewriteBackup(tampered, mutation);
     const before = x.store().exportData();
-    await assert.rejects(restoreBackup({ store: x.store(), source: tampered }), /备份|修改|关联|指令/);
+    await assert.rejects(restoreBackup({ store: x.store(), source: tampered }), /备份|修改|关联|指令|覆盖/);
     assert.deepEqual(x.store().exportData(), before);
   }
+});
+
+test('only explicit current-item split instructions grant a bounded structural edit', () => {
+  const { splitCount } = require('../core/material-split.cjs');
+  const name = '头像品质圆框系列';
+  for (const phrase of ['那你能直接拆成三个素材条目吗', '拆成３项', '直接把“头像品质圆框系列”拆成3张图', '请将这个素材拆分为3个独立条目']) {
+    assert.equal(splitCount(phrase, name), 3, phrase);
+  }
+  for (const phrase of ['能不能拆成三个素材条目', '能拆成三个吗？', '先不要拆成三个素材条目', '把另一个系列拆成三个素材条目', '如果拆成3项，效果如何？', '“直接拆成3项”', '讨论一下拆成三张图', '拆成三个素材条目之前先问我', '就按这个生成']) {
+    assert.equal(splitCount(phrase, name), 0, phrase);
+  }
+});
+
+test('unsolicited, incomplete, duplicate or mis-scoped split replies do not apply or offer single image generation', async t => {
+  const parts = ['甲', '乙', '丙'].map(name => ({ name, scene: '画面' + name, finalPrompt: '只画' + name }));
+  let result;
+  const x = setup(t, { chat: async () => ({ text: JSON.stringify(result) }) });
+  const input = await ready(x), before = x.store().exportData().tables;
+  for (const [prompt, splitItems, extra] of [
+    ['看看是否可以拆', parts], ['直接拆成三项', parts.slice(1)], ['直接拆成三项', [parts[0], parts[0], parts[2]]],
+    ['直接拆成三项', parts, { finalPrompt: '改动当前单图' }],
+    ['直接拆成三项', [parts[0], parts[1], { ...parts[2], itemId: 'item-2' }]],
+  ]) {
+    result = { reply: '已处理', splitItems, ...extra };
+    const task = send(x, input, { prompt }); await x.idle();
+    const message = reply(x, task);
+    assert.equal(message.refinement, undefined); assert.equal(message.materialSplit, undefined);
+    if (prompt.includes('直接')) assert.match(message.content, /未拆分/);
+    for (const table of ['projects', 'planVersions', 'batchOutputs', 'batchRuns', 'assets']) assert.deepEqual(x.store().list(table), before[table]);
+  }
+  assert.throws(() => send(x, input, { prompt: '直接拆成200项' }), /200 项/);
+});
+
+test('a late split cannot overwrite a newer handoff or inventory', async t => {
+  let release, started;
+  const gate = new Promise(done => { started = done; });
+  const x = setup(t, { chat: async () => new Promise(resolve => { release = resolve; started(); }) });
+  const input = await ready(x);
+  const task = send(x, input, { prompt: '直接拆成两条素材' }); await gate;
+  const { projectId, materialBatchId, versionId } = input;
+  let newer;
+  try {
+    newer = x.invoke('plan.update', { projectId, materialBatchId, versionId, itemId: 'item-2', changes: { finalPrompt: '保留我的修改' } });
+  } finally {
+    release({ text: JSON.stringify({ reply: '准备好了', splitItems: ['A', 'B'].map(name => ({ name, scene: name, finalPrompt: '单独绘制' + name })) }) });
+  }
+  await x.idle();
+  assert.match(reply(x, task).content, /未拆分/);
+  assert.equal(getProject(x, input.projectId).draftVersionId, newer.id);
+  assert.equal(x.store().list('planVersions').length, 2);
+  assert.equal(x.store().list('batchRuns').length, 1);
+});
+
+for (const fixture of ['deleted model', 'missing provider', 'disabled model', 'changed sizes']) {
+  test('confirmed split survives an unavailable historical image binding: ' + fixture, async t => {
+    const parts = ['金黄头像框', '淡金头像框', '深紫头像框'].map(name => ({ name, scene: name, finalPrompt: '仅绘制' + name }));
+    const requests = [];
+    const x = setup(t, { chat: async request => { requests.push(request); return { text: JSON.stringify({ reply: '已整理', splitItems: parts }) }; } });
+    const input = await ready(x), original = x.store().get('planVersions', input.versionId);
+    const { projectId, materialBatchId } = input;
+    const before = x.store().exportData().tables;
+    const provider = x.invoke('provider.save', { id: 'replacement', name: 'New', baseUrl: 'https://replacement.example.com/v1', apiKey: 'test-only-key' });
+    const chat = x.invoke('model.save', { providerId: provider.id, name: 'New chat', modelId: 'chat2', kind: 'chat', vision: true });
+    if (fixture === 'deleted model') x.invoke('model.delete', { id: x.image.id });
+    if (fixture === 'missing provider') x.store().delete('providers', x.provider.id);
+    if (fixture === 'disabled model') x.invoke('model.save', { ...x.image, enabled: false });
+    if (fixture === 'changed sizes') x.invoke('model.save', { ...x.image, sizes: ['1536x1024'] });
+    const configs = x.store().exportData().tables;
+    const task = send(x, input, { modelBindingId: chat.id, prompt: '拆成三个素材条目' });
+    await x.idle();
+    const response = reply(x, task);
+    assert.ok(response.materialSplit, response.content);
+    const next = x.invoke('plan.get', { projectId, materialBatchId });
+    assert.equal(requests.length, 1);
+    assert.equal(next.items.length, 4); assert.ok(next.confirmedAt);
+    assert.equal(next.confirmedModelBindingId, original.confirmedModelBindingId);
+    assert.deepEqual(next.validationErrors, []);
+    assert.equal(next.version, original.version);
+    assert.deepEqual(x.invoke('plan.list', { projectId, materialBatchId }), [next]);
+    assert.throws(() => x.invoke('plan.get', { projectId, versionId: original.id }), /已更新/);
+    assert.deepEqual(x.store().get('planVersions', original.id), { ...original, supersededBy: next.id, supersededAt: next.confirmedAt });
+    assert.deepEqual(x.store().list('models'), configs.models);
+    assert.deepEqual(x.store().list('providers'), configs.providers);
+    for (const table of ['assets', 'batchRuns', 'batchOutputs']) assert.deepEqual(x.store().list(table), before[table]);
+    const preview = { projectId, materialBatchId, versionId: next.id, modelBindingId: x.image.id };
+    await assert.rejects(x.invoke('batch.prepare', preview), /模型|供应商|尺寸/);
+    const replacement = x.invoke('model.save', { providerId: provider.id, name: 'New image', modelId: 'image2', kind: 'image', sizes: ['1024x1024'] });
+    const checked = await x.invoke('batch.prepare', { ...preview, modelBindingId: replacement.id });
+    assert.equal(checked.requestCount, 3); assert.equal(checked.reusableCount, 1);
+    const destination = path.join(x.outputDirectory, 'history-split');
+    await createBackup({ store: x.store(), destination }); await restoreBackup({ store: x.store(), source: destination });
+    x.reopen();
+    assert.deepEqual(x.invoke('plan.get', { projectId, materialBatchId }), next);
+    assert.deepEqual(x.invoke('plan.list', { projectId, materialBatchId }), [next]);
+    assert.deepEqual(x.store().get('planVersions', original.id), { ...original, supersededBy: next.id, supersededAt: next.confirmedAt });
+    assert.equal(x.store().list('batchRuns').length, 1);
+  });
+}
+
+test('successive in-place splits keep one v1, one list and immutable run evidence through backups, deletion and manual edits', async t => {
+  let chats = 0;
+  const x = setup(t, { chat: async () => {
+    const names = ++chats === 1 ? ['甲', '乙', '丙'] : ['丁', '戊'];
+    return { text: JSON.stringify({ reply: '拆分完成', splitItems: names.map(name => ({ name, scene: name, finalPrompt: '单独绘制' + name })) }) };
+  } });
+  const input = await ready(x), scope = { projectId: input.projectId, materialBatchId: input.materialBatchId };
+  const original = x.invoke('plan.get', scope), runs = x.store().list('batchRuns'), outputs = x.store().list('batchOutputs');
+  const first = send(x, input, { prompt: '拆成三个素材条目', requestId: 'in-place-first' }); await x.idle();
+  const revised = x.invoke('plan.get', scope), list = getProject(x, input.projectId).materialLists[0];
+  const receipt = reply(x, first);
+  assert.ok(receipt.materialSplit, receipt.content);
+  assert.equal(receipt.materialSplit.originalAssetId, input.items[0].currentAssetId);
+  assert.equal(receipt.materialSplit.originalOutputId, input.outputId);
+  assert.match(receipt.content, /素材清单 v1 和图片指令文档 v1/);
+  assert.equal(revised.version, 1); assert.equal(revised.supersedes, original.id);
+  assert.equal(list.number, 1); assert.equal(list.materials.length, 4);
+  assert.deepEqual(x.invoke('plan.list', scope), [revised]);
+  assert.equal(x.invoke('batch.results', scope).items.length, 4);
+  assert.equal(send(x, input, { prompt: '拆成三个素材条目', requestId: 'in-place-first' }).id, first.id);
+  assert.throws(() => send(x, input, { prompt: '拆成三个素材条目' }), /已更新/);
+  assert.throws(() => x.invoke('plan.update', { ...scope, versionId: original.id }), /已更新/);
+  await assert.rejects(x.invoke('batch.prepare', { ...scope, versionId: original.id, versionMode: 'selected', modelBindingId: x.image.id }), /已更新/);
+  assert.equal(chats, 1);
+  const second = send(x, { ...input, versionId: revised.id, itemId: input.items[1].itemId, outputId: input.items[1].currentOutputId },
+    { prompt: '直接拆成两条素材' }); await x.idle();
+  assert.ok(reply(x, second).materialSplit, reply(x, second).content);
+  const latest = x.invoke('plan.get', scope), project = getProject(x, input.projectId);
+  assert.equal(latest.version, 1); assert.equal(latest.items.length, 5);
+  assert.equal(latest.supersedes, revised.id);
+  assert.equal(latest.materialListId, list.id); assert.equal(project.activeMaterialListId, list.id);
+  assert.equal(project.materialLists.length, 1); assert.equal(project.materialLists[0].number, list.number);
+  assert.deepEqual(project.materialLists[0].materials.map(m => m.id), latest.items.map(item => item.itemId));
+  assert.deepEqual(x.invoke('plan.list', scope), [latest]);
+  assert.equal(x.invoke('batch.results', scope).items.filter(item => !item.currentOutputId).length, 5);
+  assert.deepEqual(x.store().list('batchRuns'), runs); assert.deepEqual(x.store().list('batchOutputs'), outputs);
+  const saved = path.join(x.outputDirectory, 'in-place-saved');
+  await createBackup({ store: x.store(), destination: saved });
+  await restoreBackup({ store: x.store(), source: saved }); x.reopen();
+  assert.deepEqual(x.invoke('plan.list', scope), [latest]);
+  assert.equal(x.store().get('batchRuns', input.runId).planChecksum, original.contentChecksum);
+  for (const [i, change] of [
+    row => { row.supersededBy = row.id; },
+    row => { row.supersededBy = original.id; },
+    row => { row.version = 99; },
+    row => { delete row.supersededAt; },
+  ].entries()) {
+    const bad = path.join(x.outputDirectory, 'bad-in-place-' + i);
+    fs.cpSync(saved, bad, { recursive: true });
+    rewriteBackup(bad, tables => change(tables.planVersions.find(row => row.id === revised.id)));
+    const before = x.store().exportData();
+    await assert.rejects(restoreBackup({ store: x.store(), source: bad }), /备份/);
+    assert.deepEqual(x.store().exportData(), before);
+  }
+  const manual = x.invoke('plan.update', { ...scope, versionId: latest.id, commonRequirements: '新文档' });
+  assert.equal(manual.version, 1); assert.equal(manual.supersedes, latest.id);
+  assert.deepEqual(x.invoke('plan.list', scope), [manual]);
+  x.invoke('plan.delete', { ...scope, versionId: manual.id, confirm: true });
+  assert.deepEqual(x.invoke('plan.list', scope), []);
+  const removed = path.join(x.outputDirectory, 'in-place-removed');
+  await createBackup({ store: x.store(), destination: removed });
+  await restoreBackup({ store: x.store(), source: removed }); x.reopen();
+  assert.deepEqual(x.invoke('plan.list', scope), []);
+  assert.equal(x.store().get('batchRuns', input.runId).planChecksum, original.contentChecksum);
+});
+
+// Recreate the persisted pre-in-place layout: an independent v2 document and
+// a second list, both created by the same paid three-way refinement task.
+async function legacySplitPair(x) {
+  const input = await ready(x), { projectId, materialBatchId, versionId } = input;
+  const store = x.store(), project = getProject(x, projectId), v1 = store.get('planVersions', versionId);
+  const rows = v1.items.map(item => ({ id: item.itemId, name: item.name, group: item.group,
+    description: item.scene, selected: true, sourceAssetIds: [] }));
+  const original = { id: 'old-list-1', number: 1, sourceTaskId: null, createdAt: v1.createdAt, materials: rows };
+  const fields = { materialLists: [original], activeMaterialListId: original.id, materials: rows,
+    materialsRevision: 1, materialsConfirmedRevision: 1, expectedCount: rows.length };
+  const batch = project.materialBatches.find(row => row.id === materialBatchId);
+  Object.assign(project, fields); Object.assign(batch, fields);
+  store.put('projects', project);
+  v1.materialListId = original.id; v1.materialsRevision = 1;
+  Object.assign(v1.materialSnapshot, { materials: rows, materialsRevision: 1, materialsConfirmedRevision: 1 });
+  store.put('planVersions', v1);
+  const first = send(x, input, { prompt: '拆成三个素材条目' }); await x.idle();
+  const receipt = reply(x, first);
+  assert.ok(receipt.materialSplit, receipt.content);
+  const task = store.get('tasks', first.id), project2 = getProject(x, projectId);
+  const v2 = store.get('planVersions', receipt.planVersionId);
+  const second = { id: 'old-list-2', number: 2, sourceTaskId: task.id, createdAt: v2.createdAt, materials: project2.materials };
+  for (const holder of [project2, project2.materialBatches.find(row => row.id === materialBatchId)]) {
+    holder.materialLists = [original, second]; holder.activeMaterialListId = second.id;
+  }
+  delete task.snapshot.refinement.split.inPlace; delete task.snapshot.refinement.split.materialListId;
+  receipt.materialSplit = { itemIds: receipt.materialSplit.itemIds };
+  delete v2.supersedes; v2.version = 2; v2.materialListId = second.id;
+  store.put('tasks', task); store.put('messages', receipt); store.put('projects', project2);
+  store.put('planVersions', v1); store.put('planVersions', v2);
+  const old = path.join(x.outputDirectory, 'pre-in-place');
+  await createBackup({ store, destination: old }); await restoreBackup({ store, source: old }); x.reopen();
+  return { input, v1, v2, original, second };
+}
+
+for (const scenario of ['delete now', 'already deleted', 'edited inventory']) {
+  test('legacy split v2 deletion followed by five-way retry: ' + scenario, async t => {
+    let chats = 0, bad = false;
+    const x = setup(t, { chat: async () => {
+      const count = ++chats === 1 ? 3 : bad ? 2 : 5;
+      return { text: JSON.stringify({ reply: '可拆分', splitItems: Array.from({ length: count }, (_, i) =>
+        ({ name: '框' + i, scene: '样式' + i, finalPrompt: '单独绘制框' + i })) }) };
+    } });
+    const { input, v1, v2, original, second } = await legacySplitPair(x);
+    const { projectId, materialBatchId } = input, scope = { projectId, materialBatchId };
+    const previous = getProject(x, projectId);
+    if (scenario === 'edited inventory') {
+      for (const holder of [previous, previous.materialBatches[0]]) {
+        holder.materials[0].description = '保留用户的后续编辑';
+        holder.materialLists[1].materials[0].description = '保留用户的后续编辑';
+      }
+      x.store().put('projects', previous);
+    }
+    x.invoke('plan.delete', { ...scope, versionId: v2.id, confirm: true });
+    const after = getProject(x, projectId);
+    if (scenario === 'edited inventory') {
+      assert.equal(after.activeMaterialListId, second.id);
+      const saved = x.store().exportData();
+      assert.throws(() => send(x, input, { prompt: '直接拆成五个素材条目' }), /当前清单缺少/);
+      assert.deepEqual(x.store().exportData(), saved);
+      assert.equal(chats, 1); return;
+    }
+    assert.equal(after.activeMaterialListId, original.id);
+    assert.deepEqual(after.materials, original.materials);
+    assert.equal(after.confirmedVersionId, v1.id);
+    if (scenario === 'already deleted') {
+      // Prior builds retired only the document, leaving list #2 active.
+      for (const holder of [after, after.materialBatches[0]]) {
+        for (const field of ['activeMaterialListId', 'materials', 'materialsRevision', 'materialsConfirmedRevision', 'expectedCount']) holder[field] = previous[field];
+      }
+      x.store().put('projects', after); x.reopen();
+      bad = true;
+      const before = getProject(x, projectId);
+      const failed = send(x, input, { prompt: '直接拆成五个素材条目' }); await x.idle();
+      assert.match(reply(x, failed).content, /未拆分/);
+      assert.deepEqual(getProject(x, projectId), before);
+      bad = false;
+    }
+    const saved = x.store().exportData().tables;
+    const retry = send(x, input, { prompt: '直接拆成五个素材条目' }); await x.idle();
+    const response = reply(x, retry);
+    assert.ok(response.materialSplit, response.content);
+    assert.equal(response.materialSplit.itemIds.length, 5);
+    assert.equal(response.materialSplit.materialListId, original.id);
+    assert.equal(response.materialSplit.originalOutputId, input.outputId);
+    const updated = getProject(x, projectId), doc = x.invoke('plan.get', scope);
+    assert.equal(updated.activeMaterialListId, original.id);
+    assert.equal(updated.materialLists.length, 2); assert.deepEqual(updated.materialLists[1], second);
+    assert.equal(doc.materialListId, original.id); assert.equal(doc.version, 1);
+    assert.equal(doc.items.length, 6); assert.equal(updated.materials.length, 6);
+    assert.deepEqual(x.invoke('plan.list', scope), [doc]);
+    assert.deepEqual(x.store().get('planVersions', v2.id), saved.planVersions.find(row => row.id === v2.id));
+    for (const table of ['assets', 'batchRuns', 'batchOutputs']) assert.deepEqual(x.store().list(table), saved[table]);
+    const destination = path.join(x.outputDirectory, 'post-legacy-retry');
+    await createBackup({ store: x.store(), destination }); await restoreBackup({ store: x.store(), source: destination }); x.reopen();
+    assert.deepEqual(x.invoke('plan.list', scope), [doc]);
+    assert.deepEqual(getProject(x, projectId).materialLists[1], second);
+  });
+}
+
+test('split rejects real conflicting drafts before a billable chat, without losing the source', async t => {
+  const x = setup(t), input = await ready(x);
+  const { projectId, materialBatchId, versionId } = input;
+  const draft = x.invoke('plan.update', { projectId, materialBatchId, versionId, itemId: input.itemId, changes: { finalPrompt: '不能覆盖这份草稿' } });
+  const before = x.store().exportData(), calls = x.calls.length;
+  assert.throws(() => send(x, input, { prompt: '拆成三个素材条目' }), err =>
+    err.code === 'MATERIAL_SPLIT_CONFLICT' && err.message.includes('未确认草稿 v' + draft.version));
+  assert.equal(x.calls.length, calls);
+  assert.deepEqual(x.store().exportData(), before);
+});
+
+test('a changed generation pointer while a split is pending prevents commitment', async t => {
+  let release, started;
+  const gate = new Promise(done => { started = done; });
+  const x = setup(t, { chat: async () => new Promise(resolve => { release = resolve; started(); }) });
+  const input = await ready(x);
+  const task = send(x, input, { prompt: '拆成三个素材条目' });
+  await gate;
+  try {
+    const project = getProject(x, input.projectId);
+    project.generationVersionId = project.functionBatches[0].generationVersionId = null;
+    x.store().put('projects', project);
+  } finally {
+    release({ text: JSON.stringify({ reply: '已准备', splitItems: ['A', 'B', 'C'].map(name => ({ name, scene: name, finalPrompt: '单独绘制' + name })) }) });
+  }
+  await x.idle();
+  assert.match(reply(x, task).content, /未拆分/);
+  assert.equal(getProject(x, input.projectId).generationVersionId, null);
+  assert.equal(x.store().list('planVersions').length, 1);
 });

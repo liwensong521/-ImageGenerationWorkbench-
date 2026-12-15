@@ -55,16 +55,16 @@ test('documents freeze source metadata and materials, and forks retain that snap
   confirm(x, other, fork); assert.equal(project(x, p.id).generationVersionId, fork.id);
 });
 
-// Catches feeding a previous document to the model and asking it to merge it.
-test('new document generation uses current selected materials without including the previous document', async t => {
+test('unchanged selected materials preserve the current instruction and require no model call', async t => {
   const x = setup(t), p = materialsFixture(x, x.project());
-  x.apply(p.id, candidate({ title: 'OLD_DOCUMENT_MUST_NOT_MERGE', items: candidate().items.map(row => ({ ...row, finalPrompt: 'OLD_DOCUMENT_MUST_NOT_MERGE' })) }));
+  const first = x.apply(p.id, candidate({ title: '当前文档', items: candidate().items.map(row => ({ ...row, finalPrompt: '保留现有提示词' })) }));
   const task = x.generate(p.id, { autoApply: true }); await x.idle();
-  assert.equal(x.store().get('tasks', task.id).status, 'succeeded');
-  assert.equal(task.snapshot.planContext.currentPlan, null);
-  assert.ok(!JSON.stringify(x.calls[0].messages).includes('OLD_DOCUMENT_MUST_NOT_MERGE'));
+  assert.equal(task.unchanged, true);
+  assert.equal(task.versionId, first.id);
+  assert.equal(x.store().list('tasks').length, 0);
+  assert.equal(x.calls.length, 0);
   const versions = x.invoke('plan.list', { projectId: p.id });
-  assert.equal(versions.length, 2); assert.deepEqual(versions.at(-1).materialSnapshot.materials.map(row => row.id), ['cover', 'detail']);
+  assert.deepEqual(versions, [first]);
   assert.equal(project(x, p.id).generationVersionId, null);
 });
 
