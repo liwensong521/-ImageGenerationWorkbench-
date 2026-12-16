@@ -1,0 +1,44 @@
+/* The window prompt can sit above any editor without changing its state. */
+#window-close-dialog {
+  width:min(480px,calc(100vw - 32px)); max-height:calc(100vh - 32px);
+  border:1px solid #dfdfd7; border-radius:18px; padding:0;
+  color:var(--ink); background:#fffefa;
+  box-shadow:0 22px 68px #17221e30,0 3px 12px #17221e12;
+}
+#window-close-dialog::backdrop { background:rgb(24 32 28 / 38%); backdrop-filter:blur(3px) }
+#window-close-dialog header { display:flex; align-items:center; position:relative; padding:26px 52px 0 26px }
+#window-close-title { margin:0; font-size:21px; line-height:1.45; letter-spacing:.02em }
+#window-close-cross { position:absolute; right:13px; top:12px }
+#window-close-cross .glyph { width:18px; height:18px }
+#window-close-dialog .close-landscape {
+  position:absolute; right:49px; bottom:-4px; width:152px;
+  mask-image:linear-gradient(to top,transparent,#000 30%),linear-gradient(to left,transparent,#000 19%);
+  mask-composite:intersect;
+}
+#window-close-dialog:not([data-kind="choose"]) .close-landscape { display:none }
+#window-close-detail {
+  margin:13px 26px 23px; font-size:14px; line-height:1.9;
+  color:#575e57; white-space:pre-line; overflow-wrap:anywhere;
+}
+#window-close-dialog footer {
+  display:flex; align-items:center; flex-wrap:wrap; gap:10px;
+  padding:16px 24px; border-top:1px solid #e9ebe4; background:#f8f8f4;
+}
+#window-close-dialog .button { min-width:78px; min-height:38px; padding-inline:16px; font-size:14px }
+#window-close-dialog .button .glyph { width:17px; height:17px }
+#window-close-dialog[data-kind="choose"] #window-close-cancel {
+  min-width:0; margin-right:auto; padding-inline:8px; margin-left:-8px;
+  color:var(--muted); background:transparent; border-color:transparent;
+}
+#window-close-dialog[data-kind="choose"] #window-close-cancel:hover { color:var(--ink); background:#eeeee8 }
+#window-close-dialog:not([data-kind="choose"]) footer { justify-content:flex-end }
+#window-close-dialog:not([data-kind="choose"]) #window-close-exit {
+  color:#a33124; background:#fff6f1; border-color:#e7bfb3;
+}
+#window-close-dialog:not([data-kind="choose"]) #window-close-exit:hover { background:#ffece5 }
+#window-close-dialog[data-kind="busy"] #window-close-title { color:#983a1e }
+@media (max-width:420px) {
+  #window-close-dialog footer { padding:14px; gap:6px }
+  #window-close-dialog .button { padding-inline:10px }
+  #window-close-dialog .close-landscape { display:none }
+}

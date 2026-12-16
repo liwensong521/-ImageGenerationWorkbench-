@@ -4,12 +4,22 @@ const { randomUUID } = require('node:crypto');
 const { parsePlanReply, buildFinalPrompt } = require('./plan.cjs');
 const { contextChecksum, materialSignature } = require('./planning-chat.cjs');
 const { protectedPrompts } = require('./current-document.cjs');
+const { savedDescription } = require('./refinement-confirmation.cjs');
 
 const reject = message => { throw Object.assign(new Error(message), { safe: true }); };
+// Syncing both current records is already part of a split. Only consume that
+// exact suffix, excluding questions, unrelated destinations and extra actions.
+const CURRENT_SYNC = /(?:[,;。](?:并且?|同时)?|并且?|同时)同步(?:更新|到|至)?(?:当前的?)?(素材清单|(?:图片)?指令文档)(?:以及|[和与及、])(?:当前的?)?(素材清单|(?:图片)?指令文档)[吧把]?[。!]?$/u;
 // Only the current, typed instruction can grant this narrowly scoped write.
 // A quoted command, hypothetical, other target or bare capability question cannot.
 function splitCount(prompt, name) {
-  const input = prompt.replace(/\s+/gu, '').normalize('NFKC');
+  let input = prompt.replace(/\s+/gu, '').normalize('NFKC');
+  const sync = CURRENT_SYNC.exec(input);
+  if (sync) {
+    if ((sync[1] === '素材清单') === (sync[2] === '素材清单')) return 0;
+    input = input.slice(0, sync.index);
+    if (/[吗?][。!]?$/u.test(input)) return 0;
+  }
   const target = String(name).replace(/\s+/gu, '').normalize('NFKC');
   const match = /^(?:那|那么)?(?:(?:请你|请|你|帮我|给我|现在|就|直接|能|可以)){0,6}(?:(?:把|将)(.{1,204}?))?(?:直接)?(?:拆分|拆|分拆)(?:成|为)(\d{1,3}|[两二三四五六七八九十])(?:个|条|份|项|张)?(?:独立的?)?(?:素材(?:条目|项|图片)?|条目|图片|图)?(?:吧|把|吗|好吗|可以吗)?[。!?]?$/.exec(input);
   if (!match || /(?:能|可以|吗|\?)/.test(input) && !input.includes('直接') && !input.includes('帮我')) return 0;
@@ -63,7 +73,7 @@ function recoverSplitInventory(project, version, store) {
 // The result picker selects a confirmed document, not the function's last
 // generation handoff. History navigation increments the material revision and
 // unchecks generated rows even when the underlying inventory is unchanged.
-function splitRows(project, version, materials) {
+function splitRows(project, version, materials, store) {
   const snapshot = version.materialSnapshot?.materials || [];
   const original = new Map(snapshot.map(row => [row.id, row]));
   const ids = new Set(version.items.map(item => item.itemId));
@@ -75,7 +85,8 @@ function splitRows(project, version, materials) {
   for (const item of version.items) {
     const row = byId.get(item.itemId), before = original.get(item.itemId);
     if (!row) reject('当前清单缺少 v' + version.version + ' 的「' + item.name + '」。请在素材助手核对清单回复历史，当前清单未改变。');
-    if (before && materialSignature([{ ...row, selected: true }]) !== materialSignature([{ ...before, selected: true }])) {
+    const approved = before && row.description !== before.description && savedDescription(project, version, row, materials, store);
+    if (before && materialSignature([{ ...row, selected: true, description: approved ? before.description : row.description }]) !== materialSignature([{ ...before, selected: true }])) {
       reject('「' + item.name + '」的素材内容与 v' + version.version + ' 不同，请先在素材助手核对该项；当前清单未改变。');
     }
     if (!row.selected && !materials.current(project, row.id, version.id).valid) {
@@ -96,7 +107,7 @@ function guardSplit(project, version, count, materials, store) {
   if (draft && !draft.deletedAt && !draft.confirmedAt) {
     reject('同一功能批次另有未确认草稿 v' + draft.version + '。请先在素材助手处理该草稿，再拆分；草稿不会被覆盖。');
   }
-  const rows = splitRows(project, version, materials);
+  const rows = splitRows(project, version, materials, store);
   if (rows.length - 1 + count > 200) reject('拆分后将超过 200 项上限，请减少拆分数量。');
   // Capture even pointers that were allowed to differ at submission. A handoff
   // or inventory switch during the model request must still invalidate it.
@@ -107,7 +118,12 @@ function guardSplit(project, version, count, materials, store) {
 }
 
 function splitParts(raw, count, base, existing) {
-  const parsed = parsePlanReply(raw);
+  let parsed;
+  try { parsed = parsePlanReply(raw); }
+  catch (error) {
+    if (!error.safe) throw error;
+    reject('需要 ' + count + ' 条独立素材及完整指令，AI 未返回可保存的结构化结果。不会自动重试。');
+  }
   if (typeof parsed.reply !== 'string' || !parsed.reply.trim() || !Array.isArray(parsed.splitItems) || parsed.splitItems.length !== count ||
       Object.keys(parsed).some(key => !['reply', 'splitItems'].includes(key))) {
     const clarification = typeof parsed.reply === 'string' && !parsed.splitItems && /[？?]/.test(parsed.reply) ? ' AI 询问：' + parsed.reply.slice(0, 500) : '';
@@ -128,11 +144,11 @@ function splitParts(raw, count, base, existing) {
 // Called inside execute()'s transaction. Build everything before writing, then
 // commit list, confirmed document, pinned results and receipt together. Paid
 // runs retain the exact checksum and item IDs of their immutable source.
-function prepareSplit({ materials, buildVersion, project, version, task, raw }) {
+function prepareSplit({ materials, buildVersion, project, version, task, raw, store }) {
   const { itemId, snapshot: { refinement: { split } } } = task;
   const prior = materials.effectiveItems(project, version);
   const original = prior.find(row => row.itemId === itemId);
-  const rows = splitRows(project, version, materials);
+  const rows = splitRows(project, version, materials, store);
   const parts = splitParts(raw, split.count, version, rows.filter(row => row.id !== itemId));
   const maximum = Math.max(...prior.map(item => item.number));
   const children = parts.map((part, index) => ({ ...part, number: index ? maximum + index : original.number,

@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { parsePlanReply, validatePlan, planChecksum, stripCommonPrefix, buildFinalPrompt } = require('./plan.cjs');
 const { contextChecksum, materialSignature } = require('./planning-chat.cjs');
+const { revisionMatches } = require('./refinement-confirmation.cjs');
 
 const QUESTION_RULES = '仅问影响本轮制作的未决问题，不追问已排除内容。先区分独立背景、底板、边框、图标、锁、加号、各状态和动态文字，说明共用件、系列合图和不确定处。questions 保留可读文本数组；同一 plan 另提供一一对应的 planningQuestions:[{id:"稳定英文ID",text:"问题",itemIds:["相关素材ID"],recommendation:{text:"具体建议",changes:[{itemId:"素材ID",selected:false}]}}]。全局问题 itemIds 为 []；没有明确可执行建议则省略 recommendation，保留开放问题。修改画面须同时提供 description、scene 和完整独立 finalPrompt，恢复制作还要提供 size；非执行建议不能伪装为默认答案。';
 const DELTA_RULES = '你是文字策划助手。仅解释本轮用户的直接回答，不执行工具或提交图片。题号固定，明确答复优先，不猜测开放题。只输出本次差量 JSON 对象：{"changes":[{"itemId":"稳定ID","selected":false}],"answeredQuestionIds":["已解决的问题ID"],"questions":[{"id":"新ID或原问题ID","text":"仍需澄清的内容","itemIds":["素材ID"]}]}。保留未答题由程序负责，不重复列出；仅取消时 selected:false，保留素材记录；修改画面须返回 description、scene、完整独立 finalPrompt；恢复制作须 selected:true 和有效 scene、finalPrompt、size。修改公共要求时可给 commonRequirements，不改则省略。只改当前明确对象，不删除、重写整书或更改参考图；未提供原文时不能替用户补写原意。仅清单模式无须写指令。无法判断请返回待澄清的问题。不得以文字总结代替变更。';
@@ -301,7 +302,7 @@ function createPlanningAnswers({ store, materials, projectUnlocked, writeVersion
       m.presentedPlanningRevision === version.planningRevision && m.presentedPlanningToken === token);
     const action = classify(p,version,prompt,shown);
     if (action.discussionOnly) return {guard:{...guard, discussionOnly:!!version || decline.test(prompt)}};
-    if (p.activeBatchId !== p.materialBatchId || version && version.materialsRevision !== undefined && version.materialsRevision !== p.materialsRevision) {
+    if (p.activeBatchId !== p.materialBatchId || version && version.materialsRevision !== undefined && !revisionMatches(p, version, materials, store)) {
       return {guard,local:true,note:'清单修订与草稿不一致，请先核对当前清单。未修改，未生图。'};
     }
     if (action.note) return {guard,local:true,note:action.note};

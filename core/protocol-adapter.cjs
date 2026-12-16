@@ -2,7 +2,7 @@
 
 const { createPublicRequester, validateBaseUrl } = require('./network.cjs');
 const { createOpenAIAdapter, imageMimeType } = require('./openai.cjs');
-const { normalizeProtocol, modelProtocol, validateModelProtocol, isImageSize, imageQualities } = require('./protocols.cjs');
+const { normalizeProtocol, modelProtocol, validateModelProtocol, validateReasoningEffort, isImageSize, imageQualities } = require('./protocols.cjs');
 const { failure, scrub, safeError, parseJson, checkResponse, normalizeUsage, decodeImage, preparedMessages, textCollector } = require('./protocol-common.cjs');
 const { createProtocolStream, responsesText, anthropicText, geminiText, checkFinish } = require('./protocol-stream.cjs');
 
@@ -33,8 +33,9 @@ function outputLimit(model, required = false) {
 function buildChat(protocol, model, messages) {
   const prepared = preparedMessages(messages);
   const limit = outputLimit(model, protocol === 'anthropic');
+  const effort = validateReasoningEffort({ ...model, protocol, kind: model.kind || 'chat' });
   if (protocol === 'openai-responses') {
-    return { model: model.modelId, stream: Boolean(model.stream), ...(limit === undefined ? {} : { max_output_tokens: limit }), input: prepared.map(message => ({ role: message.role,
+    return { model: model.modelId, stream: Boolean(model.stream), ...(effort ? { reasoning: { effort } } : {}), ...(limit === undefined ? {} : { max_output_tokens: limit }), input: prepared.map(message => ({ role: message.role,
       content: message.parts.map(part => part.image ? { type: 'input_image', image_url: `data:${part.image.mimeType};base64,${part.image.data}` }
         : { type: message.role === 'assistant' ? 'output_text' : 'input_text', text: part.text }) })) };
   }
@@ -43,6 +44,7 @@ function buildChat(protocol, model, messages) {
   const system = systemMessages.map(message => message.parts.map(part => part.text).join('\n')).join('\n\n');
   const conversation = prepared.filter(message => !['system', 'developer'].includes(message.role));
   if (protocol === 'anthropic') return {
+    ...(effort ? { thinking: { type: 'adaptive' }, output_config: { effort } } : {}),
     model: model.modelId, max_tokens: limit, stream: Boolean(model.stream), ...(system ? { system } : {}),
     messages: conversation.map(message => ({ role: message.role, content: message.parts.map(part => part.image
       ? { type: 'image', source: { type: 'base64', media_type: part.image.mimeType, data: part.image.data } }
@@ -50,7 +52,10 @@ function buildChat(protocol, model, messages) {
   };
   return {
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
-    ...(limit === undefined ? {} : { generationConfig: { maxOutputTokens: limit } }),
+    ...(limit === undefined && !effort ? {} : { generationConfig: {
+      ...(limit === undefined ? {} : { maxOutputTokens: limit }),
+      ...(effort ? { thinkingConfig: { thinkingLevel: effort.toUpperCase() } } : {}),
+    } }),
     contents: conversation.map(message => ({ role: message.role === 'assistant' ? 'model' : 'user', parts: message.parts.map(part => part.image ? { inlineData: part.image } : { text: part.text }) })),
   };
 }

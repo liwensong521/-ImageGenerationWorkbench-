@@ -743,6 +743,58 @@ test('cross-batch document view uses overrides from the viewed version batch', a
   assert.equal(h.state.planVersions.find(version => version.id === 'v1').items[0].finalPrompt, '头像框 prompt');
 });
 
+test('request banner follows only the matching project task through each terminal state, without resending', async () => {
+  for (const [status, expected] of [['succeeded', /已完成|已回复/], ['failed', /失败|未完成/], ['uncertain', /核对.*费用.*勿.*重/], ['cancelled', /取消/]]) {
+    const h = harness((method, payload) => method === 'project.chat' ? {
+      id: 'chat-task', requestId: payload.requestId, projectId: 'p', conversationId: 'c', materialBatchId: 'b1', status: 'queued',
+    } : undefined, groupedFixture());
+    await h.batch.open('p'); await h.action('select-batch', { batchId: 'b2' }); await h.action('select-batch', { batchId: 'b1' });
+    h.input('chatPrompt', '整理素材'); await h.action('send');
+    const banner = () => h.$('batch-notice').textContent;
+    const task = h.state.tasks[0];
+    task.status = 'running';
+    h.state.tasks.push({ ...task, id: 'other', requestId: 'unrelated', status: 'succeeded' });
+    h.batch.reconcile(); h.batch.render();
+    assert.match(banner(), /正在整理/);
+    task.status = status; h.batch.reconcile(); h.batch.render();
+    assert.match(banner(), expected, status);
+    assert.doesNotMatch(banner(), /正在整理/);
+    assert.equal(h.calls.filter(c => c.method === 'project.chat').length, 1);
+  }
+});
+
+test('request banner for single-image replies yields to a local confirmation even on later refreshes', async () => {
+  const h = harness((method, payload, state) => {
+    if (method === 'project.material.chat') return refineReply(state, payload);
+    if (method === 'project.material.refinement.apply') {
+      state.messages.at(-1).refinement.confirmedAt = 'today';
+      state.projects[0].materialBatches[0].instructionOverrides = [{ ...payload, sourceTaskId: payload.taskId, finalPrompt: payload.expectedFinalPrompt }];
+      return state.planVersions[0];
+    }
+  });
+  await h.batch.open('p'); await h.action('tab', { tab: 'run' }); await h.action('refine-open', { itemId: 'i1' });
+  h.batch.input({ dataset: { batchRefineField: 'prompt' }, value: '调整边框' }); await h.action('refine-send');
+  const banner = () => h.$('batch-notice').textContent;
+  assert.match(banner(), /已完成|已回复/);
+  assert.doesNotMatch(banner(), /正在整理|已同步|已保存/);
+  await h.action('refine-confirm', { taskId: 'refine-task' });
+  assert.match(banner(), /已同步.*未生图/);
+  const receipt = banner(); h.batch.reconcile(); h.batch.render();
+  assert.equal(banner(), receipt);
+  assert.equal(h.calls.some(c => c.method === 'batch.start'), false);
+});
+
+test('request banner ignores a late recovery after a newer local save', async () => {
+  const h = harness(method => { if (method === 'project.chat') throw Error('lost response'); });
+  await h.batch.open('p'); h.input('chatPrompt', '讨论一下'); await h.action('send');
+  const original = h.calls.find(c => c.method === 'project.chat').payload;
+  await h.action('save-summary');
+  assert.match(h.$('batch-notice').textContent, /已保存/);
+  h.state.tasks.push({ id: 'late', conversationId: 'c', projectId: 'p', materialBatchId: 'b1', requestId: original.requestId, status: 'failed' });
+  h.batch.reconcile(); h.batch.render();
+  assert.match(h.$('batch-notice').textContent, /已保存/);
+});
+
 test('image discussion carries the selected source and does not alter instructions or generate automatically', async () => {
   const h = harness((method, payload, state) => method === 'project.material.chat' ? refineReply(state, payload) : undefined);
   await h.batch.open('p'); await h.action('tab', { tab: 'run' }); await h.action('result-detail', { itemId: 'i1' });
@@ -754,6 +806,97 @@ test('image discussion carries the selected source and does not alter instructio
   assert.match(h.markup(), /更简洁的头像框/); assert.equal(h.state.planVersions[0].items[0].finalPrompt, '头像框 prompt');
   assert.equal(h.calls.some(c => ['plan.update','project.material.refinement.apply','batch.start'].includes(c.method)), false);
   await h.action('tab', { tab: 'plan' }); assert.doesNotMatch(h.markup(), /装饰少一点|已减少装饰/);
+});
+
+test('local confirmation revives only an acknowledged suggestion and refreshes a single-image preview without selecting a batch', async () => {
+  const state = fixture(), list = state.projects[0].materialBatches[0], v = state.planVersions[0];
+  list.activeMaterialListId = v.materialListId = 'bound-list'; list.materials[0].selected = false;
+  const proposal = { itemId: 'i1', outputId: 'old', versionId: v.id, prompt: '把边框改成橙色' };
+  state.tasks.push(refineReply(state, proposal));
+  for (const [index, prompt] of ['确认', '确认新指令'].entries()) {
+    const ack = refineReply(state, { ...proposal, prompt }, 'ack-' + index);
+    ack.snapshot.prompt = prompt; delete state.messages.at(-1).refinement; state.tasks.push(ack);
+  }
+  let resolve;
+  const h = harness((method, payload, data) => {
+    if (method !== 'project.material.refinement.apply') return;
+    return new Promise(done => { resolve = () => {
+      const message = data.messages.find(m => m.taskId === payload.taskId && m.role === 'assistant');
+      message.refinement.confirmedAt = 'today';
+      list.instructionOverrides = [{ versionId: v.id, itemId: 'i1', sourceTaskId: payload.taskId, finalPrompt: payload.expectedFinalPrompt }];
+      list.materials[0].description = payload.expectedFinalPrompt; list.materialsRevision++;
+      Object.assign(message.refinement, { confirmedRevision: list.materialsRevision, confirmedListId: list.activeMaterialListId });
+      done(v); // IPC returns the immutable plan, not the live instruction override.
+    }; });
+  }, state);
+  const type = value => h.batch.input({ dataset: { batchRefineField: 'prompt' }, value });
+  await h.batch.open('p'); await h.action('tab', { tab: 'run' }); await h.action('refine-open', { itemId: 'i1' });
+  await h.action('pick-directory'); await new Promise(setImmediate);
+  assert.match(h.markup(), /清单没有勾选项/);
+  assert.match(h.markup(), /data-batch-action="refine-generate"[^>]*disabled/);
+  // A removed discussion model need not be paid merely to confirm existing text.
+  state.models.find(m => m.id === 'vision').enabled = false;
+  type('确认新指令'); const first = h.action('refine-send');
+  await h.action('refine-confirm', { taskId: 'refine-task' });
+  assert.equal(typeof resolve, 'function'); resolve(); await first; await new Promise(setImmediate);
+  assert.deepEqual(h.calls.find(c => c.method === 'project.material.refinement.apply').payload, {
+    projectId:'p', materialBatchId:'b1', taskId:'refine-task', itemId:'i1', versionId:'v1',
+    outputId:'old', expectedFinalPrompt:'更简洁的头像框'
+  });
+  assert.match(h.markup(), /已确认并保存/);
+  assert.doesNotMatch(h.markup(), /data-batch-action="refine-generate"[^>]*disabled/);
+  const review = h.calls.find(c => c.method === 'batch.review').payload;
+  assert.deepEqual(review.itemIds, ['i1']); assert.deepEqual(review.forceItemIds, ['i1']);
+  assert.equal(review.refinementTaskId, 'refine-task'); assert.equal(list.materials[0].selected, false);
+  type('就按这版'); await h.action('refine-send');
+  assert.equal(h.calls.filter(c => c.method === 'project.material.refinement.apply').length, 1);
+  assert.equal(h.calls.some(c => ['project.material.chat', 'batch.start'].includes(c.method)), false);
+  assert.doesNotMatch(h.markup(), /data-batch-action="refine-generate"[^>]*disabled/);
+  await h.action('tab', { tab: 'doc' });
+  assert.match(h.markup(), /更简洁的头像框/);
+  await h.action('tab', { tab: 'materials' });
+  assert.match(h.markup(), /单图指令已同步/);
+  list.materialsRevision++; h.batch.render();
+  assert.doesNotMatch(h.markup(), /单图指令已同步/);
+});
+
+test('a failed single-image preflight can be rechecked without starting a paid task', async () => {
+  const state = fixture();
+  state.tasks.push(refineReply(state, { itemId: 'i1', outputId: 'old', versionId: 'v1', prompt: '调整边框' }));
+  let attempts = 0;
+  const h = harness(method => {
+    if (method === 'batch.review' && ++attempts === 1) throw Error('预览暂不可用');
+  }, state);
+  await h.batch.open('p'); await h.action('tab', { tab: 'run' }); await h.action('refine-open', { itemId: 'i1' });
+  await h.action('pick-directory'); await new Promise(setImmediate);
+  assert.match(h.markup(), /重新核对预览/);
+  assert.match(h.markup(), /data-batch-action="refine-generate"[^>]*disabled/);
+  await h.action('refine-review'); await new Promise(setImmediate);
+  assert.equal(attempts, 2);
+  assert.doesNotMatch(h.markup(), /data-batch-action="refine-generate"[^>]*disabled/);
+  assert.equal(h.calls.some(c => ['project.material.chat', 'batch.start'].includes(c.method)), false);
+});
+
+test('confirmation needs a matching proposal, respects unsaved edits, and ignores questions or further edits', async () => {
+  const state = fixture();
+  const h = harness((method, payload, data) => method === 'project.material.chat' ? refineReply(data, payload, 'turn-' + data.tasks.length) : undefined, state);
+  const type = value => h.batch.input({ dataset: { batchRefineField: 'prompt' }, value });
+  await h.batch.open('p'); await h.action('tab', { tab: 'run' }); await h.action('refine-open', { itemId: 'i1' });
+  type('确认'); await h.action('refine-send');
+  assert.equal(h.calls.some(c => c.method === 'project.material.chat'), false);
+  type('确认新指令？'); await h.action('refine-send');
+  type('确认，再把边框改细一点'); await h.action('refine-send');
+  assert.equal(h.calls.filter(c => c.method === 'project.material.chat').length, 2);
+  type('确认');
+  await h.action('refine-confirm', { taskId: 'turn-0' });
+  h.batch.current().materialsDirty = true; await h.action('refine-send');
+  h.batch.current().materialsDirty = false;
+  h.batch.current().documents.set('v1', { dirty: true }); await h.action('refine-send');
+  h.batch.current().documents.delete('v1');
+  state.tasks.push(refineReply(state, { itemId: 'i1', outputId: 'old', versionId: 'v1', prompt: '改成蓝色' }, 'new-proposal'));
+  await h.action('refine-send');
+  assert.equal(h.calls.some(c => ['project.material.refinement.apply','batch.start'].includes(c.method)), false);
+  assert.equal(h.calls.filter(c => c.method === 'project.material.chat').length, 2);
 });
 
 test('refinement generation requires confirmation and targets just the discussed image in the same version', async () => {

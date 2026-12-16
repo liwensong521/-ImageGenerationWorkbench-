@@ -1,6 +1,6 @@
 // Function conversations and list revisions, using the real renderer controls.
 module.exports = async function verifyFunctionBatches(context, fixture) {
-  const { assert, evaluate, invoke, click, waitFor, service, checks, screenshot, setChatResponse } = context;
+  const { assert, evaluate, invoke, click, waitFor, service, calls, checks, screenshot, setChatResponse } = context;
   const { projectId, returnBatchId, reply } = fixture;
   const field = async (key, value) => evaluate(`(() => { const control=document.querySelector('[data-batch-field="'+${JSON.stringify(key)}+'"]'); if(!control) throw Error('Missing field '+${JSON.stringify(key)}); control.value=${JSON.stringify(value)}; control.dispatchEvent(new Event(control.tagName==='SELECT'?'change':'input',{bubbles:true})); })()`);
   const settled = () => waitFor('!batchUI.state.switching && !batchUI.current().busy', 'UI operation settled');
@@ -60,38 +60,82 @@ module.exports = async function verifyFunctionBatches(context, fixture) {
   assert.ok((await getProject()).draftVersionId);
   await click('[data-batch-action="results-tab"][data-tab="document"]');
   assert.equal(await evaluate('document.querySelector("[data-batch-field=materialBatchId]")'), null);
-  await field('documentModel', await evaluate('data.models.find(m => m.kind === "image" && m.enabled).id'));
+  const modelId = await evaluate('data.models.find(m => m.kind === "image" && m.enabled).id');
+  await field('documentModel', modelId);
   await click('[data-batch-action="confirm"]'); await settled();
   assert.equal(await evaluate('document.querySelector("[data-batch-field=materialBatchId]")'), null);
   await click('[data-batch-action="tab"][data-tab="plan"]');
   await click('[data-batch-action="results-tab"][data-tab="document"]');
   const confirmedId = (await getProject()).confirmedVersionId;
+  assert.ok(confirmedId);
+  const originalDoc = await invoke('plan.get', { projectId, materialBatchId: second, versionId: confirmedId });
+  assert.equal(originalDoc.materialBatchId, second); assert.ok(originalDoc.confirmedAt);
   await screenshot('instruction-delete-900');
   await click('[data-batch-action="fork"]'); await settled();
   const draftId = (await getProject()).draftVersionId;
   assert.notEqual(draftId, confirmedId);
+  const editedDoc = await invoke('plan.get', { projectId, materialBatchId: second, versionId: draftId });
+  assert.equal(editedDoc.supersedes, confirmedId); assert.equal(editedDoc.version, originalDoc.version);
+  assert.equal(editedDoc.materialListId, originalDoc.materialListId);
   await click('[data-batch-action="delete-document"]');
   await waitFor('document.getElementById("confirm-dialog").open', 'document deletion confirmation');
   await click('#confirm-cancel'); await settled();
-  assert.equal((await getProject()).draftVersionId, draftId);
+  p = await getProject(); assert.equal(p.draftVersionId, draftId);
+  assert.ok((await invoke('plan.list', { projectId, materialBatchId: second })).some(doc => doc.id === draftId));
   await click('[data-batch-action="delete-document"]');
   await waitFor('document.getElementById("confirm-dialog").open', 'confirmed draft deletion');
   await click('#confirm-ok'); await settled();
-  assert.equal((await getProject()).draftVersionId, confirmedId);
-  assert.equal(await evaluate('document.querySelector("[data-batch-field=versionId]").value'), confirmedId);
+  // The edit keeps the logical document and supersedes the old storage ID.
+  // Deleting the latest revision must not revive a hidden historical snapshot.
+  p = await getProject();
+  assert.equal(p.draftVersionId, null); assert.equal(p.confirmedVersionId, null); assert.equal(p.generationVersionId, null);
+  const afterDeletion = await invoke('plan.list', { projectId, materialBatchId: second });
+  assert.equal(afterDeletion.some(doc => doc.id === draftId || doc.id === confirmedId), false);
+  const { planVersions } = await invoke('state.get');
+  assert.equal(planVersions.find(doc => doc.id === confirmedId).supersededBy, draftId);
+  assert.ok(planVersions.find(doc => doc.id === draftId).deletedAt);
+  assert.ok(await evaluate('!document.querySelector("[data-batch-field=versionId]") && document.querySelector(".material-document-panel").textContent.includes("还没有图片指令文档")'));
+  checks.push('cancel preserves the draft; deleting its logical document does not resurrect its hidden snapshot');
+
+  // Seed a separately confirmed document through the existing local editor.
+  // This tests source-list deletion with a live, not superseded, document.
+  const callsBeforeLocalDocument = calls.length;
+  await click('[data-batch-action="new-document"]'); await settled();
+  const createdId = (await getProject()).draftVersionId;
+  assert.ok(createdId && createdId !== confirmedId && createdId !== draftId);
+  const created = await invoke('plan.get', { projectId, materialBatchId: second, versionId: createdId });
+  assert.equal(created.materialBatchId, second); assert.equal(created.materialListId, originalDoc.materialListId);
+  await evaluate(`(() => {
+    const set = (control, value) => { control.value=value; control.dispatchEvent(new Event('input', {bubbles:true})); };
+    for (const control of document.querySelectorAll('[data-batch-item][data-item-field="scene"]')) set(control, '浅金描边，独立图标，透明背景');
+    for (const control of document.querySelectorAll('[data-batch-item][data-item-field="finalPrompt"]')) set(control, '独立图标，保持完整边缘，透明背景');
+  })()`);
+  await click('[data-batch-action="save-document"]'); await settled();
+  const retainedId = (await getProject()).draftVersionId;
+  assert.ok(retainedId && retainedId !== createdId);
+  await field('documentModel', modelId);
+  assert.equal(await evaluate('document.querySelector(\'[data-batch-action="confirm"]\').disabled'), false);
+  await click('[data-batch-action="confirm"]'); await settled();
+  const retained = await invoke('plan.get', { projectId, materialBatchId: second, versionId: retainedId });
+  assert.equal(retained.supersedes, createdId); assert.equal(retained.materialBatchId, second);
+  assert.equal(retained.materialListId, originalDoc.materialListId); assert.equal(retained.confirmedModelBindingId, modelId);
+  assert.ok(retained.confirmedAt);
+  assert.equal(calls.length, callsBeforeLocalDocument);
+  await click('[data-batch-action="tab"][data-tab="plan"]');
+  await click('[data-batch-action="results-tab"][data-tab="document"]');
   context.window.setSize(1440, 960); await waitFor('innerWidth===1440', 'desktop document controls');
   await screenshot('instruction-delete-desktop');
   await invoke('project.batch.delete', { projectId, batchId: second, confirm: true });
   await evaluate('refresh()');
   p = await getProject();
   assert.equal(p.materialBatches.find(b => b.id === second).deleted, true);
-  assert.equal(p.draftVersionId, confirmedId); assert.equal(p.generationVersionId, confirmedId);
+  assert.equal(p.draftVersionId, retainedId); assert.equal(p.generationVersionId, retainedId);
   await click('[data-batch-action="results-tab"][data-tab="document"]');
-  assert.equal(await evaluate('document.querySelector("[data-batch-field=versionId]").value'), confirmedId);
+  assert.equal(await evaluate('document.querySelector("[data-batch-field=versionId]").value'), retainedId);
   const replacementList = p.activeBatchId;
   await click('[data-batch-action="confirm"]'); await settled();
   assert.equal((await getProject()).activeBatchId, replacementList);
-  assert.equal((await getProject()).generationVersionId, confirmedId);
+  assert.equal((await getProject()).generationVersionId, retainedId);
   checks.push('deleting source list preserves its document and explicit handoff without switching current materials');
   await click('[data-batch-action="tab"][data-tab="plan"]');
   await click('[data-batch-action="results-tab"][data-tab="document"]');
@@ -101,9 +145,11 @@ module.exports = async function verifyFunctionBatches(context, fixture) {
   await click('#confirm-ok'); await settled();
   assert.equal((await getProject()).draftVersionId, null);
   assert.equal((await getProject()).confirmedVersionId, null);
+  assert.equal((await getProject()).generationVersionId, null);
   assert.equal(await evaluate('document.querySelector("[data-batch-action=delete-document]")'), null);
   assert.equal(await evaluate('document.querySelector(".material-document-panel").textContent.includes("还没有图片指令文档")'), true);
-  checks.push('picker is only in current materials; document deletion cancels, falls back and clears the last confirmed revision');
+  assert.equal(calls.length, callsBeforeLocalDocument);
+  checks.push('deleting the last confirmed revision clears all active document pointers without a model request');
   await click('[data-batch-action="delete-function-batch"]');
   await waitFor('document.getElementById("confirm-dialog").open', 'function deletion confirmation');
   await click('#confirm-ok'); await settled();

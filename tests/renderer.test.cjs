@@ -46,10 +46,11 @@ async function harness(options = {}) {
   const context = vm.createContext({ document, window: { workbench: { invoke: async (method, payload, resultOptions) => {
     const value = await invoke(method, payload);
     return resultOptions?.envelope === true ? { ok: true, data: value } : value;
-  }, subscribe(callback) { context.receive = callback; } }, location: { reload() {} } }, navigator: { clipboard: { async writeText() {} } }, crypto: { randomUUID: (() => { let id = 0; return () => `request-${++id}`; })() }, Intl, Map, Set, setTimeout() { return 1; }, clearTimeout() {}, FormData: class { get(name) { return formValues[name] ?? ''; } has(name) { return Boolean(formValues[name]); } }, console });
+  }, subscribe(callback) { context.receive = callback; } }, location: { reload() {} } }, navigator: { clipboard: { async writeText() {} } }, crypto: { randomUUID: (() => { let id = 0; return () => `request-${++id}`; })() }, Intl, Map, Set, setTimeout() { return 1; }, clearTimeout() {}, FormData: class { get(name) { return formValues[name] ?? ''; } getAll(name) { return formValues[name] ?? []; } has(name) { return Boolean(formValues[name]); } }, console });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch-refinement.js'), 'utf8'), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch-workspace.js'), 'utf8'), context);
   if (fs.existsSync(path.join(__dirname, '../app/renderer/batch.js'))) vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/batch.js'), 'utf8'), context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../app/renderer/provider-editor.js'), 'utf8'), context);
   vm.runInContext(source, context, { filename: 'renderer.js' });
   await settle();
   const renderer = vm.runInContext('({ batch: typeof batchUI === "undefined" ? undefined : batchUI, data, ui, submitTask, renderAll, renderComposer, renderHistory, renderGallery, renderTask, modelEditor, reuseTask, handleClick, refresh, receiveEvent, finishConfirm })', context);
@@ -633,6 +634,162 @@ test('model editor persists vision and streamUsage only for chat, and image qual
   assert.match(h.get('editor-content').innerHTML, /name="vision"[^>]*checked/);
 });
 
+test('standalone model effort follows protocol metadata, persists explicit levels, and displays the frozen request setting', async () => {
+  const protocols = [{ id: 'openai-chat', label: 'Chat', kinds: ['chat'], reasoningProfiles: [
+    { models: ['chat-reasoning'], levels: ['medium', 'high'] },
+    { models: ['chat-plain'], levels: [] },
+  ], manualReasoningLevels: ['low', 'medium', 'high', 'xhigh'] }];
+  const saved = { ...model, protocol: 'openai-chat', modelId: 'chat-reasoning', reasoningEffort: 'high' };
+  const h = await harness({ state: initial({ protocols, models: [saved] }), invoke(method) { if (method === 'model.save') return {}; } });
+  await h.click({ view: 'providers' });
+  assert.match(h.get('provider-list').innerHTML, /思考程度：高/);
+  await h.click({ editModel: saved.id });
+  assert.match(h.get('editor-content').innerHTML, /name="reasoningEffort"/);
+  const select = h.get('model-reasoning-select');
+  assert.equal(select.disabled, false);
+  assert.equal(select.value, 'high');
+  assert.deepEqual(select.options.map(o => o.value), ['', 'medium', 'high']);
+  h.form({ ...saved, reasoningEfforts: ['medium', 'high'], reasoningEffort: 'medium' });
+  await h.get('model-form').dispatch('submit');
+  const call = h.calls.find(c => c.method === 'model.save');
+  assert.equal(call.payload.reasoningEffort, 'medium');
+  assert.equal(call.payload.id, saved.id);
+  const history = h.renderTask({ id: 'past', status: 'succeeded', snapshot: { kind: 'chat', reasoningEffort: 'low' } });
+  assert.match(history, /思考程度[^<]*低/);
+  assert.doesNotMatch(history, /思考程度[^<]*高/);
+  assert.equal(submitted(h).length, 0);
+});
+
+test('standalone model effort resets on ID changes, allows explicit default and never leaks to images', async () => {
+  const protocols = [
+    { id: 'openai-chat', kinds: ['chat'], reasoningProfiles: [{ models: ['plain'], levels: [] }], manualReasoningLevels: ['low', 'medium', 'high'] },
+    { id: 'gemini', kinds: ['chat', 'image'], reasoningProfiles: [{ models: ['native'], levels: ['low', 'high'] }] },
+  ];
+  const saved = { ...model, protocol: 'openai-chat', modelId: 'custom', reasoningEffort: 'high' };
+  const make = () => harness({ state: initial({ protocols, models: [saved] }), invoke(method) { if (method === 'model.save') return {}; } });
+  const h = await make();
+  h.modelEditor('p', 'm');
+  const id = h.get('model-id'), kind = h.get('model-kind'), protocol = h.get('model-protocol'), select = h.get('model-reasoning-select');
+  protocol.value = 'openai-chat'; kind.value = 'chat';
+  assert.match(h.get('model-reasoning-help').textContent, /供应商文档/);
+  assert.equal(select.value, 'high');
+  id.value = 'plain'; await id.dispatch('input');
+  assert.ok(h.get('model-reasoning-option').hidden && select.disabled);
+  id.value = 'models/native'; await id.dispatch('input');
+  assert.equal(select.value, '');
+  protocol.value = 'gemini'; await protocol.dispatch('change');
+  assert.deepEqual(select.options.map(o => o.value), ['', 'low', 'high']);
+  select.value = 'high'; kind.value = 'image'; await kind.dispatch('change');
+  assert.ok(h.get('model-reasoning-option').hidden && select.disabled);
+  h.form({ ...saved, kind: 'image', modelId: id.value, protocol: 'gemini', sizes: '1:1', qualities: '1K' });
+  await h.get('model-form').dispatch('submit');
+  assert.equal(Object.hasOwn(h.calls.find(c => c.method === 'model.save').payload, 'reasoningEffort'), false);
+  assert.equal(Object.hasOwn(h.calls.find(c => c.method === 'model.save').payload, 'reasoningEfforts'), false);
+  const reset = await make();
+  reset.modelEditor('p', 'm');
+  reset.form({ ...saved, reasoningEfforts: ['medium', 'high'], reasoningEffort: '' });
+  await reset.get('model-form').dispatch('submit');
+  assert.equal(reset.calls.find(c => c.method === 'model.save').payload.reasoningEffort, '');
+});
+
+const effortProtocol = { id: 'openai-chat', label: 'Chat', kinds: ['chat'], reasoningProfiles: [
+  { models: ['remote', 'another'], levels: ['low', 'medium', 'high'] },
+  { models: ['plain'], levels: [] },
+] };
+const effortModel = { ...model, protocol: effortProtocol.id, reasoningEfforts: ['low', 'high'], reasoningEffort: 'high' };
+const effortState = overrides => initial({ protocols: [effortProtocol], models: [effortModel], ...overrides });
+
+test('standalone model editor limits the default to checked levels and permits disabling all choices', async () => {
+  const h = await harness({ state: effortState(), invoke(method) { if (method === 'model.save') return {}; } });
+  await h.click({ view: 'providers' });
+  assert.match(h.get('provider-list').innerHTML, /默认思考程度：高 · 可选：低、高/);
+  h.modelEditor('p', 'm');
+  const choices = h.get('model-reasoning-choices'), select = h.get('model-reasoning-select');
+  assert.equal((choices.innerHTML.match(/name="reasoningEfforts"/g) || []).length, 3);
+  assert.equal((choices.innerHTML.match(/\bchecked\b/g) || []).length, 2);
+  assert.equal(select.value, 'high');
+  assert.deepEqual(select.options.map(option => option.value), ['', 'low', 'high']);
+  h.form({ ...effortModel, reasoningEfforts: ['low', 'medium'] });
+  await choices.dispatch('change');
+  assert.deepEqual(select.options.map(option => option.value), ['', 'low', 'medium']);
+  assert.equal(select.value, '');
+  await h.get('model-form').dispatch('submit');
+  const saved = h.calls.find(call => call.method === 'model.save').payload;
+  assert.deepEqual(saved.reasoningEfforts, ['low', 'medium']);
+  assert.equal(saved.reasoningEffort, '');
+  const reset = await harness({ state: effortState(), invoke(method) { if (method === 'model.save') return {}; } });
+  reset.modelEditor('p', 'm');
+  reset.form({ ...effortModel, reasoningEfforts: [] });
+  await reset.get('model-reasoning-choices').dispatch('change');
+  assert.equal(reset.get('model-reasoning-select').value, '');
+  await reset.get('model-form').dispatch('submit');
+  const cleared = reset.calls.find(call => call.method === 'model.save').payload;
+  assert.deepEqual(cleared.reasoningEfforts, []);
+  assert.equal(cleared.reasoningEffort, '');
+});
+
+test('studio chat uses one enabled effort, preserving retry identity and distinguishing supplier default from inheritance', async () => {
+  const h = await harness({ state: effortState(), invoke(method) { if (method === 'task.submit') throw new Error('unknown'); } });
+  draft(h);
+  const select = h.get('reasoning-select');
+  assert.equal(h.get('reasoning-control').hidden, false);
+  assert.deepEqual(select.options.map(option => option.value), ['inherit', '', 'low', 'high']);
+  await h.submitTask(event);
+  select.value = 'low'; await select.dispatch('change');
+  await h.refresh();
+  assert.equal(select.value, 'low');
+  await h.submitTask(event); await h.submitTask(event);
+  select.value = ''; await select.dispatch('change');
+  await h.submitTask(event);
+  const [inherit, low, retry, supplier] = submitted(h).map(c => c.payload);
+  assert.equal(Object.hasOwn(inherit, 'reasoningEffort'), false);
+  assert.equal(low.reasoningEffort, 'low');
+  assert.equal(supplier.reasoningEffort, '');
+  assert.notEqual(inherit.requestId, low.requestId);
+  assert.deepEqual(retry, low);
+  assert.notEqual(supplier.requestId, low.requestId);
+  assert.deepEqual(low.params, {});
+  assert.equal(h.data.models[0].reasoningEffort, 'high');
+  assert.equal(h.calls.some(call => call.method === 'model.save'), false);
+});
+
+test('studio scope clears incompatible effort on binding, endpoint, conversation and capabilities changes; no image parameter', async () => {
+  const h = await harness({ state: effortState({ models: [{ ...effortModel }, { ...effortModel, id: 'b' },
+    { ...model, id: 'plain', modelId: 'plain' }, { ...model, id: 'image', kind: 'image' }], providers: [{ ...provider }] }),
+    invoke(method) { if (method === 'task.submit') throw new Error('unknown'); } });
+  const select = h.get('reasoning-select');
+  const choose = () => { select.value = 'low'; return select.dispatch('change'); };
+  const switchModel = async id => { h.get('model-select').value = id; await h.get('model-select').dispatch('change'); };
+  await choose(); await switchModel('b');
+  assert.equal(select.value, 'inherit');
+  await choose(); h.data.providers[0].baseUrl = 'https://changed.invalid'; h.renderComposer();
+  assert.equal(select.value, 'inherit');
+  await choose(); await h.run('newConversation()');
+  assert.equal(select.value, 'inherit');
+  await choose(); h.data.models[1].reasoningEfforts = ['high']; h.renderComposer();
+  assert.equal(select.value, 'inherit');
+  h.data.models[1].reasoningEfforts = []; h.renderComposer();
+  assert.ok(select.disabled && !h.get('reasoning-control').hidden);
+  await switchModel('plain'); assert.ok(h.get('reasoning-control').hidden);
+  await switchModel('m'); await choose(); await h.run("setMode('image')");
+  assert.ok(h.get('reasoning-control').hidden);
+  draft(h); await h.submitTask(event);
+  assert.equal(Object.hasOwn(submitted(h)[0].payload, 'reasoningEffort'), false);
+});
+
+test('studio parameter reuse restores the frozen effort or supplier default without silently crossing targets', async () => {
+  for (const [patch, expected] of [[{ reasoningEffort: 'low' }, 'low'], [{}, ''], [{ reasoningEffort: 'medium' }, 'inherit'],
+    [{ baseUrl: 'https://old.invalid', reasoningEffort: 'low' }, 'inherit'],
+    [{ modelId: 'another', reasoningEffort: 'low' }, 'inherit']]) {
+    const snapshot = { kind: 'chat', providerId: 'p', modelBindingId: 'm', modelId: 'remote', prompt: '历史', ...patch };
+    const h = await harness({ state: effortState({ tasks: [{ id: 't', conversationId: 'c', status: 'succeeded', snapshot }] }),
+      invoke(method) { if (method === 'task.reuse') return snapshot; } });
+    await h.reuseTask('t');
+    assert.equal(h.get('reasoning-select').value, expected);
+    assert.equal(submitted(h).length, 0);
+  }
+});
+
 test('task rendering includes cancellation, cancelled state and zero usage without invented cost', async () => {
   const h = await harness();
   const running = h.renderTask({ id: 't', status: 'running', snapshot: {} });
@@ -657,6 +814,109 @@ test('reuse warns about deleted references and requires review before using rema
   assert.equal(h.get('confirm-dialog').open, true); assert.match(h.get('confirm-message').textContent, /参考图.*(删除|缺失)/);
   h.finishConfirm(true); await pending;
   assert.equal(h.get('prompt').value, '原提示'); assert.deepEqual([...h.ui.referenceAssetIds], []);
+});
+
+async function imageReuseHarness(overrides = {}, previous = {}) {
+  const image = { ...model, kind: 'image', protocol: 'openai-images', maxImages: 4, sizes: ['1024x1024', '1536x1024'], qualities: ['high'], ...overrides };
+  const snapshot = { kind: 'image', providerId: 'p', providerName: '供应商', baseUrl: 'https://provider.invalid', modelBindingId: 'm',
+    modelId: 'remote', protocol: 'openai-images', prompt: '山水', params: { n: 4, size: '1536x1024', quality: 'high' }, ...previous };
+  const state = initial({ providers: [{ ...provider, baseUrl: 'https://provider.invalid' }], models: [image],
+    tasks: [{ id: 'old', status: 'succeeded', conversationId: 'c', snapshot }] });
+  const h = await harness({ state, invoke(method, payload) {
+    if (method === 'task.reuse') return snapshot;
+    if (method === 'task.submit') return accepted(payload);
+  } });
+  await h.click({ reuseTask: 'old' });
+  return h;
+}
+
+test('history image reuse preserves exact parameters and sends only on an explicit generation click', async () => {
+  const h = await imageReuseHarness();
+  assert.equal(h.get('send-label').textContent, '开始生成');
+  assert.equal(h.get('configuration-notice').hidden, true);
+  assert.equal(submitted(h).length, 0);
+  await h.submitTask(event);
+  assert.deepEqual(submitted(h)[0].payload.params, { n: 4, size: '1536x1024', quality: 'high' });
+});
+
+test('history image reuse shows changed count, size and quality; review, cancellation and approval never submit', async () => {
+  const h = await imageReuseHarness({ maxImages: 2, sizes: ['1024x1024'], qualities: ['standard'] });
+  const notice = h.get('configuration-notice');
+  assert.equal(notice.hidden, false);
+  for (const diff of ['4 → 2', '1536x1024 → 1024x1024', 'high → 默认']) assert.ok(notice.firstChild.textContent.includes(diff), diff);
+  assert.equal(h.get('send-label').textContent, '核对参数');
+  for (const result of [false, true]) {
+    const pending = h.submitTask(event); await settle();
+    assert.ok(h.get('confirm-dialog').open);
+    assert.match(h.get('confirm-message').textContent, /4 → 2[\s\S]*1536x1024 → 1024x1024[\s\S]*high → 默认/);
+    h.finishConfirm(result); await pending;
+    assert.equal(submitted(h).length, 0);
+    assert.equal(h.get('prompt').value, '山水');
+    assert.equal(h.get('send-label').textContent, result ? '开始生成' : '核对参数');
+  }
+  await h.submitTask(event);
+  assert.deepEqual(submitted(h)[0].payload.params, { n: 2, size: '1024x1024' });
+});
+
+test('history image reuse catches target drift, rejects stale approval and checks changed controls again', async () => {
+  const h = await imageReuseHarness({ modelId: 'new-model', protocol: 'gemini' }, { baseUrl: 'https://old.invalid/private' });
+  const notice = h.get('configuration-notice');
+  assert.match(notice.firstChild.textContent, /remote → new-model/);
+  assert.match(notice.firstChild.textContent, /openai-images → gemini/);
+  assert.match(notice.firstChild.textContent, /地址/);
+  assert.doesNotMatch(notice.firstChild.textContent, /private/);
+  const first = h.submitTask(event); await settle();
+  assert.ok(h.get('confirm-dialog').open);
+  h.data.models[0].modelId = 'model-after-refresh'; h.renderComposer();
+  h.finishConfirm(true); await first;
+  assert.equal(h.get('send-label').textContent, '核对参数');
+  const second = h.submitTask(event); await settle();
+  assert.match(h.get('confirm-message').textContent, /model-after-refresh/);
+  h.finishConfirm(true); await second;
+  assert.equal(h.get('send-label').textContent, '开始生成');
+  h.get('image-count').value = '1'; await h.get('image-count').dispatch('change');
+  assert.equal(h.get('send-label').textContent, '核对参数');
+  h.get('image-count').value = '4'; await h.get('image-count').dispatch('change');
+  assert.equal(h.get('send-label').textContent, '核对参数');
+  assert.equal(submitted(h).length, 0);
+});
+
+test('history image reuse with a missing provider requires manual model choice then review', async () => {
+  const h = await imageReuseHarness({}, { providerId: 'removed', providerName: '旧供应商', configurationMissing: true });
+  assert.equal(h.get('send-button').disabled, true);
+  assert.equal(h.get('model-select').value, '');
+  h.get('model-select').value = 'm'; await h.get('model-select').dispatch('change');
+  assert.match(h.get('configuration-notice').firstChild.textContent, /旧供应商 → 供应商/);
+  assert.equal(h.get('send-label').textContent, '核对参数');
+  assert.equal(submitted(h).length, 0);
+});
+
+test('gallery never exports hidden project, favorite, search, type or missing rows, even after a stale selection', async () => {
+  const assets = ['a', 'b', 'b2', 'b3', 'br'].map(id => ({ id, kind: id === 'br' ? 'reference' : 'generated',
+    fileName: id + '.png', projectId: id[0], favorite: id !== 'b2', missing: id === 'b3' }));
+  const h = await harness({ state: initial({ assets, projects: ['a', 'b'].map(id => projectFixture({ id })) }),
+    invoke(method) { if (method === 'asset.exportMany') return { saved: true }; } });
+  const scope = async id => { h.get('gallery-project').value = id; await h.get('gallery-project').dispatch('change'); };
+  await h.click({ view: 'gallery' });
+  await scope('a'); await h.click({ action: 'select-all-assets' });
+  await scope('b');
+  assert.equal(h.get('gallery-selection-count').textContent, '已选 0 张');
+  assert.equal(h.get('export-selected-button').disabled, true);
+  await h.click({ action: 'select-all-assets' });
+  assert.equal(h.get('gallery-selection-count').textContent, '已选 2 张');
+  await h.click({ view: 'favorites' });
+  assert.equal(h.get('gallery-selection-count').textContent, '已选 1 张');
+  for (const id of ['a', 'b2', 'b3', 'br']) h.ui.selectedAssetIds.add(id);
+  await h.click({ action: 'export-selected-assets' });
+  assert.deepEqual(h.calls.find(c => c.method === 'asset.exportMany').payload.ids, ['b']);
+  h.get('gallery-search').value = 'no result'; await h.get('gallery-search').dispatch('input');
+  h.get('gallery-search').value = ''; await h.get('gallery-search').dispatch('input');
+  assert.equal(h.get('gallery-selection-count').textContent, '已选 0 张');
+  await h.click({ action: 'select-all-assets' });
+  h.get('gallery-kind').value = 'reference'; await h.get('gallery-kind').dispatch('change');
+  assert.equal(h.get('export-selected-button').disabled, true);
+  await h.click({ action: 'select-all-assets' }); await h.click({ action: 'select-all-assets' });
+  assert.equal(h.get('gallery-selection-count').textContent, '已选 0 张');
 });
 
 test('gallery searches prompt, manages imported references and selection export cancellation', async () => {

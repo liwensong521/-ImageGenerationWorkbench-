@@ -1,7 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 const { validateBaseUrl } = require('./network.cjs');
-const { normalizeProtocol, modelProtocol, validateModelProtocol, imageOptions, imageQualities, isImageSize } = require('./protocols.cjs');
+const { normalizeProtocol, modelProtocol, validateModelProtocol, validateReasoningEffort, imageOptions, imageQualities, isImageSize } = require('./protocols.cjs');
 const now = () => new Date().toISOString();
 const uid = () => crypto.randomUUID();
 const fail = (message, code) => { throw Object.assign(new Error(message), { safe: true, ...(code ? { code } : {}) }); };
@@ -49,7 +49,15 @@ function createProviderConfig({ store, vault, adapter, changed, apiKeyFor }) {
     if (!Array.isArray(qualities) || qualities.length > allowed.length || qualities.some(q => !allowed.includes(q))) fail(`画质列表只能使用 ${allowed.join('、')}。`);
     const maxOutputTokens = input.maxOutputTokens ?? old?.maxOutputTokens ?? 4096;
     if (!Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > 1048576) fail('输出 token 上限应为 1 至 1048576 的整数。');
-    return { id: modelId, providerId: provider.id, name: text(input.name, '模型显示名称', 80), modelId: text(input.modelId, '上游模型 ID', 200), kind: input.kind, protocol,
+    const upstream = text(input.modelId, '上游模型 ID', 200);
+    // Retain a level for partial edits of this binding, never for a new target.
+    const sameTarget = old && old.kind === input.kind && old.modelId === upstream && modelProtocol(old) === protocol;
+    const effort = input.reasoningEffort === undefined && sameTarget ? old.reasoningEffort : input.reasoningEffort;
+    const reasoningEfforts = input.reasoningEfforts === undefined && sameTarget ? old.reasoningEfforts : input.reasoningEfforts;
+    const reasoningEffort = validateReasoningEffort({ kind: input.kind, protocol, modelId: upstream, reasoningEffort: effort, reasoningEfforts });
+    return { id: modelId, providerId: provider.id, name: text(input.name, '模型显示名称', 80), modelId: upstream, kind: input.kind, protocol,
+      ...(reasoningEfforts !== undefined ? { reasoningEfforts: [...reasoningEfforts] } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       stream: input.kind === 'chat' && input.stream !== false, streamUsage: input.kind === 'chat' && input.streamUsage === true,
       vision: input.kind === 'chat' && (input.vision ?? old?.vision) === true, ...(input.kind === 'chat' ? { maxOutputTokens } : {}),
       qualities: [...new Set(qualities)], referenceImages: input.kind === 'image' && input.referenceImages === true, sizes: [...new Set(sizes)], maxImages,

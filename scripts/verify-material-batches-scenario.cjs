@@ -110,7 +110,7 @@ module.exports = async function verifyMaterialBatches(context) {
   await evaluate('batchUI.click({batchAction:"tab",tab:"plan"})');
   await screenshot('materials-sidebar-900');
   await require('./verify-function-batches-ui.cjs')(context, { projectId: p.id, returnBatchId: second, reply });
-  await require('./verify-material-refinement-ui.cjs')(context, { projectId: p.id, materialBatchId: second, itemId: targetId });
+  await require('./verify-material-refinement-ui.cjs')(context, { projectId: p.id, materialBatchId: second, itemId: targetId, chatModelId: chatModel.id });
   const requestsBeforeRestart = calls.length;
   await context.restart();
   const restored = await invoke('project.get', { id: p.id });
@@ -126,7 +126,7 @@ module.exports = async function verifyMaterialBatches(context) {
   await click('[data-batch-action="tab"][data-tab="run"]');
   await click('[data-batch-action="result-detail"][data-item-id="' + targetId + '"]');
   await click('[data-batch-action="refine-open"]');
-  await check('document.querySelectorAll(".refinement-message.user").length===2', 'single-material refinement conversation survives service and renderer restart');
+  await check('document.querySelectorAll(".refinement-message.user").length===4', 'single-material refinement conversation survives service and renderer restart');
   await check('document.querySelector("[data-batch-action=refine-generate]").disabled && document.querySelector(".refinement-suggestion").textContent.includes("本版已提交")', 'restart recovers accepted refinement generation and does not offer a duplicate paid request');
   await evaluate('batchUI.click({batchAction:"refine-generate"})');
   assert.equal(calls.length, requestsBeforeRestart);

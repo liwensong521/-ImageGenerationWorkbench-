@@ -415,12 +415,33 @@ test('only explicit current-item split instructions grant a bounded structural e
   }
 });
 
+test('a split may name both current sync destinations, not another target, question or extra action', () => {
+  const { splitCount } = require('../core/material-split.cjs');
+  const name = '功法与武技图标内容系列', sync = '，并同步当前素材清单和指令文档';
+  for (const phrase of [
+    '直接拆成10个素材条目' + sync,
+    '请将「' + name + '」直接拆分为 １０ 个独立素材条目，并同步更新当前的素材清单和当前的图片指令文档。',
+    '直接拆成十个素材条目并同步至当前图片指令文档与素材清单！',
+  ]) assert.equal(splitCount(phrase, name), 10, phrase);
+  for (const phrase of [
+    '先不要直接拆成10个素材条目' + sync, '把另一个系列拆成10个素材条目' + sync,
+    '能拆成10个素材条目' + sync + '吗？', '如果直接拆成10个素材条目' + sync + '会怎样？',
+    '能直接拆成10个素材条目' + sync + '吗？', '帮我拆成10个素材条目' + sync + '？',
+    '直接拆成10个素材条目吗' + sync, '直接拆成10个素材条目，并同步当前素材清单和素材清单',
+    '“直接拆成10个素材条目' + sync + '”', '直接拆成10个素材条目' + sync + '，并生成图片',
+    '直接拆成10个素材条目，并同步另一份素材清单和指令文档', '直接拆成10个素材条目，但不要同步当前素材清单和指令文档',
+    '直接拆成10个素材条目，并同步当前素材清单和指令文档v2', '直接拆成10个素材条目' + sync + '之前先问我',
+  ]) assert.equal(splitCount(phrase, name), 0, phrase);
+});
+
 test('unsolicited, incomplete, duplicate or mis-scoped split replies do not apply or offer single image generation', async t => {
   const parts = ['甲', '乙', '丙'].map(name => ({ name, scene: '画面' + name, finalPrompt: '只画' + name }));
   let result;
   const x = setup(t, { chat: async () => ({ text: JSON.stringify(result) }) });
   const input = await ready(x), before = x.store().exportData().tables;
   for (const [prompt, splitItems, extra] of [
+    ['直接拆成10个素材条目，并同步当前素材清单和指令文档', undefined, { reply: '可以拆分' }],
+    ['直接拆成10个素材条目，并同步当前素材清单和指令文档', parts],
     ['看看是否可以拆', parts], ['直接拆成三项', parts.slice(1)], ['直接拆成三项', [parts[0], parts[0], parts[2]]],
     ['直接拆成三项', parts, { finalPrompt: '改动当前单图' }],
     ['直接拆成三项', [parts[0], parts[1], { ...parts[2], itemId: 'item-2' }]],

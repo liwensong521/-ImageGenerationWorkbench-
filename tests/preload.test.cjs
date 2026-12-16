@@ -10,13 +10,15 @@ function bridge(reply) {
   vm.runInNewContext(source, { require: name => {
     assert.equal(name, 'electron');
     return { contextBridge: { exposeInMainWorld: (name, value) => { assert.equal(name, 'workbench'); workbench = value; } },
-      ipcRenderer: { invoke: async (...args) => { calls.push(args); return reply(...args); } } };
+      ipcRenderer: { on: channel => assert.equal(channel, 'workbench:close-prompt'),
+        invoke: async (...args) => { calls.push(args); return reply(...args); } } };
   } });
   return { workbench, calls };
 }
 
 test('preload default invocation remains data-or-throw for existing callers', async () => {
   const x = bridge((_channel, method) => method === 'state.get' ? { ok: true, data: { projects: [] } } : { ok: false, error: '本地校验未通过。' });
+  assert.deepEqual(Object.keys(x.workbench).sort(), ['invoke', 'subscribe']);
   assert.deepEqual(await x.workbench.invoke('state.get'), { projects: [] });
   await assert.rejects(x.workbench.invoke('project.chat', {}), /本地校验未通过/);
   assert.deepEqual(x.calls[1], ['workbench:invoke', 'project.chat', {}]);

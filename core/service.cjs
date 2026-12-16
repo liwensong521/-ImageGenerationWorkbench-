@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { PROTOCOLS, normalizeProtocol, modelProtocol, imageQualities } = require('./protocols.cjs');
+const { PROTOCOLS, normalizeProtocol, modelProtocol, validateReasoningEffort, imageQualities } = require('./protocols.cjs');
 const { createProviderConfig } = require('./provider-config.cjs');
 const { usageNumbers } = require('./openai.cjs');
 const { parsePlanReply, validatePlan, buildFinalPrompt, stripCommonPrefix, planChecksum, planToMarkdown } = require('./plan.cjs');
@@ -9,6 +9,7 @@ const { createBatch } = require('./batch.cjs');
 const { createMaterialBatches } = require('./material-batches.cjs');
 const { createMaterialRefinement } = require('./material-refinement.cjs');
 const documentPolicy = require('./current-document.cjs');
+const { revisionMatches } = require('./refinement-confirmation.cjs');
 const { recoverSplitInventory } = require('./material-split.cjs');
 const { nextSequenceNumber } = require('./sequence-numbers.cjs');
 const { QUESTION_RULES, normalizeQuestions, displayedQuestions, createPlanningAnswers } = require('./planning-answers.cjs');
@@ -51,10 +52,11 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
   };
   let batch;
   let maintenance = null;
+  const hasActiveTasks = () => running.size > 0 || store.list('tasks').some(task => ACTIVE.has(task.status))
+    || store.list('batchRuns').some(run => ACTIVE_RUN.has(run.status));
   async function maintain(mode, operation) {
     if (maintenance || pendingOperations.size) fail('还有其他操作进行中，请完成后再进行备份或恢复。');
-    if (running.size || store.list('tasks').some(task => ACTIVE.has(task.status))
-        || store.list('batchRuns').some(run => ACTIVE_RUN.has(run.status))) fail('请先等待或取消所有任务，再进行备份或恢复。');
+    if (hasActiveTasks()) fail('请先等待或取消所有任务，再进行备份或恢复。');
     maintenance = mode;
     changed();
     try { return await operation(); }
@@ -142,17 +144,27 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
   } });
   const getProject = (projectId, batchId) => materials.scoped(projectId, batchId);
   const getDocumentProject = (projectId, batchId) => materials.scoped(projectId, batchId, true);
-  const refinement = createMaterialRefinement({ store, materials, projectVersion, projectUnlocked, submit, buildVersion, writeVersion, reviseDocument, get, id, text, fail,
+  const refinement = createMaterialRefinement({ store, materials, projectVersion, projectUnlocked, submit, buildVersion, writeVersion, reviseDocument, get, id, text, fail, changed,
     assertIdle: project => batch.assertScopeIdle(project.id, new Set([project.materialBatchId])) });
   const planning = createPlanningAnswers({ store, materials, getProject, writeVersion, reviseDocument, projectUnlocked, planOptions, changed,
     assertIdle: project => batch.assertScopeIdle(project.id, new Set([project.materialBatchId])) });
   recoverInterruptedTasks();
 
+  // A derived renderer hint only. Never rewrite the immutable plan snapshot.
+  function displayVersion(project, version) {
+    if (!version.confirmedAt || version.supersededBy || version.deletedAt || !version.materialListId) return version;
+    const owner = project?.materialBatches.find(b => b.id === version.materialBatchId);
+    if (!owner || owner.deleted || !owner.instructionOverrides?.length || owner.materialsRevision === version.materialsRevision) return version;
+    const scope = { ...owner, id: project.id, materialBatchId: owner.id };
+    return revisionMatches(scope, version, materials, store) ? { ...version, materialsRevisionAligned: true } : version;
+  }
   function state() {
+    const projects = store.list('projects').map(materials.ensure);
+    const byId = new Map(projects.map(p => [p.id, p]));
     return { protocols: PROTOCOLS, providers: store.list('providers').map(safeProvider), models: store.list('models').map(model => ({ ...model, protocol: modelProtocol(model) })),
       conversations: store.list('conversations').sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
       messages: store.list('messages'), tasks: store.list('tasks'), assets: store.list('assets').map(safeAsset), documents: store.list('documents').map(documentMetadata),
-      projects: store.list('projects').map(materials.ensure), planVersions: store.list('planVersions'), batchRuns: store.list('batchRuns'), batchOutputs: store.list('batchOutputs'),
+      projects, planVersions: store.list('planVersions').map(v => displayVersion(byId.get(v.projectId), v)), batchRuns: store.list('batchRuns'), batchOutputs: store.list('batchOutputs'),
       settings: { dataDirectory: store.directory, credentialStorageAvailable: vault.available(), maintenance } };
   }
 
@@ -614,7 +626,8 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     const prepared = preparedAnswer.messages ? { messages: preparedAnswer.messages, context: {} } :
       projectMessages(project, prompt, { system: DISCUSSION_SYSTEM + QUESTION_RULES, attachments, documents, requireFullPlan: planRequested, planRequested,
       freshDocument: freshDocumentPrompt(prompt), draftUpdate: planRequested ? draft : null });
-    return submit({ requestId, conversationId: project.conversationId, providerId: model.providerId, modelBindingId: model.id, kind: 'chat', prompt },
+    return submit({ requestId, conversationId: project.conversationId, providerId: model.providerId, modelBindingId: model.id, kind: 'chat', prompt,
+      reasoningEffort: input.reasoningEffort },
       { purpose: 'planning-chat', projectId: project.id, materialBatchId: project.materialBatchId, requestedMaterialBatchId: input.materialBatchId, messages: prepared.messages, planContext: { ...prepared.context, ...preparedAnswer.guard }, attachmentAssetIds: attachments, documentIds: documents, materialsRevision: project.materialsRevision || 0 });
   }
   function hydrateMessages(messages, model) {
@@ -868,7 +881,8 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       prepared.context.documentBinding = documentPolicy.binding(project, current, materials);
       if (targetItemIds) Object.assign(prepared.context, { targetItemIds, freshDocument: rewrite });
     }
-    return submit({ requestId, conversationId: project.conversationId, providerId: model.providerId, modelBindingId: model.id, kind: 'chat', prompt },
+    return submit({ requestId, conversationId: project.conversationId, providerId: model.providerId, modelBindingId: model.id, kind: 'chat', prompt,
+      reasoningEffort: input.reasoningEffort },
       { purpose: 'plan', projectId: project.id, materialBatchId: project.materialBatchId, messages: prepared.messages, planContext: prepared.context,
         ...(input.autoApply === true ? { autoApply: true, materialsRevision: project.materialsRevision } : {}) });
   }
@@ -957,6 +971,12 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     const provider = internal.provider || currentProvider;
     const sourceModel = internal.model || currentModel;
     const model = { ...sourceModel, protocol: modelProtocol(sourceModel) };
+    // Only this turn's explicit choice overrides the binding. An empty string
+    // means no upstream parameter, even if the binding has a default level.
+    if (input.reasoningEffort !== undefined) model.reasoningEffort = input.reasoningEffort;
+    const reasoningEffort = validateReasoningEffort(model);
+    delete model.reasoningEfforts;
+    if (!reasoningEffort) delete model.reasoningEffort;
     if (internal.purpose === 'batch' && (provider.credentialRevision || null) !== (currentProvider.credentialRevision || null)) fail('供应商凭证已更换，请使用当前配置创建新的批次，旧批次不会改用新密钥。');
     if (input.kind !== model.kind) fail('所选模型不支持当前创作类型。');
     const prompt = text(input.prompt, '提示词', 32000);
@@ -990,6 +1010,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     const projectChat = conversation.projectId && model.kind === 'chat' && !internal.purpose ? projectMessages(getProject(conversation.projectId, input.materialBatchId), prompt) : null;
     const snapshot = { providerId: provider.id, providerName: provider.name, baseUrl: provider.baseUrl,
       modelBindingId: model.id, modelName: model.name, modelId: model.modelId, protocol: model.protocol, kind: model.kind,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       prompt, params, referenceAssetIds: [...referenceIds], ...(internal.planContext ? { planContext: internal.planContext } : {}),
       ...(projectChat ? { projectContext: projectChat.context } : {}),
       ...(internal.referenceHashes ? { referenceHashes: internal.referenceHashes } : {}),
@@ -1173,15 +1194,19 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     },
     'project.restore': input => saveProject({ ...get('projects', input.id), archived: false }),
     'plan.delete': deletePlan,
-    'plan.generate': generatePlan,
+    // Roll back material confirmation if a stale level or other preflight fails.
+    'plan.generate': input => store.transaction(() => generatePlan(input)),
     'plan.create': createPlan,
     'plan.apply': applyPlan,
     'plan.update': updatePlan,
     'plan.confirm': confirmPlan,
-    'plan.get': input => projectVersion(getDocumentProject(input.projectId, input.materialBatchId), input.versionId),
+    'plan.get': input => {
+      const project = getDocumentProject(input.projectId, input.materialBatchId);
+      return displayVersion(project, projectVersion(project, input.versionId));
+    },
     'plan.list': input => {
       const project = getDocumentProject(input.projectId, input.materialBatchId);
-      return store.list('planVersions').filter(version => version.projectId === project.id && materials.sameFunction(project, version) && !version.deletedAt && !version.supersededBy).sort((a, b) => a.version - b.version);
+      return store.list('planVersions').filter(version => version.projectId === project.id && materials.sameFunction(project, version) && !version.deletedAt && !version.supersededBy).sort((a, b) => a.version - b.version).map(v => displayVersion(project, v));
     },
     'plan.exportMarkdown': input => {
       const project = getDocumentProject(input.projectId, input.materialBatchId), version = projectVersion(project, input.versionId);
@@ -1300,7 +1325,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
   };
 
   batch = createBatch({ store, native, materials, submit, cancelTask: handlers['task.cancel'], changed, track, assetPath, apiKeyFor, isClosed: () => closed,
-    resolveRefinementPrompt: refinement.generationPrompt });
+    resolveRefinementPrompt: refinement.generationPrompt, confirmRefinementForRun: refinement.confirmForRun });
   batch.recover();
   Object.assign(handlers, batch.handlers, materials.handlers);
   return {
@@ -1318,6 +1343,8 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       return track(result);
     },
     isMaintaining() { return Boolean(maintenance); },
+    // Main process only: closing never exposes or resubmits any task contents.
+    hasPendingWork() { return pendingOperations.size > 0 || hasActiveTasks(); },
     async whenIdle() {
       for (;;) {
         const tail = queue;

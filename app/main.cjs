@@ -1,4 +1,5 @@
-const { app, BrowserWindow, ipcMain, protocol, dialog, shell, safeStorage, nativeImage, session } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, dialog, shell, safeStorage, nativeImage, session, Tray, Menu, MessageChannelMain } = require('electron');
+const { installWindowClose, restoreWindow } = require('./window-close.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -27,6 +28,7 @@ let window;
 let store;
 let service;
 let closing = false;
+let windowClose;
 
 function resolveAsset(assetId) {
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(assetId)) throw safeError('素材 ID 无效。');
@@ -168,7 +170,11 @@ async function start() {
         method === 'project.material.chat' && error.code === 'MATERIAL_SPLIT_CONFLICT') ? { code: error.code } : {}) }; }
   });
   window = new BrowserWindow({ width: 1360, height: 900, minWidth: 900, minHeight: 680, show: !smoke, backgroundColor: '#f7f9fd', autoHideMenuBar: true, title: '绘境 · 个人 AI 创作工作台', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, offscreen: smoke, backgroundThrottling: !smoke } });
-  window.on('close', event => { if (service?.isMaintaining()) event.preventDefault(); });
+  if (process.platform === 'win32' && !smoke) {
+    windowClose = installWindowClose({ app, window, service, dialog, Tray, Menu, nativeImage, rendererUrl, MessageChannelMain });
+  } else {
+    window.on('close', event => { if (service?.isMaintaining()) event.preventDefault(); });
+  }
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
   window.webContents.on('will-attach-webview', event => event.preventDefault());
@@ -193,14 +199,16 @@ async function start() {
 
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
+  if (closing) return;
   if (service?.isMaintaining()) { event.preventDefault(); return; }
   closing = true;
+  windowClose?.dispose();
   service?.close?.();
   try { store?.close(); } catch { /* Already closed. */ }
 });
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', () => { if (window) { if (window.isMinimized()) window.restore(); window.focus(); } });
+  app.on('second-instance', () => { if (!closing) restoreWindow(window); });
   app.whenReady().then(start).catch(error => {
     if (smoke) {
       console.error('Desktop smoke failed:', error.name, error.code || '', String(error.message).replace(/(?:Bearer\s+|sk-)[^\s]+/g, '[redacted]'));

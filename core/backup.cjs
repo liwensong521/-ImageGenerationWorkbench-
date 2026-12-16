@@ -19,7 +19,7 @@ const TABLES = ['providers', 'models', 'conversations', 'messages', 'tasks', 'as
 const OPTIONAL_TABLES = new Set(['projects', 'planVersions', 'batchRuns', 'batchOutputs', 'documents']);
 const RUN_STATUSES = ['running', 'pausing', 'paused', 'completed', 'cancelled'];
 const SAVE_STATUSES = ['pending', 'saving', 'saved', 'failed', 'skipped'];
-const { normalizeProtocol, modelProtocol, validateModelProtocol, imageQualities, isImageSize } = require('./protocols.cjs');
+const { normalizeProtocol, modelProtocol, validateModelProtocol, validateReasoningEffort, imageQualities, isImageSize } = require('./protocols.cjs');
 const requestProtocol = (model, provider) => model.protocol && model.protocol !== 'openai' ? modelProtocol(model) : provider.protocol;
 const MAX_IMAGE = 20 * 1024 * 1024;
 const MAX_CREDENTIAL = 32 * 1024;
@@ -177,6 +177,8 @@ function checkRecord(record, table) {
   if (own(record, 'snapshot')) {
     if (!object(record.snapshot)) fail('历史快照结构无效。');
     for (const key of ['providerName', 'modelName', 'modelId', 'prompt']) optionalType(record.snapshot, key, 'string');
+    if (own(record.snapshot, 'reasoningEfforts')) fail('历史快照不能包含模型思考程度列表。');
+    if (own(record.snapshot, 'reasoningEffort')) validateReasoningEffort(record.snapshot);
     if (own(record.snapshot, 'params') && !object(record.snapshot.params)) fail('历史快照参数无效。');
     if (own(record.snapshot, 'documentIds')) idArray(record.snapshot.documentIds);
     if (own(record.snapshot, 'referenceAssetIds')) idArray(record.snapshot.referenceAssetIds);
@@ -187,6 +189,7 @@ function checkRecord(record, table) {
   if (table === 'providers' && record.protocol) normalizeProtocol(record.protocol);
   if (table === 'models') {
     if (record.protocol && record.kind) validateModelProtocol(record.protocol, record.kind);
+    if (own(record, 'reasoningEffort') || own(record, 'reasoningEfforts')) validateReasoningEffort(record);
     if (own(record, 'maxOutputTokens') && (!Number.isSafeInteger(record.maxOutputTokens) || record.maxOutputTokens < 1 || record.maxOutputTokens > 1048576)) fail('备份模型输出上限无效。');
     if (own(record, 'kind') && !['chat', 'image'].includes(record.kind)) fail('备份模型类型无效。');
     if (own(record, 'sizes') && (!Array.isArray(record.sizes) || record.sizes.length > 20 || record.sizes.some(size => !isImageSize(size, modelProtocol(record))))) fail('备份模型图片尺寸无效。');
@@ -528,6 +531,17 @@ function checkBatchRelations(tables) {
     if (!Array.isArray(run.modelSnapshot.sizes) || !run.modelSnapshot.sizes.length || typeof run.modelSnapshot.modelId !== 'string' || typeof run.providerSnapshot.baseUrl !== 'string' || typeof run.projectName !== 'string' || !Number.isInteger(run.batchSize) || run.batchSize < 1 || run.batchSize > 200 || !['batch', 'continuous'].includes(run.mode) || run.quality !== null && !imageQualities(modelProtocol(run.modelSnapshot)).includes(run.quality)) fail('备份批次请求配置无效。');
     if (run.outputDirectory !== null && typeof run.outputDirectory !== 'string' || typeof run.outputNeedsSelection !== 'boolean' || !Array.isArray(run.items) || !run.items.length || run.items.length > 200) fail('备份批次目录或条目无效。');
     if (own(run, 'manualPromptEdit') && (run.manualPromptEdit !== true || !validHash(run.reviewedPreviewKey) || run.refinementTaskId !== undefined || run.sourceMode || run.redoneFrom)) fail('备份手动指令缺少独立的审阅授权。');
+    if (own(run, 'manualPromptApproval')) {
+      const proof = run.manualPromptApproval;
+      keys(proof, ['confirmedListId', 'confirmedRevision', 'alignedBeforeConfirm', 'itemIds']);
+      idArray(proof.itemIds);
+      const owner = project.materialBatches?.find(batch => batch.id === run.materialBatchId);
+      if (!run.manualPromptEdit || !Number.isSafeInteger(proof.confirmedRevision) || proof.confirmedRevision < 0 ||
+          typeof proof.alignedBeforeConfirm !== 'boolean' || version.materialListId && version.materialListId !== proof.confirmedListId ||
+          proof.confirmedListId !== null && !owner?.materialLists?.some(list => list.id === proof.confirmedListId) ||
+          !proof.itemIds.length ||
+          proof.itemIds.some(id => !run.items.some(item => item.itemId === id))) fail('备份手动指令清单确认回执无效。');
+    }
     let refinementTask = null, refinementSuggestion = null;
     if (run.refinementTaskId !== undefined) {
       refinementTask = required('tasks', run.refinementTaskId);

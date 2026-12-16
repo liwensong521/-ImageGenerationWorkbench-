@@ -24,6 +24,7 @@ function checkRefinementRelations(maps, { fail, checkId, object }) {
     checkId(task.requestId);
     const project = required('projects', task.projectId), version = required('planVersions', details.versionId), output = required('batchOutputs', details.outputId);
     const batch = project.materialBatches?.find(row => row.id === task.materialBatchId);
+    if (Object.hasOwn(details, 'confirmationSource') && !/^[0-9a-f]{64}$/.test(details.confirmationSource)) fail('备份单图确认来源无效。');
     if (!batch || task.conversationId !== project.conversationId || task.itemId !== details.itemId || !sameScope(version, task) || !version.items.some(row => row.itemId === task.itemId) || details.versionChecksum !== version.contentChecksum) fail('备份素材修改文档或条目关联无效。');
     const selection = details.selection, origin = project.materialBatches.find(row => row.id === output.materialBatchId);
     if (!object(selection) || !['generated', 'reuse'].includes(selection.type) || selection.outputId !== output.id || !Number.isFinite(Date.parse(selection.chosenAt)) || output.projectId !== project.id || output.generationStatus !== 'succeeded' || output.assetId !== details.assetId || origin?.outputChoices[output.id] !== 'adopt') fail('备份素材修改原图采用关联无效。');
@@ -59,6 +60,18 @@ function checkRefinementRelations(maps, { fail, checkId, object }) {
     if (message.refinementItemId === undefined && message.refinement === undefined && message.materialSplit === undefined && task?.purpose !== 'material-refine') continue;
     if (task?.purpose !== 'material-refine' || message.refinementItemId !== task.itemId || ![task.userMessageId, task.assistantMessageId].includes(message.id)) fail('备份素材修改消息任务关联无效。');
     const suggestion = message.refinement, details = task.snapshot.refinement;
+    if (suggestion && ['confirmedAt', 'confirmedRevision', 'confirmedListId', 'confirmedScope', 'alignedBeforeConfirm'].some(k => Object.hasOwn(suggestion, k))) {
+      const version = required('planVersions', details.versionId);
+      const owner = required('projects', task.projectId).materialBatches.find(b => b.id === task.materialBatchId);
+      if (message.planVersionId || !version.confirmedAt || typeof suggestion.confirmedAt !== 'string' ||
+          !Number.isFinite(Date.parse(suggestion.confirmedAt)) || !Number.isSafeInteger(suggestion.confirmedRevision) ||
+          suggestion.confirmedRevision < 0 || !/^[0-9a-f]{64}$/.test(suggestion.confirmedScope) ||
+          typeof suggestion.alignedBeforeConfirm !== 'boolean' ||
+          version.materialListId && version.materialListId !== suggestion.confirmedListId ||
+          suggestion.confirmedListId !== null && !owner?.materialLists?.some(list => list.id === suggestion.confirmedListId)) {
+        fail('备份单图确认回执无效。');
+      }
+    }
     if (suggestion !== undefined && (details.split || !object(suggestion) || task.status !== 'succeeded' || message.status !== 'succeeded' || message.role !== 'assistant' || !validPrompt(suggestion.finalPrompt) || ['itemId', 'outputId', 'versionId'].some(field => suggestion[field] !== details[field]))) fail('备份素材修改建议关联或完整指令无效。');
     if (message.materialSplit !== undefined && (!details.split || !message.planVersionId || message.role !== 'assistant' ||
         message.status !== 'succeeded' || !Array.isArray(message.materialSplit?.itemIds))) fail('备份素材拆分回执无效。');

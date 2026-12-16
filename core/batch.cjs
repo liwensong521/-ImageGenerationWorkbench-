@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { validatePlan, planChecksum, planToMarkdown } = require('./plan.cjs');
+const { revisionMatches, assertCurrentPromptRows, savePromptApproval } = require('./refinement-confirmation.cjs');
 const { checkOutputDirectory, saveBatchAsset, writeRunDocuments } = require('./output.cjs');
 const ACTIVE = new Set(['queued', 'running']);
 const RUNNING = new Set(['running', 'pausing']);
@@ -14,7 +15,7 @@ const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const fail = message => { throw Object.assign(new Error(message), { safe: true }); };
 const checkId = value => { if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(value)) fail('批次记录 ID 无效。'); return value; };
 
-function createBatch({ store, native, materials, submit, cancelTask, changed, track, assetPath, apiKeyFor, isClosed, resolveRefinementPrompt }) {
+function createBatch({ store, native, materials, submit, cancelTask, changed, track, assetPath, apiKeyFor, isClosed, resolveRefinementPrompt, confirmRefinementForRun }) {
   // Capabilities never enter the database, task snapshots, or exported manifests.
   const authorizations = new Map();
   const locks = new Map();
@@ -40,6 +41,32 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     if (store.list('batchOutputs').some(output => output.projectId === projectId && output.materialBatchId === materialBatchId &&
         itemIds.includes(output.itemId) && output.generationStatus === 'uncertain' && !output.resolution)) fail('所选素材有待核对请求，请先明确处理状态不明的结果。');
   }
+  // Renderer request IDs are transient. Check persisted work after idempotency
+  // and all asynchronous preparation, before any new run or prompt is saved.
+  function assertNoPausedOverlap(project, next) {
+    const paid = new Set(next.items.filter(item => !item.reusable).map(item => item.itemId));
+    if (!paid.size) return;
+    const paused = store.list('batchRuns').filter(run => run.status === 'paused' && run.projectId === project.id &&
+      run.materialBatchId === next.materialBatchId && materials.sameFunction(project, run) &&
+      run.items?.some(item => item.status === 'pending') &&
+      run.items.some(item => item.status !== 'skipped' && paid.has(item.itemId)));
+    if (!paused.length) return;
+    // An in-place edit changes the physical version ID. Follow only reciprocal
+    // links in the same list; unrelated documents may reuse ordinals and IDs.
+    let version = get('planVersions', next.planVersionId);
+    const ids = new Set([version.id]);
+    while (version.supersedes && !ids.has(version.supersedes)) {
+      const prior = store.get('planVersions', version.supersedes);
+      if (!prior || prior.deletedAt || prior.supersededBy !== version.id || prior.projectId !== project.id ||
+          prior.materialBatchId !== next.materialBatchId || prior.materialListId !== version.materialListId ||
+          prior.version !== version.version || !materials.sameFunction(project, prior)) break;
+      ids.add(prior.id);
+      version = prior;
+    }
+    if (paused.some(run => ids.has(run.planVersionId))) {
+      fail('所选素材与已暂停的任务重叠，请在「执行历史」中继续或处理原任务。未新建任务。');
+    }
+  }
   function refinementOverride(input, project, version) {
     if (input.refinementTaskId === undefined) return null;
     const taskId = checkId(input.refinementTaskId);
@@ -48,7 +75,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     if (typeof resolveRefinementPrompt !== 'function') fail('当前无法校验修改建议，请重新打开修改面板。');
     const suggestion = resolveRefinementPrompt({ projectId: project.id, materialBatchId: project.materialBatchId, taskId, versionId: version.id, itemId });
     if (!suggestion || suggestion.itemId !== itemId || typeof suggestion.finalPrompt !== 'string' || !suggestion.finalPrompt.trim() || suggestion.finalPrompt.length > 32000) fail('修改建议与所选图片不匹配，请重新讨论。');
-    return { taskId, itemId, finalPrompt: suggestion.finalPrompt };
+    return { taskId, itemId, finalPrompt: suggestion.finalPrompt, confirmed: suggestion.confirmed === true };
   }
   function manualEdits(input, reviewed, version, effectiveItems, force) {
     if (input.manualPrompts === undefined) return null;
@@ -101,7 +128,11 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
   async function prepare(input, reviewed = false) {
     const selected = materials.scoped(input.projectId, input.materialBatchId, true);
     if (selected.archived) fail('请先恢复已归档项目。');
-    if (selected.activeMaterialListId && selected.materials?.length && !selected.materials.some(row => row.selected !== false)) fail('本轮没有要制作的素材，不能回退到旧指令生成。');
+    const emptySelection = p => p.activeMaterialListId && !p.materials?.some(row => row.selected !== false);
+    // An explicitly confirmed single redraw is independent of the planning
+    // checkboxes. Never fall back to a previous handoff or a broader batch.
+    const explicitRedraw = reviewed && input.refinementTaskId && input.versionId && input.materialBatchId;
+    if (emptySelection(selected) && !explicitRedraw) fail('本轮没有要制作的素材，不能回退到旧指令生成。');
     const versionId = input.versionId || selected.generationVersionId;
     if (!versionId) fail('请先确认并发送图片指令文档。');
     const version = get('planVersions', versionId);
@@ -112,9 +143,14 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     if (!reviewed && input.versionMode !== 'selected' && versionId !== selected.generationVersionId) fail('请先确认并发送所选文档，再启动图片生成。');
     if (version.projectId !== project.id || (!reviewed && !version.confirmedAt) || planChecksum(version) !== version.contentChecksum) fail('请选择本项目内容完整的文档版本。');
     if (reviewed && (!version.confirmedAt && project.draftVersionId !== version.id ||
-        !input.refinementTaskId && version.materialListId && Number.isInteger(version.materialsRevision) && version.materialsRevision !== project.materialsRevision ||
-        version.materialListId && project.activeMaterialListId !== version.materialListId ||
-        project.activeMaterialListId && !project.materials?.some(row => row.selected !== false))) fail('当前指令版本或图片模型已变化，或本轮没有要制作的素材。');
+        !input.refinementTaskId && version.materialListId && Number.isInteger(version.materialsRevision) && !revisionMatches(project, version, materials, store) ||
+        version.materialListId && project.activeMaterialListId !== version.materialListId)) fail('当前指令版本或图片模型已变化，或本轮没有要制作的素材。');
+    if (input.manualPrompts !== undefined && input.refinementTaskId !== undefined) fail('手动修改与 AI 建议只能分别审阅，不能同时提交。');
+    const override = refinementOverride(input, project, version);
+    if ((emptySelection(selected) || emptySelection(project)) &&
+        !(explicitRedraw && input.materialBatchId === project.materialBatchId && override?.confirmed)) {
+      fail('本轮没有要制作的素材，不能回退到旧指令生成。请先确认这张图的新指令。');
+    }
     const model = input.modelBindingId && store.get('models', checkId(input.modelBindingId));
     const provider = model && store.get('providers', checkId(model.providerId));
     if (!model?.enabled || !provider?.enabled || model.kind !== 'image') fail('请选择启用的图片模型和供应商。');
@@ -134,8 +170,9 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     for (const field of ['itemIds', 'forceItemIds']) if (input[field] !== undefined && (!Array.isArray(input[field]) || new Set(input[field]).size !== input[field].length || input[field].some(id => !version.items.some(item => item.itemId === id)))) fail('选择的图片条目无效。');
     if (reviewed && input.forceItemIds?.some(itemId => !input.itemIds.includes(itemId))) fail('强制重绘不能扩大已审阅的范围。');
     const effectiveItems = materials.effectiveItems(project, version);
-    const override = refinementOverride(input, project, version), force = new Set(input.forceItemIds || []);
+    const force = new Set(input.forceItemIds || []);
     const edits = manualEdits(input, reviewed, version, effectiveItems, force);
+    if (edits) assertCurrentPromptRows(project, version, [...edits.keys()], store, fail);
     const items = effectiveItems.map(item => {
       const prompt = edits?.get(item.itemId) ?? (override?.itemId === item.itemId ? override.finalPrompt : undefined);
       const executionItem = prompt === undefined ? item : { ...item, finalPrompt: prompt };
@@ -253,6 +290,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
         mode: prepared.mode, quality: first.run.quality, items: prepared.entries.map(entry => entry.target) }, first.run),
         materialBatchId: project.materialBatchId, functionBatchId: project.functionBatchId, sourceMode: 'original' };
       delete run.redoneFrom;
+      assertNoPausedOverlap(project, run);
       store.put('batchRuns', run); authorizations.set(run.id, { directory: input.outputDirectory, authorizationId: input.outputAuthorizationId }); changed();
       await serial(run.id, async () => { await initialDocuments(run); await pump(run.id); }); return view(run.id);
     });
@@ -308,8 +346,9 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
         if (!item || item.finalPrompt !== override.finalPrompt || preview.refinementTaskId !== override.taskId) fail('修改建议已变化，请重新打开修改面板后提交。');
       }
       if (busy(input.projectId, null, preview.materialBatchId)) fail('项目已有活动请求。');
-      apiKeyFor(get('models', input.modelBindingId).providerId);
       const run = createRun({ ...input, outputDirectory: directory }, preview);
+      assertNoPausedOverlap(project, run);
+      apiKeyFor(get('models', input.modelBindingId).providerId);
       store.transaction(() => {
         if (reviewed && !version.confirmedAt) {
           if (project.draftVersionId !== version.id) fail('草稿已变化，请重新审阅。');
@@ -318,14 +357,17 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
         }
         if (preview.refinementTaskId) {
           const item = preview.items.find(row => row.itemId === input.itemIds?.[0]);
-          materials.setInstructionOverride(project, { versionId: version.id, itemId: item.itemId, finalPrompt: item.finalPrompt, sourceTaskId: preview.refinementTaskId, updatedAt: now() });
+          confirmRefinementForRun(project, preview.refinementTaskId, version.id, item.itemId, item.finalPrompt);
         } else if (preview.manualPromptEdit) {
           const before = materials.effectiveItems(project, version);
+          const edits = manualEdits(input, reviewed, version, before, new Set(input.forceItemIds));
+          assertCurrentPromptRows(project, version, [...edits.keys()], store, fail);
           const changed = run.items.filter(item => before.find(row => row.itemId === item.itemId).finalPrompt !== item.finalPrompt);
           if (changed.length) {
-            const overrides = (project.instructionOverrides || []).filter(row => row.versionId !== version.id || !changed.some(item => item.itemId === row.itemId));
-            for (const item of changed) overrides.push({ versionId: version.id, itemId: item.itemId, finalPrompt: item.finalPrompt, sourceRunId: run.id, updatedAt: now() });
-            materials.save({ ...project, instructionOverrides: overrides });
+            const proof = savePromptApproval(project, version, changed.map(item => ({
+              itemId: item.itemId, finalPrompt: item.finalPrompt, sourceRunId: run.id,
+            })), materials, store, now());
+            run.manualPromptApproval = { ...proof, itemIds: changed.map(item => item.itemId) };
           }
         }
         store.put('batchRuns', run);

@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { ProviderError, validateBaseUrl, createPublicRequester } = require('./network.cjs');
 
+const { validateReasoningEffort } = require('./protocols.cjs');
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
 function imageMimeType(bytes) {
@@ -126,12 +127,13 @@ function createOpenAIAdapter({ request = createPublicRequester() } = {}) {
       };
     },
     async chat({ provider, model, messages, apiKey, onDelta, signal }) {
+      const effort = validateReasoningEffort({ ...model, protocol: 'openai-chat', kind: model.kind || 'chat' });
       const stream = Boolean(model.stream);
       const parser = stream ? createStreamParser({ apiKey, onDelta }) : null;
       const response = await request({
         url: endpoint(provider, 'chat/completions'), method: 'POST',
         headers: { ...auth(apiKey), 'Content-Type': 'application/json', Accept: stream ? 'text/event-stream' : 'application/json' },
-        body: Buffer.from(JSON.stringify({ model: model.modelId, messages, stream, ...(stream && model.streamUsage ? { stream_options: { include_usage: true } } : {}) })),
+        body: Buffer.from(JSON.stringify({ model: model.modelId, messages, stream, ...(effort ? { reasoning_effort: effort } : {}), ...(stream && model.streamUsage ? { stream_options: { include_usage: true } } : {}) })),
         signal, timeoutMs: 1800000, idleTimeoutMs: 180000, maxBytes: 16 * 1024 * 1024,
         onChunk: parser ? chunk => parser.push(chunk) : undefined,
       });

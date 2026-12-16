@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { nextSequenceNumber } = require('./sequence-numbers.cjs');
+const { savedDescription } = require('./refinement-confirmation.cjs');
 const now = () => new Date().toISOString();
 const fail = message => { throw Object.assign(new Error(message), { safe: true }); };
 const checkId = value => { if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(value)) fail('素材批次或结果 ID 无效。'); return value; };
@@ -303,7 +304,13 @@ function createMaterialBatches({ store, changed, assetValid, assertIdle = () => 
     const ids = versionId ? effective.map(row => row.itemId) : [...new Set([...(project.materials || []).map(row => row.id), ...effective.map(row => row.itemId), ...outputs.map(row => row.itemId), ...Object.keys(project.resultSelections || {})])];
     const runs = store.list('batchRuns').filter(run => run.projectId === project.id && run.materialBatchId === project.materialBatchId && (!versionId || run.planVersionId === versionId));
     const items = ids.map(itemId => {
-      const material = (versionId ? version.materialSnapshot?.materials || project.materials : project.materials).find(row => row.id === itemId), instruction = effective.find(row => row.itemId === itemId);
+      const live = project.materials.find(row => row.id === itemId);
+      const snapshot = versionId && version.materialSnapshot?.materials;
+      const approved = live && snapshot && version.materialListId === project.activeMaterialListId &&
+        !version.deletedAt && (project.draftVersionId || project.confirmedVersionId) === version.id &&
+        savedDescription(project, version, live, { instructionOverride }, store);
+      const material = snapshot && !approved ? snapshot.find(row => row.id === itemId) : live;
+      const instruction = effective.find(row => row.itemId === itemId);
       const { selection, output, valid } = current(project, itemId, versionId);
       const history = outputs.filter(row => row.itemId === itemId).map(row => ({ ...outputView(row), choice: project.outputChoices?.[row.id] || null }));
       const candidates = history.filter(row => row.generationStatus === 'succeeded' && row.id !== output?.id && !row.reusedFrom && !row.choice);

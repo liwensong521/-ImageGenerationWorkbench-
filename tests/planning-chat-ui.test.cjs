@@ -280,6 +280,60 @@ for (const history of [false, true]) test('confirmed image chat directly splits 
   assert.equal(restored.filter(row => !row.currentOutput).length, 3);
 });
 
+test('single-image chat: split ten and sync requires ten complete records, not a promise', async t => {
+  const { setup: service, candidate, PNG } = require('./helpers/batch.cjs');
+  const { createBackup, restoreBackup } = require('../core/backup.cjs');
+  const plan = candidate(), prompt = '直接拆成10个素材条目，并同步当前素材清单和指令文档';
+  Object.assign(plan.items[0], { name: '功法与武技图标内容系列', scene: '十个图标', finalPrompt: '十个功法和武技图标' });
+  const materials = plan.items.map(i => ({ id: i.itemId, name: i.name, group: i.group, description: i.scene, selected: true, sourceAssetIds: [] }));
+  const parts = Array.from({ length: 10 }, (_, i) => ({ name: '武技' + i, scene: '图标' + i, finalPrompt: '只绘制武技' + i + '，透明背景。' + '细节'.repeat(1650) }));
+  const requests = [];
+  const responses = [JSON.stringify({ reply: '初版', materials, plan }), '可以拆分', JSON.stringify({ reply: '可以拆分', splitItems: parts })];
+  let images = 0;
+  const backend = service(t, {
+    chat: async request => { requests.push(request); return { text: responses.shift() }; },
+    generate: async () => { images++; return { images: [{ bytes: PNG }] }; },
+  });
+  backend.invoke('model.save', { ...backend.chat, vision: true });
+  const p = backend.project(), scope = { projectId: p.id, materialBatchId: p.activeBatchId };
+  backend.invoke('project.chat', { ...scope, modelBindingId: backend.chat.id, requestId: 'plan', prompt: '生成图片指令文档' });
+  await backend.idle();
+  const original = backend.invoke('plan.confirm', { ...scope, versionId: backend.invoke('plan.get', scope).id, modelBindingId: backend.image.id });
+  const auth = await backend.invoke('batch.pickDirectory', {});
+  await backend.invoke('batch.start', { ...scope, versionId: original.id, mode: 'continuous', requestId: 'initial-render',
+    modelBindingId: backend.image.id, outputDirectory: auth.directory, outputAuthorizationId: auth.authorizationId });
+  await backend.idle();
+  const h = setup({ backend }); await h.view.open(p.id); await h.click('tab', { tab: 'run' });
+  await h.click('result-detail', { itemId: 'cover' }); await h.click('refine-open', { itemId: 'cover' });
+  const before = backend.store().exportData().tables;
+  const send = async () => {
+    h.view.input({ dataset: { batchRefineField: 'prompt' }, value: prompt });
+    await h.click('refine-send'); await backend.idle();
+    Object.assign(h.data, backend.invoke('state.get')); h.view.reconcile(); h.view.render();
+  };
+  await send();
+  assert.equal(requests.length, 2);
+  assert.match(requests[1].messages[0].content, /splitItems/);
+  assert.match(requests[1].messages[1].content[0].text, /"splitCount":10/);
+  assert.match(h.html(), /未拆分[^<]*10 条/);
+  assert.doesNotMatch(h.html(), /最新建议指令|可以拆分/);
+  for (const table of ['projects', 'planVersions', 'batchOutputs', 'batchRuns', 'assets']) assert.deepEqual(backend.store().list(table), before[table]);
+  await send(); // A separate explicit click, not an automatic retry.
+  assert.equal(requests.length, 3); assert.equal(images, 2);
+  const next = backend.invoke('plan.get', scope), current = backend.invoke('project.get', { id: p.id });
+  assert.equal(h.view.current().runPanel, 'split'); assert.match(h.html(), /2 → 11 项/);
+  assert.match(h.html(), /已生成 1 项 · 未生成 10 项/);
+  assert.deepEqual(backend.invoke('plan.list', scope).map(v => v.version), [1]);
+  assert.deepEqual(current.materialLists.map(row => [row.id, row.number]), [[original.materialListId, 1]]);
+  assert.deepEqual(current.materials.map(row => row.id), next.items.map(row => row.itemId));
+  assert.deepEqual(current.materials.slice(0, 10).map(row => row.name), parts.map(row => row.name));
+  assert.deepEqual(next.items.slice(0, 10).map(row => row.finalPrompt), parts.map(row => plan.commonRequirements + '\n\n' + row.finalPrompt));
+  assert.deepEqual(next.items[10], original.items[1]);
+  const destination = path.join(backend.outputDirectory, 'ten');
+  await createBackup({ store: backend.store(), destination }); await restoreBackup({ store: backend.store(), source: destination });
+  assert.deepEqual(backend.invoke('plan.list', scope), [next]);
+});
+
 test('two splits update the same v1, keep the original chat link live, and cannot reopen obsolete snapshots', async t => {
   const { setup: service, candidate, PNG } = require('./helpers/batch.cjs');
   const { createBackup, restoreBackup } = require('../core/backup.cjs');
