@@ -16,6 +16,34 @@ Windows 优先、本地优先的个人 AI 对话与图片创作工作台。使�
 - **关于与更新校验**：查看应用版本与构建标识；手动检查 GitHub 正式发布，在浏览器中打开下载页；支持选择本地发布目录或 ZIP 计算并比对 SHA-256。应用不会自动下载、安装、执行或覆盖程序。
 - **本地存储与备份恢复**：使用 SQLite 持久化对话、项目、版本、批次、任务快照和收藏；图片与参考图存放在本地目录；API 密钥由系统安全存储加密。可备份完整工作空间并在校验后恢复，恢复前自动保留恢复点。
 
+## 界面预览
+
+以下截图来自当前 Windows x64 便携版真实界面，演示数据与图片均为本机合成的示例，不代表真实供应商输出；运行时请以自己的供应商与模型结果为准。
+
+**创作工作台 · 对话与生图**
+
+![创作工作台：对话与图片生成](docs/screenshots/workbench-studio.png)
+
+**项目 · 素材助手与指令文档**
+
+![素材助手与图片指令文档](docs/screenshots/project-planning.png)
+
+**项目 · 批量生成结果**
+
+![批量生成结果](docs/screenshots/batch-results.png)
+
+**图库**
+
+![我的图片](docs/screenshots/gallery.png)
+
+**模型与供应商**
+
+![模型与供应商配置](docs/screenshots/providers.png)
+
+**通用设置 · 外观与更新**
+
+![通用设置：外观与更新](docs/screenshots/settings-appearance-update.png)
+
 ## 下载与启动
 
 当前最新发布：**v0.2.0-20261217-1532**（Windows x64 便携版）。
