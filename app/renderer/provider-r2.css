@@ -63,6 +63,19 @@
   min-width: 0;
 }
 #provider-form .provider-connection label { margin-top: 16px; }
+#provider-form #provider-local-scope.needs-opt-in {
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid var(--accent-edge,#e7af93);
+  border-radius: 8px;
+  background: var(--tint);
+}
+#provider-form #provider-local-scope.needs-opt-in label {
+  margin: 0;
+  color: var(--accent-dark);
+  font-weight: 600;
+  cursor: pointer;
+}
 #provider-form .field-help {
   display: block;
   margin: 6px 0 0;

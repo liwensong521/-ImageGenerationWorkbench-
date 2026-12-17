@@ -1,5 +1,6 @@
 'use strict';
 
+const http = require('node:http');
 const https = require('node:https');
 const dns = require('node:dns').promises;
 const net = require('node:net');
@@ -73,11 +74,59 @@ function validateBaseUrl(input) {
   return parsePublicUrl(String(input).trim(), true).href.replace(/\/+$/, '');
 }
 
-function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = https.request } = {}) {
-  return async function request({ url: input, method = 'GET', headers = {}, body, timeoutMs = 120000, idleTimeoutMs, maxBytes = 32 * 1024 * 1024, onChunk, signal } = {}) {
+// Match the original authority before WHATWG URL normalizes integer, hex,
+// shortened, escaped or Unicode spellings of an IPv4 address.
+function localBase(input) {
+  const match = typeof input === 'string' && input.length <= 2048 &&
+    /^http:\/\/(localhost|127\.0\.0\.1):([1-9][0-9]{0,4})((?:\/[a-z0-9._~-]+)*\/*)$/i.exec(input);
+  if (!match || Number(match[2]) > 65535 || match[3].split('/').some(part => part === '.' || part === '..')) {
+    throw new ProviderError('本机地址请用 http://localhost:3000/v1 或 http://127.0.0.1:端口/v1，不能含凭证、查询参数或片段。', 'INVALID_LOCAL_URL');
+  }
+  return 'http://' + match[1].toLowerCase() + ':' + match[2] + match[3].replace(/\/+$/, '');
+}
+
+function validateProviderBaseUrl(provider, allowLocalProviders = false) {
+  if (provider.localOnly !== true) return validateBaseUrl(provider.baseUrl);
+  if (allowLocalProviders !== true) throw new ProviderError('此环境未开启本机供应商。', 'LOCAL_PROVIDER_DISABLED');
+  return localBase(provider.baseUrl);
+}
+
+// Only first-party API routes receive a local scope. Never pass this object
+// to the separate downloader for URLs found in an upstream response.
+function providerEndpoint(provider, route, allowLocalProviders) {
+  const base = validateProviderBaseUrl(provider, allowLocalProviders);
+  return { url: base + '/' + route, ...(provider.localOnly === true ? { localBaseUrl: base } : {}) };
+}
+
+function parseLocalRequest(input, scope) {
+  const base = new URL(localBase(scope));
+  // Model pagination uses URL.searchParams. Only the internally built route
+  // can have a query, never the configured base, credentials or a fragment.
+  const prefix = base.href.replace(/\/$/, '') + '/';
+  let url;
+  try { url = new URL(input); } catch { /* handled below */ }
+  if (!url || typeof input !== 'string' || !(input.startsWith(prefix) || input.startsWith(scope + '/')) ||
+      !url.href.startsWith(prefix) || url.username || url.password || input.includes('#') || /[\\\x00-\x20]/.test(input)) {
+    throw new ProviderError('请求超出已确认的本机服务地址。', 'INVALID_LOCAL_URL');
+  }
+  return url;
+}
+
+function createPublicRequester(options = {}) {
+  return createProviderRequester({ ...options, allowLocalProviders: false });
+}
+
+function createProviderRequester({ allowLocalProviders = false, lookup = dns.lookup.bind(dns), httpsRequest = https.request, httpRequest = http.request } = {}) {
+  return async function request({ url: input, localBaseUrl, method = 'GET', headers = {}, body, timeoutMs = 120000, idleTimeoutMs, maxBytes = 32 * 1024 * 1024, onChunk, signal } = {}) {
     const cancelError = uncertain => new ProviderError('已停止本地等待；供应商可能仍在执行，请先核对记录。', 'REQUEST_CANCELLED', uncertain);
     if (signal?.aborted) throw cancelError(false);
-    const url = parsePublicUrl(input);
+    const local = allowLocalProviders === true && localBaseUrl !== undefined;
+    const url = local ? parseLocalRequest(input, localBaseUrl) : parsePublicUrl(input);
+    if (local) {
+      // Preserve the service's HTTP Host header, not its DNS resolution.
+      headers = { ...headers, Host: url.host };
+      url.hostname = '127.0.0.1';
+    }
     const hostname = url.hostname.replace(/^\[|\]$/g, '');
     const started = Date.now();
     let lookupTimer;
@@ -100,7 +149,7 @@ function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = h
       throw new ProviderError('无法解析供应商地址，请检查 API 地址与网络。', 'DNS_ERROR');
     } finally { clearTimeout(lookupTimer); if (abortLookup) signal?.removeEventListener('abort', abortLookup); }
     if (signal?.aborted) throw cancelError(false);
-    if (!Array.isArray(addresses) || addresses.length === 0 || addresses.some(entry => !isPublicAddress(entry.address))) {
+    if (!Array.isArray(addresses) || addresses.length === 0 || addresses.some(entry => local ? entry.address !== '127.0.0.1' : !isPublicAddress(entry.address))) {
       throw new ProviderError('供应商地址解析到受限网络，已阻止请求。', 'PRIVATE_ADDRESS');
     }
     const selected = addresses[0];
@@ -131,7 +180,8 @@ function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = h
         idleTimer = setTimeout(timeout, Math.max(0, delay));
       };
       try {
-        req = httpsRequest(url, {
+        const transport = local ? httpRequest : httpsRequest;
+        req = transport(url, {
           method,
           headers: { 'Accept-Encoding': 'identity', ...headers },
           agent: false,
@@ -194,4 +244,4 @@ function createPublicRequester({ lookup = dns.lookup.bind(dns), httpsRequest = h
   };
 }
 
-module.exports = { ProviderError, isPublicAddress, validateBaseUrl, createPublicRequester };
+module.exports = { ProviderError, isPublicAddress, validateBaseUrl, validateProviderBaseUrl, providerEndpoint, createPublicRequester, createProviderRequester };

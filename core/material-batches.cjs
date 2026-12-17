@@ -218,7 +218,8 @@ function createMaterialBatches({ store, changed, assetValid, assertIdle = () => 
     return { prompt: item.finalPrompt, size: item.size, quality: run.quality, referenceAssetIds: item.referenceAssetIds,
       referenceHashes: item.referenceHashes, modelBindingId: run.modelBindingId, modelId: run.modelSnapshot?.modelId,
       modelName: run.modelSnapshot?.name, providerId: run.providerSnapshot?.id, providerName: run.providerSnapshot?.name,
-      baseUrl: run.providerSnapshot?.baseUrl, planVersionId: item.source?.planVersionId || run.planVersionId, planVersion: item.source?.planVersion || run.planVersion,
+      baseUrl: run.providerSnapshot?.baseUrl, ...(run.providerSnapshot?.localOnly ? { localOnly: true } : {}),
+      planVersionId: item.source?.planVersionId || run.planVersionId, planVersion: item.source?.planVersion || run.planVersion,
       materialBatchId: run.materialBatchId, runId: run.id, ...(item.source ? { source: item.source } : {}) };
   }
   function outputView(output) {

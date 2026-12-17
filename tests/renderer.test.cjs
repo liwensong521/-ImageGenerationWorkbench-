@@ -25,6 +25,7 @@ class Element {
   replaceChildren() { this.innerHTML = ''; }
   showModal() { this.open = true; }
   close() { this.open = false; }
+  contains(node) { return node === this; }
   focus() {}
 }
 

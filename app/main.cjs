@@ -1,5 +1,6 @@
 const { app, BrowserWindow, ipcMain, protocol, dialog, shell, safeStorage, nativeImage, session, Tray, Menu, MessageChannelMain } = require('electron');
 const { installWindowClose, restoreWindow } = require('./window-close.cjs');
+const { createDesktopUpdate } = require('./desktop-update.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -137,7 +138,8 @@ function createNative() {
 async function start() {
   store = createStore({ directory: app.getPath('userData') });
   const vault = createVault({ safeStorage, directory: store.directory });
-  service = createService({ store, vault, adapter: createProtocolAdapter(), native: createNative(), emit: update => {
+  const allowLocalProviders = true; // Desktop only; each provider also requires explicit user opt-in.
+  service = createService({ store, vault, allowLocalProviders, adapter: createProtocolAdapter({ allowLocalProviders }), native: createNative(), emit: update => {
     if (!closing && window && !window.isDestroyed()) window.webContents.send('workbench:update', update);
   } });
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
@@ -162,9 +164,14 @@ async function start() {
       } finally { await handle.close(); }
     } catch { return new Response(null, { status: 404 }); }
   });
+  const update = createDesktopUpdate({ dialog, shell, getWindow: () => window,
+    packaged: app.isPackaged, resourcesPath: process.resourcesPath });
   ipcMain.handle('workbench:invoke', async (event, method, payload) => {
     if (closing || event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame || event.senderFrame.url !== rendererUrl) return { ok: false, error: '请求来源无效。' };
-    try { return { ok: true, data: await service.invoke(method, payload) }; }
+    try {
+      if (typeof method === 'string' && method.startsWith('update.')) return { ok: true, data: await update(method, payload) };
+      return { ok: true, data: await service.invoke(method, payload) };
+    }
     catch (error) { return { ok: false, error: error.safe === true ? error.message : '操作未完成，请重试或检查本地数据目录。',
       ...(error.safe === true && (error.code === 'PROJECT_CONTEXT_LIMIT' ||
         method === 'project.material.chat' && error.code === 'MATERIAL_SPLIT_CONFLICT') ? { code: error.code } : {}) }; }

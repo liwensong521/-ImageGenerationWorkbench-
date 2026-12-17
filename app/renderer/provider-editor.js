@@ -49,6 +49,14 @@ function providerChatEffortOptions(info, model, current) {
     enabled.filter(level => /^[a-z]+$/.test(level)).map(level => option(level, providerReasoningLabel(level))).join('');
 }
 
+// Hint only. Match the literal spelling accepted by core/network.cjs, before
+// URL normalization. The main process still validates every request.
+function isLocalProviderAddress(value) {
+  const raw = value.trim();
+  const match = raw.length <= 2048 && /^http:\/\/(?:localhost|127\.0\.0\.1):([1-9][0-9]{0,4})((?:\/[a-z0-9._~-]+)*\/*)$/i.exec(raw);
+  return Boolean(match && Number(match[1]) <= 65535 && !match[2].split('/').some(part => part === '.' || part === '..'));
+}
+
 // One disposable editing session owns both connection and model drafts. Only save
 // persists; asynchronous discovery is scoped to the exact connection revision.
 function createProviderEditor({ $, data, api, refresh, openEditor, escapeHtml: esc, toast, confirmAction }) {
@@ -74,7 +82,7 @@ function createProviderEditor({ $, data, api, refresh, openEditor, escapeHtml: e
   function open(id) {
     close();
     const provider = data.providers.find(p => p.id === id);
-    draft = { connection: { ...(provider ? { id: provider.id } : {}), name: provider?.name || '', baseUrl: provider?.baseUrl || protocolInfo('openai-chat')?.baseExample || 'https://api.openai.com/v1', protocol: provider?.protocol && provider.protocol !== 'openai' ? provider.protocol : 'openai-chat', apiKey: '', enabled: provider?.enabled !== false }, hasKey: Boolean(provider?.hasKey), rows: [], removedModelIds: [], search: '', filter: '', activeKey: '', revision: 0, fetching: false, saving: false, notice: '', error: '' };
+    draft = { connection: { ...(provider ? { id: provider.id } : {}), name: provider?.name || '', baseUrl: provider?.baseUrl || protocolInfo('openai-chat')?.baseExample || 'https://api.openai.com/v1', protocol: provider?.protocol && provider.protocol !== 'openai' ? provider.protocol : 'openai-chat', apiKey: '', enabled: provider?.enabled !== false, ...(provider?.localOnly === true ? { localOnly: true } : {}) }, hasKey: Boolean(provider?.hasKey), originalProvider: provider, rows: [], removedModelIds: [], search: '', filter: '', activeKey: '', revision: 0, fetching: false, saving: false, notice: '', error: '' };
     draft.rows = (provider ? data.models.filter(m => m.providerId === provider.id) : []).map(m => ({ key: rowKey(), model: fields(m, true), existing: true, selected: true }));
     const c = draft.connection;
     openEditor(provider ? '编辑供应商及模型' : '添加供应商', `
@@ -83,23 +91,27 @@ function createProviderEditor({ $, data, api, refresh, openEditor, escapeHtml: e
           <section class="provider-connection" aria-labelledby="provider-connection-title">
             <div class="provider-models-heading">
               <h3 id="provider-connection-title">连接配置</h3>
-              <span class="provider-key-state ${draft.hasKey ? 'saved' : ''}">${draft.hasKey ? '已保存密钥' : '待配置密钥'}</span>
+              <span id="provider-key-state" class="provider-key-state"></span>
             </div>
             <label class="form-field"><span>显示名称 <b class="required-mark">*</b></span>
               <input data-provider-field="name" name="name" required maxlength="80" value="${esc(c.name)}" placeholder="例如：工作室专线">
             </label>
             <label class="form-field"><span>API 基础地址 <b class="required-mark">*</b></span>
-              <input data-provider-field="baseUrl" name="baseUrl" type="url" required maxlength="2048" value="${esc(c.baseUrl)}" spellcheck="false" aria-describedby="provider-base-help">
+              <input id="provider-base-url" data-provider-field="baseUrl" name="baseUrl" type="url" required maxlength="2048" value="${esc(c.baseUrl)}" spellcheck="false" aria-describedby="provider-base-help">
             </label>
-            <small id="provider-base-help" class="field-help"></small>
+            <small id="provider-base-help" class="field-help" aria-live="polite"></small>
+            <div id="provider-local-scope">
+              <label class="checkbox-field"><input id="provider-local-only" data-provider-field="localOnly" type="checkbox" ${c.localOnly === true ? 'checked' : ''} aria-describedby="provider-base-help provider-local-help">连接本机供应商（仅此电脑）</label>
+              <small id="provider-local-help" class="field-help"></small>
+            </div>
             <label class="form-field"><span>默认 API 协议</span>
               <select data-provider-field="protocol" name="protocol" aria-describedby="provider-protocol-help">${protocolOptions(c.protocol)}</select>
             </label>
             <small id="provider-protocol-help" class="field-help">只用于新模型，不会更改已有模型的协议。</small>
-            <label class="form-field"><span>API 密钥${draft.hasKey ? '' : ' <b class="required-mark">*</b>'}</span>
-              <input data-provider-field="apiKey" name="apiKey" type="password" autocomplete="new-password" spellcheck="false" ${draft.hasKey ? '' : 'required'} placeholder="${draft.hasKey ? '留空沿用已保存密钥' : '输入供应商提供的 API 密钥'}" aria-describedby="provider-key-help">
+            <label class="form-field"><span>API 密钥 <b id="provider-key-required" class="required-mark">*</b></span>
+              <input data-provider-field="apiKey" name="apiKey" type="password" autocomplete="new-password" spellcheck="false" aria-describedby="provider-key-help">
             </label>
-            <small id="provider-key-help" class="field-help">${draft.hasKey ? '输入新密钥并保存即可替换。已保存的密钥不会回显。' : '保存时加密存储，之后不会回显。'}</small>
+            <small id="provider-key-help" class="field-help"></small>
             <label class="checkbox-field"><input data-provider-field="enabled" type="checkbox" ${c.enabled ? 'checked' : ''}>启用该供应商</label>
             ${provider ? `<small class="field-help provider-id">供应商 ID：${esc(provider.id)}</small>` : ''}
           </section>
@@ -176,10 +188,56 @@ function createProviderEditor({ $, data, api, refresh, openEditor, escapeHtml: e
     const query = draft.search.trim().toLocaleLowerCase();
     return draft.rows.filter(r => (!query || `${r.model.name || ''} ${r.model.modelId || ''}`.toLocaleLowerCase().includes(query)) && (!draft.filter || (draft.filter === 'selected' ? r.selected : draft.filter === 'unknown' ? !r.model.kind : r.model.kind === draft.filter)));
   }
+  function localSetupIssue({ baseUrl, localOnly }) {
+    const localAddress = isLocalProviderAddress(baseUrl);
+    if (localAddress && !localOnly) return 'provider-local-only';
+    if (!localAddress && localOnly) return 'provider-base-url';
+    return '';
+  }
+  function checkLocalSetup() {
+    const issue = localSetupIssue(draft.connection);
+    if (!issue) return true;
+    draft.error = issue === 'provider-local-only'
+      ? '这是本机地址。请先勾选「连接本机供应商（仅此电脑）」，再填写该服务的专用密钥。'
+      : '请填入本机 HTTP 地址和端口，例如 http://localhost:3000/v1。使用公网 HTTPS 时请取消勾选本机选项。';
+    renderStatus();
+    $(issue).focus();
+    $(issue).scrollIntoView?.({ block: 'center' });
+    return false;
+  }
   function renderHelp() {
     if (!draft) return;
-    const info = protocolInfo(draft.connection.protocol);
-    $('provider-base-help').textContent = `${info?.help || '填写协议的基础地址，不要填写完整调用路径。'} 示例：${info?.baseExample || ''}`;
+    const { protocol, localOnly, apiKey } = draft.connection;
+    const info = protocolInfo(protocol), issue = localSetupIssue(draft.connection);
+    const pending = issue === 'provider-local-only';
+    $('provider-base-help').textContent = pending ? '检测到本机地址。请先确认下方选项，再填密钥。'
+      : localOnly ? '只支持 http://localhost:端口 或 http://127.0.0.1:端口，例如 http://localhost:3000/v1。'
+      : `${info?.help || '填写协议的基础地址，不要填写完整调用路径。'} 示例：${info?.baseExample || ''}`;
+    $('provider-local-scope').className = pending ? 'needs-opt-in' : '';
+    $('provider-local-help').textContent = pending
+      ? '仅在信任本机服务时勾选。' + (apiKey ? '勾选后将清空刚填的密钥。' : '勾选本身不会发起连接。')
+      : localOnly ? '仅用于可信的本机服务。更换地址或切换模式会清空已填密钥。'
+        : '仅用于可信的本机 HTTP 服务。公网须用 HTTPS，不支持局域网地址。';
+    const canReuse = draft.hasKey && !issue && !needsFreshLocalKey(draft);
+    $('provider-key-state').className = 'provider-key-state' + (canReuse ? ' saved' : '');
+    $('provider-key-state').textContent = canReuse ? '已保存密钥' : '待配置密钥';
+    $('provider-key-required').hidden = canReuse;
+    $('provider-key-help').textContent = canReuse ? '输入新密钥并保存即可替换。已保存的密钥不会回显。'
+      : draft.hasKey ? '目标已变更，请填写新服务的专用密钥。不会沿用原密钥。'
+      : localOnly ? '不要使用公网供应商的密钥。保存时加密存储，之后不会回显。' : '保存时加密存储，之后不会回显。';
+    const key = $('provider-form').querySelector('[data-provider-field="apiKey"]');
+    if (key) {
+      key.required = !canReuse;
+      key.placeholder = pending ? '请先勾选「连接本机供应商」' : issue ? '请先填写正确的本机地址'
+        : canReuse ? '留空沿用已保存密钥' : localOnly ? '输入本机服务的专用密钥' : '输入供应商提供的 API 密钥';
+    }
+  }
+  const localBase = value => String(value || '').trim().replace(/\/+$/, '');
+  function needsFreshLocalKey(session) {
+    const original = session.originalProvider;
+    if (!original || !session.hasKey) return false;
+    const wasLocal = original.localOnly === true, isLocal = session.connection.localOnly === true;
+    return wasLocal !== isLocal || wasLocal && localBase(original.baseUrl) !== localBase(session.connection.baseUrl);
   }
   function renderStatus() {
     if (!draft) return;
@@ -190,8 +248,11 @@ function createProviderEditor({ $, data, api, refresh, openEditor, escapeHtml: e
     $('provider-fetch-notice').textContent = draft.notice;
     $('provider-error').hidden = !draft.error;
     $('provider-error').textContent = draft.error;
+    const blockKey = Boolean(localSetupIssue(draft.connection));
     for (const control of $('provider-form').querySelectorAll('input, select, button')) {
-      if (control.id !== 'provider-fetch' && control.id !== 'provider-save') control.disabled = draft.saving || (control.dataset?.modelField === 'selected' && draft.rows.find(r => r.key === control.dataset.modelKey)?.existing);
+      if (control.id !== 'provider-fetch' && control.id !== 'provider-save') control.disabled = draft.saving ||
+        (control.dataset?.providerField === 'apiKey' && blockKey) ||
+        (control.dataset?.modelField === 'selected' && draft.rows.find(r => r.key === control.dataset.modelKey)?.existing);
     }
   }
   function renderList() {
@@ -286,22 +347,35 @@ function createProviderEditor({ $, data, api, refresh, openEditor, escapeHtml: e
         if (row && !row.present) row.selected = target.checked;
         renderPicker(picker.filter === 'selected'); return;
       }
-      if (!['baseUrl', 'protocol', 'apiKey'].includes(field)) return;
+      if (!['baseUrl', 'protocol', 'apiKey', 'localOnly'].includes(field)) return;
     }
     if (field) {
       if (field === 'search' || field === 'filter') { draft[field] = target.value; renderList(); return; }
-      if (!['name', 'baseUrl', 'protocol', 'apiKey', 'enabled'].includes(field)) return;
+      if (!['name', 'baseUrl', 'protocol', 'apiKey', 'enabled', 'localOnly'].includes(field)) return;
       const value = target.type === 'checkbox' ? target.checked : target.value;
       if (draft.connection[field] === value) return;
+      const oldBase = localBase(draft.connection.baseUrl);
       draft.connection[field] = value;
-      if (['baseUrl', 'protocol', 'apiKey'].includes(field)) {
+      const localTargetChanged = field === 'localOnly' || field === 'baseUrl' && draft.connection.localOnly === true && oldBase !== localBase(value);
+      const clearedKey = localTargetChanged && Boolean(draft.connection.apiKey);
+      if (localTargetChanged) {
+        draft.connection.apiKey = '';
+        const key = $('provider-form').querySelector('[data-provider-field="apiKey"]');
+        if (key) key.value = '';
+      }
+      if (['baseUrl', 'protocol', 'apiKey', 'localOnly'].includes(field)) {
+        draft.error = '';
         if (draft.picker) dismissPicker();
         draft.revision++; draft.fetching = false; draft.credentialTargetConfirmed = '';
         const hadResults = draft.rows.some(r => r.discovered);
         draft.rows = draft.rows.filter(r => !r.discovered || r.existing || r.selected);
         for (const row of draft.rows) if (row.discovered) row.stale = true;
-        draft.notice = hadResults ? '连接已修改，旧获取结果已失效。已选模型保留，请重新获取并核对。' : '';
+        draft.notice = (clearedKey ? '连接模式或本机目标已变更，已清空刚填的密钥。' : '') +
+          (hadResults ? '连接已修改，旧获取结果已失效。已选模型保留，请重新获取并核对。' : '');
         renderHelp(); renderList(); renderConfig(); renderStatus();
+        if (field === 'localOnly' && value && !localSetupIssue(draft.connection)) {
+          $('provider-form').querySelector('[data-provider-field="apiKey"]')?.scrollIntoView?.({ block: 'nearest' });
+        }
       }
       return;
     }
@@ -442,13 +516,13 @@ function createProviderEditor({ $, data, api, refresh, openEditor, escapeHtml: e
     return rows;
   }
   async function fetchModels() {
-    if (!draft || draft.picker || draft.saving) return;
+    if (!draft || draft.picker || draft.saving || !checkLocalSetup()) return;
     const session = draft, revision = ++session.revision;
     const current = () => draft === session && session.revision === revision;
     session.error = ''; session.notice = '';
-    const { id, baseUrl, protocol, apiKey } = session.connection;
-    if (!baseUrl.trim() || (!apiKey && !session.hasKey)) { session.error = '请先填写 API 基础地址和密钥。'; renderStatus(); return; }
-    const payload = { ...(id ? { id } : {}), baseUrl: baseUrl.trim(), protocol, ...(apiKey ? { apiKey } : {}) };
+    const { id, baseUrl, protocol, apiKey, localOnly } = session.connection;
+    if (!baseUrl.trim() || (!apiKey && (!session.hasKey || needsFreshLocalKey(session)))) { session.error = '请先填写 API 基础地址和当前服务的密钥。'; renderStatus(); return; }
+    const payload = { ...(id ? { id } : {}), baseUrl: baseUrl.trim(), protocol, ...(localOnly !== undefined ? { localOnly } : {}), ...(apiKey ? { apiKey } : {}) };
     session.picker = { search: '', filter: '', rows: [] };
     $('provider-picker-search').value = $('provider-picker-filter').value = '';
     session.fetching = true; renderStatus();
@@ -492,11 +566,11 @@ function createProviderEditor({ $, data, api, refresh, openEditor, escapeHtml: e
       ...(m.protocol === 'anthropic' ? { maxOutputTokens: Number(m.maxOutputTokens) || 4096 } : {}) };
   }
   async function save() {
-    if (!draft || draft.picker || draft.saving) return;
+    if (!draft || draft.picker || draft.saving || !checkLocalSetup()) return;
     const session = draft;
     session.error = '';
     try {
-      if (!session.connection.name.trim() || !session.connection.baseUrl.trim() || (!session.hasKey && !session.connection.apiKey)) throw Error('请填写供应商名称、API 基础地址和密钥。');
+      if (!session.connection.name.trim() || !session.connection.baseUrl.trim() || ((!session.hasKey || needsFreshLocalKey(session)) && !session.connection.apiKey)) throw Error('请填写供应商名称、API 基础地址和当前服务的密钥。');
       const { apiKey, ...connection } = session.connection;
       const payload = { ...connection, name: connection.name.trim(), baseUrl: connection.baseUrl.trim(), ...(apiKey ? { apiKey } : {}), models: session.rows.filter(r => r.selected).map(payloadModel), removedModelIds: [...session.removedModelIds] };
       if (session.credentialTargetConfirmed) payload.credentialTargetConfirmed = session.credentialTargetConfirmed;

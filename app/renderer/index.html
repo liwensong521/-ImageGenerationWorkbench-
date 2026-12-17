@@ -10,11 +10,18 @@
   <link rel="stylesheet" href="batch.css">
   <link rel="stylesheet" href="provider-r2.css">
   <link rel="stylesheet" href="window-close.css">
+  <link rel="stylesheet" href="project-guide.css">
+  <link rel="stylesheet" href="desktop-update.css">
+  <link rel="stylesheet" href="appearance.css">
+  <script src="appearance.js" defer></script>
+  <script src="project-guide-content.js" defer></script>
+  <script src="project-guide.js" defer></script>
   <script src="batch-refinement.js" defer></script>
   <script src="batch-workspace.js" defer></script>
   <script src="batch.js" defer></script>
   <script src="provider-editor.js" defer></script>
   <script src="renderer.js" defer></script>
+  <script src="desktop-update.js" defer></script>
 </head>
 <body>
   <aside class="sidebar" aria-label="主导航">
@@ -60,19 +67,42 @@
           <div id="messages" class="messages" aria-live="polite" aria-relevant="additions text"></div>
         </div>
         <form id="composer-form" class="composer-wrap">
+          <div id="studio-edit" class="studio-edit" hidden>
+            <div role="status"><strong id="studio-edit-title"></strong><span id="studio-edit-detail"></span></div>
+            <button type="button" class="text-button" id="studio-edit-settings" data-action="edit-settings" aria-expanded="false" aria-controls="studio-controls" hidden>调整设置</button>
+            <button type="button" class="text-button" id="studio-edit-origin" hidden>返回原对话</button>
+          </div>
           <div id="configuration-notice" class="notice" hidden>先添加一个供应商和可用模型，即可开始创作。<button type="button" class="text-button" data-view="providers">前往配置 →</button></div>
           <div id="submission-notice" class="notice" hidden><span id="submission-notice-message"></span><button type="button" class="text-button" data-action="refresh">刷新任务记录</button></div>
           <div class="composer">
             <div class="mode-tabs" role="group" aria-label="创作类型"><button type="button" data-mode="chat" class="active">文字对话</button><button type="button" data-mode="image">图片生成</button></div>
             <textarea id="prompt" rows="3" maxlength="32000" placeholder="写下你的问题，或描述想要创作的画面…" aria-label="消息或图片提示词"></textarea>
+            <div class="studio-chat-files" id="chat-attachments" aria-label="本轮附件" hidden></div>
+            <p id="chat-attachment-hint" class="studio-file-hint" role="status" hidden></p>
             <div id="reference-row" class="reference-row" hidden><button type="button" id="reference-import-button" class="reference-button" data-action="import-reference">＋ 添加参考图</button><span id="reference-hint" class="muted">PNG、JPG、WebP · 最多 4 张</span><div id="reference-previews" class="reference-previews"></div></div>
-            <div class="composer-controls"><div class="control-left"><label class="model-picker"><span class="sr-only">供应商与模型</span><select id="model-select" aria-label="供应商与模型"></select></label>
+            <div class="composer-controls"><div class="control-left" id="studio-controls"><label class="model-picker"><span class="sr-only">供应商与模型</span><select id="model-select" aria-label="供应商与模型"></select></label>
               <label class="parameter" id="reasoning-control" hidden><span>思考程度</span><select id="reasoning-select" aria-label="文字对话思考程度"></select></label>
-              <label class="parameter" id="size-control" hidden><span>尺寸</span><select id="image-size" aria-label="图片尺寸"></select></label><label class="parameter" id="quality-control" hidden><span>画质</span><select id="image-quality" aria-label="图片画质"><option value="">默认（不发送）</option></select></label><label class="parameter" id="count-control" hidden><span>张数</span><select id="image-count" aria-label="图片张数"></select></label></div><button type="submit" id="send-button" class="button primary"><span id="send-label">发送消息</span><span aria-hidden="true">↑</span></button></div>
+              <div id="chat-attachment-row" class="studio-attach-tools" role="group" aria-label="文字对话附件">
+                <button type="button" id="chat-image-button" data-action="import-chat-image" title="添加截图 · PNG、JPG、WebP · 每次最多 12 张" aria-label="添加截图"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m4 17 5-5 4 4 3-3 4 4"/></svg>截图</button>
+                <button type="button" id="chat-document-button" data-action="import-chat-document" title="添加文档 · TXT、MD、DOCX、PDF · 每次最多 6 份" aria-label="添加文档"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6zm0 0v6h6M8 13h8m-8 4h6"/></svg>文档</button>
+              </div>
+              <label class="parameter" id="size-control" hidden><span>尺寸</span><select id="image-size" aria-label="图片尺寸"></select></label><label class="parameter" id="quality-control" hidden><span>画质</span><select id="image-quality" aria-label="图片画质"><option value="">默认（不发送）</option></select></label><label class="parameter" id="count-control" hidden><span>张数</span><select id="image-count" aria-label="图片张数"></select></label></div>
+              <button type="button" id="studio-edit-cancel" class="button" data-action="cancel-edit" hidden>取消</button>
+              <button type="submit" id="send-button" class="button primary"><span id="send-label">发送消息</span><span aria-hidden="true">↑</span></button></div>
           </div><div class="composer-footnote" id="composer-footnote">Enter 发送 · Shift + Enter 换行 · 请求由你配置的供应商处理，可能产生费用</div>
         </form>
       </section>
-      <section id="batch-view" class="page batch-page" hidden><div id="batch-project-header" hidden><div class="batch-toolbar"><button type="button" class="text-button" data-batch-action="list">← 项目列表</button><h1 id="batch-project-title"></h1><div id="batch-project-actions" class="batch-toolbar"></div></div><p id="batch-project-state" class="field-help"></p><div id="material-batch-tabs" class="material-batch-tabs" role="tablist" aria-label="功能批次"></div><div id="batch-tabs" class="batch-tabs" role="tablist" aria-label="创作阶段"></div></div><div id="batch-notice" class="notice" role="status" aria-live="polite"></div><div class="batch-refresh"><button type="button" class="text-button" data-action="refresh">刷新项目记录</button></div><div id="batch-content"></div></section>
+      <section id="batch-view" class="page batch-page" hidden><div id="batch-project-header" hidden>
+        <div class="batch-toolbar">
+          <button type="button" class="text-button" data-batch-action="list">← 项目列表</button>
+          <h1 id="batch-project-title"></h1>
+          <div id="batch-project-actions" class="batch-toolbar"></div>
+          <button type="button" class="button small" data-project-guide aria-haspopup="dialog" aria-controls="projectGuide">
+            <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></svg>
+            操作指南
+          </button>
+        </div>
+        <p id="batch-project-state" class="field-help"></p><div id="material-batch-tabs" class="material-batch-tabs" role="tablist" aria-label="功能批次"></div><div id="batch-tabs" class="batch-tabs" role="tablist" aria-label="创作阶段"></div></div><div id="batch-notice" class="notice" role="status" aria-live="polite"></div><div class="batch-refresh"><button type="button" class="text-button" data-action="refresh">刷新项目记录</button></div><div id="batch-content"></div></section>
       <section id="providers-view" class="page" hidden><div class="eyebrow">连接管理</div><div class="page-heading"><h1>模型与供应商</h1><button type="button" class="button primary" data-action="add-provider">＋ 添加供应商</button></div><p class="page-description">管理对话与生图渠道。模型按供应商独立配置，停用不会删除历史记录。</p><div id="provider-stats" class="stats" aria-label="配置概览"></div><div id="provider-list" class="provider-grid"></div><div class="info-note"><b>连接测试与生成请求分开</b><p>测试连接只检查模型列表接口的连接与鉴权，不代表某个模型已支持对话或生图。手动填写模型 ID 后即可尝试真实请求。</p></div></section>
       <section id="history-view" class="page" hidden><div class="eyebrow">创作记录</div><div class="page-heading"><h1>全部历史</h1><button type="button" class="button primary" data-action="new-conversation">＋ 新建对话</button></div><p class="page-description">搜索对话或项目，打开记录可复制提示词、复用参数。</p><label class="search-field"><span class="sr-only">搜索对话</span><input id="history-search" type="search" placeholder="搜索标题、正文、回复、模型或供应商…"></label><div id="history-usage" class="history-usage"></div><div id="history-list"></div></section>
       <section id="gallery-view" class="page" hidden><div class="eyebrow">图片资源</div><div class="page-heading"><h1 id="gallery-title">我的图片</h1><button type="button" class="button primary" data-action="new-image">＋ 图片创作</button></div><p class="page-description">管理生成图片与导入素材；删除图片后，历史参考图引用可能缺失。</p>
@@ -85,6 +115,85 @@
         <div id="gallery-content" class="gallery-grid"></div></section>
       <section id="settings-view" class="page" hidden><div class="eyebrow">工作空间</div><div class="page-heading"><h1>通用设置</h1></div><p class="page-description">管理个人创作空间和本地文件。</p>
         <div class="settings-grid">
+          <section class="settings-card appearance" aria-labelledby="appearance-title">
+            <div class="appearance-heading">
+              <h2 id="appearance-title">外观</h2>
+              <button type="button" class="text-button" id="accent-reset">恢复默认</button>
+            </div>
+            <p id="accent-help">界面强调色用于按钮、导航和选中项，会随背景调整明暗，不影响生成图片。</p>
+            <div class="accent-choices">
+              <div id="accent-presets" role="radiogroup" aria-label="预设强调色" aria-describedby="accent-help"></div>
+              <div class="accent-custom">
+                <label for="accent-picker">自定义</label>
+                <input type="color" id="accent-picker" aria-label="自定义强调色" title="打开系统取色器">
+                <input type="text" id="accent-hex" aria-label="十六进制色值" aria-describedby="accent-status" placeholder="#RRGGBB" spellcheck="false" autocomplete="off">
+              </div>
+            </div>
+            <div class="accent-footer">
+              <span id="accent-status" role="status"></span>
+              <button type="button" class="button small" id="accent-cancel" disabled>取消预览</button>
+              <button type="button" class="button primary small" id="accent-save" disabled>保存颜色</button>
+            </div>
+          </section>
+          <section class="settings-card desktop-update" id="desktop-update" aria-labelledby="update-title">
+            <header class="update-row">
+              <div class="update-brand">
+                <svg aria-hidden="true" width="43" height="43" viewBox="0 0 36 36"><rect width="36" height="36" rx="11" fill="#e85d39"/><g fill="white"><path d="M5 24 16 7l4 7-7 10zm11 1 7-11 8 13h-8l-2-4-2 4h-5Z"/><circle cx="25" cy="9" r="3"/></g></svg>
+                <div>
+                  <h2 id="update-title">关于与更新</h2>
+                  <div class="update-meta">绘境 <span id="update-version">正在读取版本…</span></div>
+                  <div class="update-meta" id="update-build"></div>
+                </div>
+              </div>
+              <div class="update-actions">
+                <button type="button" class="text-button" id="update-releases" title="在默认浏览器中查看项目发布页">GitHub 发布页 ↗</button>
+                <button type="button" class="button primary" id="update-check">
+                  <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v6h6M20 20v-6h-6M4 10a8 8 0 0 1 14-3M20 14a8 8 0 0 1-14 3"/></svg>
+                  <span id="update-check-label">检查更新</span>
+                </button>
+              </div>
+            </header>
+            <p class="update-message" id="update-status" role="status">手动检查 GitHub 正式版。不会自动下载、安装或重启。</p>
+            <div id="update-online" hidden>
+              <details class="update-notes" id="update-notes">
+                <summary id="update-notes-title">更新说明</summary>
+                <div id="update-notes-text" tabindex="0"></div>
+              </details>
+              <div id="update-package" hidden>
+                <p id="update-filename"></p>
+                <div class="update-actions">
+                  <button type="button" class="button small" id="update-download">在浏览器下载 ZIP ↗</button>
+                  <button type="button" class="text-button" id="update-checksum" hidden>下载校验文件 ↗</button>
+                  <button type="button" class="button small" id="update-verify-online" hidden>校验已下载的 ZIP</button>
+                </div>
+                <p class="update-message" id="update-online-verified" role="status"></p>
+              </div>
+            </div>
+            <p class="update-message" id="update-browser" role="status"></p>
+            <div class="update-divider">
+              <div class="update-row">
+                <div><h3>本地更新包</h3><div class="update-meta">选择 ImagineWorkbench-builds 或单个版本目录，在本机校验 ZIP。</div></div>
+                <button type="button" class="button" id="update-local">检查本地发布目录</button>
+              </div>
+              <p class="update-message" id="update-local-status" role="status"></p>
+              <button type="button" class="text-button" id="update-reveal" hidden>在文件夹中显示 ZIP</button>
+            </div>
+            <details class="update-help" id="update-help">
+              <summary>如何升级便携版？也可以单独校验 ZIP</summary>
+              <ol>
+                <li>等当前任务结束，保存草稿，在本页「备份与恢复」中点击「备份工作空间」。</li>
+                <li>从可信渠道获取完整 ZIP。选择本地发布目录时，按目录名取版本号最高、同版本日期时间最近的包，与同目录的校验文件比对。校验一致不代表来源可信。</li>
+                <li>确认要使用这个构建后，选择「退出应用」，不要只隐藏到托盘。将 ZIP 完整解压到新目录，保留旧目录，不要只替换 EXE。</li>
+                <li>打开新目录的 ImagineWorkbench.exe，回到这里核对版本和构建标识。</li>
+              </ol>
+              <label for="update-expected">预期 SHA-256（可选）</label>
+              <div class="update-row">
+                <input id="update-expected" type="text" placeholder="粘贴可信来源的 64 位校验值，留空只计算" autocomplete="off" spellcheck="false">
+                <button type="button" class="button small" id="update-verify">选择 ZIP</button>
+              </div>
+              <p class="update-message" id="update-verified" role="status"></p>
+            </details>
+          </section>
           <div class="settings-card"><h2>本地数据</h2><p>对话、请求快照、图片和参考图保存在应用数据目录中。</p><code id="data-directory">正在读取…</code><button type="button" class="button" data-action="open-data-directory">打开数据目录</button></div>
           <div class="settings-card"><h2>密钥保护</h2><p>API 密钥由系统安全存储加密，界面只显示是否已保存。备份数据时，请妥善保管整个目录。</p><p id="encryption-status" class="muted"></p></div>
           <div class="settings-card settings-recovery"><h2>备份与恢复</h2><p>备份包含对话、请求快照、图片、参考图和加密凭证。请保留完整备份目录，不要只复制其中的 JSON 文件。加密密钥绑定系统，跨机器或系统账户恢复后可能需要重新填写 API 密钥。</p><p>恢复将替换当前数据；系统会先要求确认，并为原数据创建恢复点。有活动任务时不能操作。</p><div class="settings-actions"><button type="button" id="backup-button" class="button" data-action="backup">备份工作空间</button><button type="button" id="restore-button" class="button" data-action="restore">从备份恢复</button><button type="button" class="text-button" data-action="refresh">刷新数据</button></div><p id="backup-status" class="muted" role="status" aria-live="polite"></p></div>

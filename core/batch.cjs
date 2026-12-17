@@ -220,7 +220,7 @@ function createBatch({ store, native, materials, submit, cancelTask, changed, tr
     const model = get('models', run.modelBindingId), provider = get('providers', run.providerSnapshot.id);
     if (!model.enabled || !provider.enabled || model.kind !== 'image' || model.providerId !== provider.id) fail('原图片的模型或供应商已停用、删除或归属改变。');
     if ((provider.credentialRevision || null) !== (run.providerSnapshot.credentialRevision || null)) fail('供应商凭证已更换，不能沿用原请求快照。');
-    apiKeyFor(provider.id);
+    apiKeyFor(provider.id, run.providerSnapshot);
     return hash(JSON.stringify([run.providerSnapshot.id, run.providerSnapshot.baseUrl, requestProtocol(run.modelSnapshot, run.providerSnapshot),
       run.providerSnapshot.credentialRevision || null, run.modelBindingId, run.modelSnapshot.modelId, run.quality]));
   }

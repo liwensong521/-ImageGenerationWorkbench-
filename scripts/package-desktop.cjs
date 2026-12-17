@@ -54,6 +54,10 @@ try {
   fs.renameSync(path.join(staging, 'electron.exe'), path.join(staging, 'ImagineWorkbench.exe'));
   const appTarget = path.join(staging, 'resources', 'app');
   fs.mkdirSync(appTarget, { recursive: true });
+  // The app version may be shared by several local portable builds. Keep the
+  // identifier with the runtime so moving or renaming its folder is harmless.
+  fs.writeFileSync(path.join(staging, 'resources', 'build-info.json'),
+    JSON.stringify({ build: releaseName, timestamp: new Date().toISOString() }) + '\n', { flag: 'wx' });
   for (const entry of ['app', 'core', 'package.json']) fs.cpSync(path.join(root, entry), path.join(appTarget, entry), { recursive: true });
   copyProductionDependencies(appTarget);
   fs.mkdirSync(path.join(appTarget, 'scripts'), { recursive: true });

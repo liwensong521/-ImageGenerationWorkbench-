@@ -6,9 +6,10 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { TextDecoder } = require('node:util');
 const { validatePlan, planChecksum } = require('./plan.cjs');
-const { validateBaseUrl } = require('./network.cjs');
+const { validateProviderBaseUrl } = require('./network.cjs');
 const { FIELDS: MATERIAL_FIELDS } = require('./material-batches.cjs');
 const { checkRefinementRelations } = require('./refinement-backup.cjs');
+const { checkBranchBackup } = require('./studio-branch.cjs');
 const validPrompt = value => typeof value === 'string' && Boolean(value.trim()) && value.length <= 32000;
 
 const FORMAT = 'imagine-workbench-backup';
@@ -125,7 +126,7 @@ function checkTree(value) {
       }
       if (key === 'baseUrl') {
         if (typeof child !== 'string' || child.length > 2048) fail('备份供应商地址无效。');
-        try { validateBaseUrl(child); } catch { fail('备份供应商地址必须是公开 HTTPS 基础地址。'); }
+        try { validateProviderBaseUrl(item, true); } catch { fail('备份供应商地址必须是公开 HTTPS 或明确标记的本机服务基础地址。'); }
       }
       pending.push({ value: child, depth: depth + 1 });
     }
@@ -186,7 +187,11 @@ function checkRecord(record, table) {
     for (const key of ['providerId', 'modelBindingId']) if (own(record.snapshot, key)) checkId(record.snapshot[key]);
     if (own(record.snapshot, 'kind') && !['chat', 'image'].includes(record.snapshot.kind)) fail('历史快照类型无效。');
   }
-  if (table === 'providers' && record.protocol) normalizeProtocol(record.protocol);
+  if (table === 'providers') {
+    optionalType(record, 'localOnly', 'boolean');
+    if (record.localOnly && !record.baseUrl) fail('备份本机服务缺少地址。');
+    if (record.protocol) normalizeProtocol(record.protocol);
+  }
   if (table === 'models') {
     if (record.protocol && record.kind) validateModelProtocol(record.protocol, record.kind);
     if (own(record, 'reasoningEffort') || own(record, 'reasoningEfforts')) validateReasoningEffort(record);
@@ -645,6 +650,7 @@ function checkSnapshot(snapshot) {
   const maps = Object.fromEntries(TABLES.map(table => [table, new Map((snapshot.tables[table] || []).map(row => [row.id, row]))]));
   checkMaterialBatchRelations(maps);
   checkRefinementRelations(maps, { fail, checkId, object });
+  checkBranchBackup(maps, fail);
   if (Buffer.byteLength(JSON.stringify(snapshot)) > MAX_DATA) fail('备份数据库超过 64 MB 上限。');
 }
 // JSON.parse silently accepts duplicate object keys. Check lexical object keys
@@ -926,6 +932,14 @@ async function restoreBackup({ store, source } = {}) {
     }
     // This is the final fallible state mutation. The store contract guarantees
     // a synchronous, single-transaction replace, including rollback on error.
+    // A restored loopback address may point at a different machine/service.
+    // Preserve history and encrypted files, but never import permission to use it.
+    for (const provider of snapshot.tables.providers) {
+      if (provider.localOnly === true) {
+        provider.enabled = false;
+        provider.localAuthorizationRequired = true;
+      }
+    }
     store.replaceData(snapshot);
     committed = true;
   } catch (error) {

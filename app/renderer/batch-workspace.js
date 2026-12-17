@@ -183,12 +183,16 @@ function createBatchWorkspace({ data, project, rootProject, current, versions, r
         !Number.isInteger(run.batchSize) || run.batchSize < 1) return { run, issue: '原任务已暂停，请查看执行状态' };
     return { run, remaining, next: Math.min(run.batchSize, remaining), needsDirectory: run.outputNeedsSelection && !runGrant(run) };
   }
+  function guide(topic, label) {
+    return '<button type="button" class="text-button guide-link" data-project-guide="' + e(topic) +
+      '" aria-haspopup="dialog" aria-controls="projectGuide">' + e(label) + '</button>';
+  }
   function renderContinuation(info, disabled) {
     if (!info) return '';
     const { run, issue, remaining, next, needsDirectory } = info;
     const target = run ? 'data-run-id="' + e(run.id) + '"' : '';
     if (issue) return '<div><strong>' + issue + '</strong>' +
-      button('tab', '查看执行历史', false, 'data-tab="history" ' + target, true) + '</div>';
+      button('tab', '查看执行历史', false, 'data-tab="history" ' + target, true) + guide('paused', '如何继续？') + '</div>';
     const scope = target + ' data-pending-count="' + remaining + '"';
     const action = needsDirectory
       ? button('pick-run-directory', '重新选择此批次目录', disabled, scope + ' data-resume-source="grid"', true)
@@ -196,11 +200,12 @@ function createBatchWorkspace({ data, project, rootProject, current, versions, r
     return '<div class="batch-production-actions"><strong>已暂停 · 已处理 ' + (run.items.length - remaining) +
       ' / ' + run.items.length + ' 项</strong><small>' +
       (needsDirectory ? '请先授权原任务目录，选好后再继续。' : '沿用原任务，不按当前勾选。新增请求可能计费。') +
-      '</small>' + action + '</div>';
+      '</small>' + (needsDirectory ? guide('reauthorize', '为何要授权？') : guide('paused', '如何继续？')) + action + '</div>';
   }
   function renderHistory(full = false, deferred = false) {
     const d = current(), run = selectedRun();
-    if (!run) return full ? '<section class="empty-state"><h2>尚无执行记录</h2><p>本功能批次提交生图后，逐项请求、保存状态与核对操作会出现在这里。</p></section>' :
+    if (!run) return full ? '<section class="empty-state"><h2>尚无执行记录</h2><p>本功能批次提交生图后，逐项请求、保存状态与核对操作会出现在这里。</p>' +
+      guide('no-images', '送入批量生成后为什么还没有图？') + '</section>' :
       '<details class="batch-execution-history"><summary>执行历史 · 0 次</summary><p>尚无执行记录</p></details>';
     const readOnly = deferred || rootProject().archived;
     if (run.status === 'paused' && pausedRuns(run.planVersionId).length > 1 && d.chosenHistoryId !== run.id) {
@@ -233,6 +238,7 @@ function createBatchWorkspace({ data, project, rootProject, current, versions, r
           <dt>执行 ID</dt><dd>${e(run.id)}</dd>
         </dl>
         <p class="field-help">${readOnly ? '当前仅供查阅。' : '补存不会重复出图。发起新尝试前，请先核对供应商记录，以免重复计费。'}</p>
+        ${guide('uncertain', '请求已受理但没图？')}${guide('save', '如何补存？')}
       </aside>
     </section>`;
   }

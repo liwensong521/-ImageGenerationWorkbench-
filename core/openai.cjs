@@ -1,7 +1,7 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
-const { ProviderError, validateBaseUrl, createPublicRequester } = require('./network.cjs');
+const { ProviderError, validateBaseUrl, createProviderRequester, providerEndpoint } = require('./network.cjs');
 
 const { validateReasoningEffort } = require('./protocols.cjs');
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -110,15 +110,15 @@ function multipartImageRequest(fields, references) {
   return { body: Buffer.concat(parts), contentType: `multipart/form-data; boundary=${boundary}` };
 }
 
-function createOpenAIAdapter({ request = createPublicRequester() } = {}) {
-  function endpoint(provider, route) { return `${validateBaseUrl(provider.baseUrl)}/${route}`; }
+function createOpenAIAdapter({ allowLocalProviders = false, request = createProviderRequester({ allowLocalProviders }) } = {}) {
+  function endpoint(provider, route) { return providerEndpoint(provider, route, allowLocalProviders); }
   function auth(apiKey) {
     if (typeof apiKey !== 'string' || !apiKey || /[\r\n]/.test(apiKey)) throw new ProviderError('请先保存有效的 API 密钥。', 'MISSING_API_KEY');
     return { Authorization: `Bearer ${apiKey}` };
   }
   return {
     async testConnection({ provider, apiKey }) {
-      const response = await request({ url: endpoint(provider, 'models'), headers: auth(apiKey), timeoutMs: 20000, maxBytes: 4 * 1024 * 1024 });
+      const response = await request({ ...endpoint(provider, 'models'), headers: auth(apiKey), timeoutMs: 20000, maxBytes: 4 * 1024 * 1024 });
       const data = parseJson(response, false, apiKey);
       if (!Array.isArray(data.data)) throw new ProviderError('模型列表响应不符合 OpenAI 兼容协议；仍可手动添加模型。', 'INVALID_MODEL_LIST');
       return {
@@ -131,7 +131,7 @@ function createOpenAIAdapter({ request = createPublicRequester() } = {}) {
       const stream = Boolean(model.stream);
       const parser = stream ? createStreamParser({ apiKey, onDelta }) : null;
       const response = await request({
-        url: endpoint(provider, 'chat/completions'), method: 'POST',
+        ...endpoint(provider, 'chat/completions'), method: 'POST',
         headers: { ...auth(apiKey), 'Content-Type': 'application/json', Accept: stream ? 'text/event-stream' : 'application/json' },
         body: Buffer.from(JSON.stringify({ model: model.modelId, messages, stream, ...(effort ? { reasoning_effort: effort } : {}), ...(stream && model.streamUsage ? { stream_options: { include_usage: true } } : {}) })),
         signal, timeoutMs: 1800000, idleTimeoutMs: 180000, maxBytes: 16 * 1024 * 1024,
@@ -152,7 +152,7 @@ function createOpenAIAdapter({ request = createPublicRequester() } = {}) {
       if (referenceImages.length > 4) throw new ProviderError('最多支持 4 张参考图。', 'TOO_MANY_REFERENCES');
       const multipart = referenceImages.length ? multipartImageRequest(fields, referenceImages) : null;
       const response = await request({
-        url: endpoint(provider, referenceImages.length ? 'images/edits' : 'images/generations'), method: 'POST',
+        ...endpoint(provider, referenceImages.length ? 'images/edits' : 'images/generations'), method: 'POST',
         headers: { ...auth(apiKey), 'Content-Type': multipart?.contentType || 'application/json', Accept: 'application/json' },
         body: multipart?.body || Buffer.from(JSON.stringify(fields)),
         signal, timeoutMs: 300000, maxBytes: 100 * 1024 * 1024,

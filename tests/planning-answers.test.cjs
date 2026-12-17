@@ -2,6 +2,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const fs = require('node:fs');
+const vm = require('node:vm');
 const { randomUUID } = require('node:crypto');
 const { setup, candidate } = require('./helpers/batch.cjs');
 const { createBackup, restoreBackup } = require('../core/backup.cjs');
@@ -9,6 +11,64 @@ const { createBackup, restoreBackup } = require('../core/backup.cjs');
 function question(id, text, itemId, change) {
   return { id, text, itemIds:[itemId], ...(change ? { recommendation:{ text:'按方案执行', changes:[{itemId,...change}] } } : {}) };
 }
+test('the exact copyable guide revision changes the red description and defers only blue', async t => {
+  const context = { window: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../app/renderer/project-guide-content.js'), 'utf8'), context);
+  const prompt = context.window.projectGuideContent.workflow.find(step => step.id === 'revise').prompts[0].text;
+  const f = fixture(t);
+  const examples = candidate().items;
+  const v = await f.start([], [
+    { ...examples[0], itemId:'red', name:'红药水' },
+    { ...examples[1], itemId:'blue', name:'蓝药水' },
+  ]);
+  const list = f.project().activeMaterialListId;
+  f.respond({ changes:[{itemId:'red',description:'透明背景、圆肚瓶',scene:'透明背景',finalPrompt:'红药水，透明背景、圆肚瓶'}] });
+  const task = f.send(prompt);
+  await f.idle();
+  const reply = f.reply(task);
+  assert.equal(reply.planningReceipt?.status, 'saved', reply.content);
+  assert.equal(f.project().activeMaterialListId, list);
+  assert.equal(f.draft().id, v.id);
+  const red = f.project().materials.find(m => m.id === 'red');
+  const blue = f.project().materials.find(m => m.id === 'blue');
+  assert.equal(red.description, '透明背景、圆肚瓶');
+  assert.equal(blue.selected, false);
+  assert.match(f.draft().items.find(item => item.itemId === 'red').finalPrompt, /透明背景、圆肚瓶/);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.images(), 0);
+});
+test('the copyable numbered guide answers update the existing document without submitting images', async t => {
+  const context = { window: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../app/renderer/project-guide-content.js'), 'utf8'), context);
+  const prompt = context.window.projectGuideContent.workflow.find(step => step.id === 'questions').prompts[0].text;
+  const f = fixture(t);
+  const base = candidate().items[0];
+  const entries = [['blue','蓝药水'],['red','红药水'],['count','数量角标']]
+    .map(([itemId,name],i)=>({...base,itemId,name,number:i+1}));
+  const v = await f.start([
+    question('q-background','物品图标用什么背景？','blue'),
+    question('q-view','红药水采用什么视角？','red'),
+    question('q-badge','数量角标是否制作？','count'),
+  ], entries);
+  const list = f.project().activeMaterialListId;
+  f.respond({ answeredQuestionIds:['q-background','q-view'], changes:[
+    {itemId:'blue',description:'蓝药水透明背景',scene:'透明背景',finalPrompt:'蓝药水，透明背景'},
+    {itemId:'red',description:'红药水正面居中留白',scene:'正面居中',finalPrompt:'红药水，正面视角，主体居中留白'},
+  ] });
+  const task = f.send(prompt);
+  await f.idle();
+  const reply = f.reply(task), updated = f.draft();
+  assert.equal(reply.planningReceipt?.status, 'saved', reply.content);
+  assert.equal(f.project().activeMaterialListId,list);
+  assert.equal(updated.id,v.id);
+  assert.equal(updated.questions.length,0);
+  assert.equal(f.project().materials.find(m=>m.id==='count').selected,false);
+  assert.ok(!updated.items.some(item=>item.itemId==='count'));
+  assert.match(updated.items.find(item=>item.itemId==='blue').finalPrompt,/透明背景/);
+  assert.match(updated.items.find(item=>item.itemId==='red').finalPrompt,/正面视角，主体居中留白/);
+  assert.equal(f.calls.length,2);
+  assert.equal(f.images(),0);
+});
 function fixture(t) {
   const calls=[];
   let next, images=0;

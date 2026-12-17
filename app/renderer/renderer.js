@@ -5,7 +5,7 @@
 const $ = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const data = { providers: [], models: [], protocols: [], conversations: [], messages: [], tasks: [], assets: [], documents: [], projects: [], planVersions: [], batchRuns: [], batchOutputs: [], settings: {} };
-const ui = { view: 'studio', mode: 'chat', conversationId: null, modelId: '', reasoningChoice: null, requireModelSelection: false, referenceAssetIds: [], submitting: false, requestId: null, requestPayload: null, acceptedTasks: new Map(), submissionNotice: '', selectedAssetIds: new Set(), cancellingTaskIds: new Set(), dataOperation: '', dataOperationStatus: '', dataEpoch: 0, streams: new Map(), refreshPending: false };
+const ui = { view: 'studio', mode: 'chat', conversationId: null, modelId: '', reasoningChoice: null, requireModelSelection: false, referenceAssetIds: [], attachmentAssetIds: [], documentIds: [], chatImport: null, submitting: false, requestId: null, requestPayload: null, acceptedTasks: new Map(), submissionNotice: '', selectedAssetIds: new Set(), cancellingTaskIds: new Set(), dataOperation: '', dataOperationStatus: '', dataEpoch: 0, streams: new Map(), refreshPending: false };
 let toastTimer;
 let confirmResolve;
 let refreshing = null;
@@ -22,6 +22,11 @@ const selectedModel = () => enabledModels().find((model) => model.id === ui.mode
 const isActive = (task) => ['queued', 'running'].includes(task.status);
 const activeTask = () => data.tasks.find((task) => task.conversationId === ui.conversationId && isActive(task));
 const formatTime = (value) => value ? new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(value)) : '';
+
+function clearToast() {
+  clearTimeout(toastTimer);
+  $('toast').classList.remove('visible');
+}
 
 function toast(message) {
   $('toast').textContent = message;
@@ -89,13 +94,24 @@ async function refresh() {
         else data.tasks.push(task);
       }
       if (!ui.acceptedTasks.size) ui.submissionNotice = '';
+      // The state event can beat the submit acknowledgement (or the latter
+      // may be lost). Never leave an editor attached to a superseded pair.
+      for (const [key, row] of pendingStudioSends) {
+        if (data.tasks.some(task => task.requestId === row.id)) pendingStudioSends.delete(key);
+      }
+      let restoredParams;
+      if (ui.edit && (!data.messages.some(row => row.role === 'user' && row.taskId === ui.edit.taskId) ||
+          (ui.edit.requestId && data.tasks.some(t => t.replaceTaskId === ui.edit.taskId && t.requestId === ui.edit.requestId)))) {
+        restoredParams = leaveInlineEdit();
+      }
       if (ui.conversationId && !ui.submitting && !ui.requestId && !byId('conversations', ui.conversationId) && !data.tasks.some((task) => task.conversationId === ui.conversationId && isActive(task))) {
+        clearChatFiles();
         ui.conversationId = null;
         ui.reasoningChoice = null;
       }
       for (const id of ui.selectedAssetIds) if (!byId('assets', id)) ui.selectedAssetIds.delete(id);
       for (const task of data.tasks) if (!isActive(task)) { ui.streams.delete(task.id); ui.cancellingTaskIds.delete(task.id); }
-      renderAll();
+      renderAll(restoredParams);
     } while (ui.refreshPending);
   })();
   try { await refreshing; } finally { refreshing = null; }
@@ -210,6 +226,201 @@ function imageReuseReview(model) {
   return changes.length ? { changes, signature } : null;
 }
 
+// Ordinary chat only: screenshot analysis is not a generation reference or a project write.
+const CHAT_IMAGE_LIMIT = 12, CHAT_DOCUMENT_LIMIT = 6;
+const chatHasFiles = () => Boolean(ui.attachmentAssetIds.length || ui.documentIds.length);
+const hasStudioDraft = () => Boolean($('prompt').value.trim() || ui.referenceAssetIds.length || chatHasFiles());
+function clearChatFiles() {
+  ui.attachmentAssetIds = [];
+  ui.documentIds = [];
+  ui.chatImport = null;
+}
+function chatFileCard(id, image, removable) {
+  const file = byId(image ? 'assets' : 'documents', id);
+  const url = image ? safeAssetUrl(file) : '';
+  const available = image ? Boolean(url) : Boolean(file && !file.missing);
+  const name = escapeHtml(file?.fileName || (image ? '截图' : '文档'));
+  const key = escapeHtml(id);
+  const badge = url ? '<img src="' + escapeHtml(url) + '" alt="">' : '<b>' + escapeHtml(image ? '图片' : (file?.format || '文档').toUpperCase()) + '</b>';
+  const preview = image ? 'data-preview-asset' : 'data-preview-chat-document';
+  const remove = image ? 'data-remove-chat-image' : 'data-remove-chat-document';
+  return '<div class="studio-file"><button type="button" class="studio-file-view" ' + preview + '="' + key + '" title="' + name +
+    '" aria-label="预览' + name + '" ' + (available ? '' : 'disabled') + '>' + badge + '<span>' + (available ? '' : '已缺失 · ') + name + '</span></button>' +
+    (removable ? '<button type="button" class="studio-file-remove" ' + remove + '="' + key + '" aria-label="移除' + name + '"' +
+      (ui.submitting || ui.dataOperation || data.settings.maintenance ? ' disabled' : '') + '>×</button>' : '') + '</div>';
+}
+function chatCards(images, docs, removable = false) {
+  return images.map(id => chatFileCard(id, true, removable)).join('') + docs.map(id => chatFileCard(id, false, removable)).join('');
+}
+function chatHistoryCards(message) {
+  const markup = chatCards(message.assetIds || [], message.documentIds || []);
+  return markup ? '<div class="studio-chat-files">' + markup + '</div>' : '';
+}
+// A transport failure may hide an accepted request. Keep every unresolved
+// identity for this session, even if the editor is cancelled or A → B → A.
+const pendingStudioSends = new Map();
+function pendingStudioSend(sourceTaskId = ui.edit?.taskId) {
+  return [...pendingStudioSends.values()].some(row =>
+    row.conversationId === ui.conversationId && row.sourceTaskId === sourceTaskId);
+}
+
+function captureStudioDraft() {
+  const { mode, modelId, reasoningChoice, requireModelSelection, requestId, requestPayload, imageReuse } = ui;
+  return { mode, modelId, reasoningChoice, requireModelSelection, requestId, requestPayload, imageReuse,
+    referenceAssetIds: [...ui.referenceAssetIds], attachmentAssetIds: [...ui.attachmentAssetIds], documentIds: [...ui.documentIds],
+    text: $('prompt').value, params: imageParameters(selectedModel() || {}) };
+}
+
+// The original unsent draft (including any in-flight recovery identity) never
+// becomes a part of this request. Reuse the actual form and all its guards.
+function leaveInlineEdit() {
+  const { text, params, ...fields } = ui.edit.previous;
+  ui.returnToTask = ui.edit.taskId;
+  ui.edit = null;
+  clearChatFiles();
+  Object.assign(ui, fields);
+  $('prompt').value = text;
+  return params;
+}
+
+function cancelInlineEdit() {
+  if (!ui.edit || ui.submitting || ui.reviewPending || confirmResolve || ui.dataOperation || data.settings.maintenance) return;
+  renderAll(leaveInlineEdit());
+}
+
+function editableStudioTask(task) {
+  return task && task.conversationId === ui.conversationId && !task.projectId && !task.materialBatchId && !task.purpose &&
+    !task.runId && !task.functionBatchId && !task.snapshot?.projectContext && !task.snapshot?.planContext && !task.snapshot?.refinement &&
+    ['chat', 'image'].includes(task.snapshot?.kind) && ['succeeded', 'failed', 'cancelled', 'uncertain'].includes(task.status) &&
+    !byId('conversations', task.conversationId)?.projectId;
+}
+
+function renderEditBanner(locked, model, fileIssue) {
+  const edit = ui.edit;
+  const source = byId('conversations', ui.conversationId)?.editFromConversationId;
+  const origin = $('studio-edit-origin'), settings = $('studio-edit-settings');
+  origin.hidden = Boolean(edit) || !source || !byId('conversations', source);
+  if (origin.hidden) delete origin.dataset.conversation;
+  else origin.dataset.conversation = source;
+  $('studio-edit').hidden = !edit && !source;
+  $('studio-edit-cancel').hidden = settings.hidden = !edit;
+  $('studio-edit-cancel').disabled = settings.disabled = locked;
+  const title = $('studio-edit-title'), detail = $('studio-edit-detail');
+  if (edit) {
+    const image = ui.mode === 'image', prefix = edit.original.editContext;
+    const provider = byId('providers', model?.providerId);
+    if (!model || !provider?.hasKey || fileIssue) edit.expanded = true;
+    const params = image && imageParameters(model || {});
+    const effort = ui.reasoningChoice?.value ?? model?.reasoningEffort;
+    title.textContent = model ? model.name + ' · ' + provider.name : '重新编辑';
+    detail.textContent = (image
+      ? [params.size, params.quality || '默认画质', params.n + ' 张'].join(' · ')
+      : (effort ? providerReasoningLabel(effort) : '供应商默认') + ' · 带入前 ' + prefix.turnCount +
+        ' 轮（截图 ' + prefix.attachmentAssetIds.length + ' 张、文档 ' + prefix.documentIds.length + ' 份）') +
+      (pendingStudioSend() ? '　上次提交状态未确认，请先核对供应商记录，避免重复计费。' : '');
+    settings.textContent = edit.expanded ? '收起设置' : image ? '调整生成参数' : '模型与附件';
+    settings.setAttribute('aria-expanded', String(Boolean(edit.expanded)));
+  } else if (source) {
+    title.textContent = '历史分支';
+    detail.textContent = '后续消息仅在此分支继续。';
+  }
+  $('studio-controls').hidden = Boolean(edit && !edit.expanded);
+}
+
+// Editing uses the verified prefix. On continuation, an old snapshot may
+// still contain attachments from a turn that has since been replaced. Only
+// use visible user messages, never the superseded request or failed retries.
+function hasChatReplacement() {
+  return data.tasks.some(t => t.conversationId === ui.conversationId && t.replaceTaskId &&
+    t.snapshot?.kind === 'chat' && t.status === 'succeeded');
+}
+function studioHistory() {
+  if (ui.edit) return ui.edit.original.editContext;
+  const images = new Set(), docs = new Set(), providers = [];
+  const branch = byId('conversations', ui.conversationId)?.editFromConversationId;
+  const replaced = hasChatReplacement();
+  const tasks = data.tasks.filter(t => t.conversationId === ui.conversationId && t.snapshot?.kind === 'chat' && !t.purpose);
+  const completed = new Map(tasks.filter(t => t.status === 'succeeded').map(t => [t.id, t.snapshot]));
+  if (!replaced) for (const snapshot of completed.values()) {
+    for (const id of snapshot.analysisAssetIds || []) images.add(id);
+    for (const id of snapshot.documentIds || []) docs.add(id);
+  }
+  if (branch || replaced) for (const row of data.messages) {
+    if (row.role !== 'user' || row.conversationId !== ui.conversationId) continue;
+    const source = row.inherited ? row : completed.get(row.taskId);
+    if (!source) continue;
+    if (replaced) providers.push(source);
+    for (const id of row.assetIds || []) images.add(id);
+    for (const id of row.documentIds || []) docs.add(id);
+  }
+  if (branch && !replaced && tasks.length) providers.push([...completed.values()].at(-1) || tasks[0].snapshot);
+  return { attachmentAssetIds: [...images], documentIds: [...docs], providers };
+}
+
+function chatContext(model) {
+  const history = { images:false, documents:false };
+  if (ui.mode !== 'chat') return history;
+  const prefix = studioHistory();
+  history.images = prefix.attachmentAssetIds.length > 0;
+  history.documents = prefix.documentIds.length > 0;
+  if ((ui.attachmentAssetIds.length || history.images) && !model?.vision) {
+    history.issue = history.images ? '本对话含历史截图，请选择支持图片理解的对话模型，或新建对话。' : '请选择支持图片理解的对话模型，或移除截图。';
+  } else if (prefix.attachmentAssetIds.some(id => !safeAssetUrl(byId('assets', id))) || prefix.documentIds.some(id => !byId('documents', id) || byId('documents', id).missing)) {
+    history.issue = '历史附件已缺失，请新建对话或从更早的消息重新编辑。';
+  } else if (ui.attachmentAssetIds.some(id => !safeAssetUrl(byId('assets', id))) || ui.documentIds.some(id => !byId('documents', id) || byId('documents', id).missing)) {
+    history.issue = '有附件已缺失，请移除或重新添加后再发送。';
+  }
+  return history;
+}
+function renderChatFiles(model, locked) {
+  const visible = ui.mode === 'chat' && !byId('conversations', ui.conversationId)?.projectId;
+  $('chat-attachment-row').hidden = !visible;
+  $('chat-image-button').disabled = !visible || locked || Boolean(ui.chatImport) || ui.attachmentAssetIds.length >= CHAT_IMAGE_LIMIT;
+  $('chat-document-button').disabled = !visible || locked || Boolean(ui.chatImport) || ui.documentIds.length >= CHAT_DOCUMENT_LIMIT;
+  const files = $('chat-attachments');
+  files.hidden = !visible || !chatHasFiles();
+  const html = files.hidden ? '' : chatCards(ui.attachmentAssetIds, ui.documentIds, true);
+  if (files.innerHTML !== html) files.innerHTML = html;
+  const context = chatContext(model), hint = $('chat-attachment-hint');
+  const summary = [];
+  if (ui.chatImport) summary.push('正在导入…');
+  if (chatHasFiles()) summary.push('本轮截图 ' + ui.attachmentAssetIds.length + '/12 · 文档 ' + ui.documentIds.length + '/6');
+  if (context.issue) summary.push(context.issue);
+  else if (context.images || context.documents) summary.push('本次会将历史附件上下文发给所选供应商；如不需要，请新建对话。');
+  else if (chatHasFiles()) summary.push('发送时会将截图或提取的文档文本交给所选供应商。');
+  hint.hidden = !visible || !summary.length;
+  hint.classList.toggle('warning', Boolean(context.issue));
+  hint.textContent = summary.join('　');
+  return context.issue;
+}
+async function importChatFiles(image) {
+  if (ui.mode !== 'chat' || ui.chatImport || ui.submitting || ui.dataOperation || data.settings.maintenance || byId('conversations', ui.conversationId)?.projectId) return;
+  const limit = image ? CHAT_IMAGE_LIMIT - ui.attachmentAssetIds.length : CHAT_DOCUMENT_LIMIT - ui.documentIds.length;
+  if (limit <= 0) return;
+  const request = ui.chatImport = { conversationId: ui.conversationId, epoch: ui.dataEpoch };
+  renderComposer();
+  try {
+    const files = await api(image ? 'asset.import' : 'document.import', image ? { purpose:'analysis', limit } : { limit });
+    if (!files?.length || ui.chatImport !== request || ui.mode !== 'chat' || ui.conversationId !== request.conversationId || ui.dataEpoch !== request.epoch) return;
+    const ids = image ? ui.attachmentAssetIds : ui.documentIds;
+    const collection = image ? 'assets' : 'documents';
+    for (const file of files.slice(0, limit)) {
+      if (!byId(collection, file.id)) data[collection].push(file);
+      if (!ids.includes(file.id)) ids.push(file.id);
+    }
+    ui.requestId = null;
+  } finally {
+    if (ui.chatImport === request) { ui.chatImport = null; renderComposer(); }
+  }
+}
+async function previewChatDocument(id) {
+  const epoch = ui.dataEpoch, conversationId = ui.conversationId;
+  const doc = await api('document.get', { id });
+  if (ui.dataEpoch !== epoch || ui.conversationId !== conversationId || ui.view !== 'studio' || $('editor-dialog').open) return;
+  if (typeof doc?.text !== 'string') throw new Error('文档内容不可用。');
+  openEditor(doc.fileName || '文档预览', '<p class="field-help">提取文本 · 只读预览</p><pre class="chat-document-text" tabindex="0" aria-label="文档正文（只读）">' + escapeHtml(doc.text) + '</pre>');
+}
+
 function renderComposer(reuseParams) {
   const models = enabledModels();
   if (ui.modelId && !models.some((model) => model.id === ui.modelId)) {
@@ -263,31 +474,44 @@ function renderComposer(reuseParams) {
   const review = imageReuseReview(model);
   if (review) {
     $('configuration-notice').hidden = false;
-    $('configuration-notice').firstChild.textContent = '复用参数有变化（历史 → 当前）：' + review.changes.join('；') +
-      (provider.hasKey ? '。请先核对参数，确认不会立即生成。' : '。请先配置供应商密钥。');
+    $('configuration-notice').firstChild.textContent = (ui.edit ? '生成参数变化' : '复用参数有变化') + '（历史 → 当前）：' + review.changes.join('；') +
+      (!provider.hasKey ? '。请先配置供应商密钥。' : ui.edit ? '。请在生成前仔细核对。' : '。请先核对参数，确认不会立即生成。');
   } else if (image && model && previousSize && !sizes.includes(previousSize)) toast(`当前模型不支持 ${previousSize}，图片尺寸已调整为 ${$('image-size').value}。请检查生成参数。`);
   else if (image && model && Number(previousCount) > maxImages) toast(`当前模型最多支持 ${maxImages} 张，生成张数已调整为 1 张。`);
-  $('send-button').disabled = !model || !provider?.hasKey || busy || !$('prompt').value.trim() || Boolean(ui.referenceAssetIds.length && !model.referenceImages);
-  $('send-label').textContent = busy ? '任务处理中' : review ? '核对参数' : image ? '开始生成' : '发送消息';
-  $('prompt').placeholder = image ? '描述你想生成的画面，越具体越接近心中的想象…' : '写下你的问题，或一起打磨下一个创作想法…';
+  const locked = ui.submitting || Boolean(ui.dataOperation || data.settings.maintenance || ui.loadingDraft);
+  const fileIssue = renderChatFiles(model, locked);
+  const missingReference = ui.referenceAssetIds.some(id => !safeAssetUrl(byId('assets', id)));
+  if (missingReference) $('reference-hint').textContent = '参考图已缺失，请移除或重新添加。';
+  renderStudioEffort(model, locked);
+  renderEditBanner(locked, model, fileIssue || missingReference);
+  $('send-button').disabled = !model || !provider?.hasKey || busy || locked || missingReference || Boolean(ui.chatImport || ui.referenceImport || fileIssue) ||
+    (!$('prompt').value.trim() && (image || !chatHasFiles())) || Boolean(ui.referenceAssetIds.length && !model.referenceImages);
+  $('send-label').textContent = busy ? '任务处理中' : ui.edit ? '发送' : review ? '核对参数' : image ? '开始生成' : '发送消息';
+  $('composer-footnote').textContent = ui.edit
+    ? (image ? '确认生成后才会发送。' : '') + '成功后只替换这条消息和回复，后续消息不变。可能产生费用。'
+    : 'Enter 发送 · Shift + Enter 换行 · 请求由你配置的供应商处理，可能产生费用';
+  $('prompt').placeholder = image ? '描述你想生成的画面，越具体越接近心中的想象…' : chatHasFiles() ? '写下你的问题；留空发送会请助手分析附件并概括内容。' : '写下你的问题，或一起打磨下一个创作想法…';
   renderReferences();
-  const locked = ui.submitting || Boolean(ui.dataOperation || data.settings.maintenance);
   $('prompt').disabled = locked;
   $('model-select').disabled = locked;
-  renderStudioEffort(model, locked);
   $('image-size').disabled = locked;
   $('image-count').disabled = locked;
   $('image-quality').disabled = locked;
   for (const button of document.querySelectorAll('[data-mode], [data-remove-reference], [data-action="new-conversation"], [data-action="new-image"], [data-conversation], [data-prompt], [data-reuse-task], [data-open-task]')) button.disabled = locked;
-  if (locked) $('reference-import-button').disabled = true;
+  if (locked || ui.referenceImport) $('reference-import-button').disabled = true;
+  if (ui.reviewPending && ($('send-button').disabled || studioReview(model, review)?.signature !== ui.reviewPending.signature)) {
+    ui.reviewPending.stale = true;
+  }
+  if (ui.edit) {
+    for (const button of document.querySelectorAll('[data-mode]')) button.disabled = true;
+  }
 }
 
 function renderReferences() {
   $('reference-previews').innerHTML = ui.referenceAssetIds.map((id) => {
     const asset = byId('assets', id);
-    if (!asset) return '';
     const url = safeAssetUrl(asset);
-    return `<span class="reference-preview">${url ? `<img src="${escapeHtml(url)}" alt="参考图">` : ''}<span>${escapeHtml(asset.fileName || '参考图')}</span><button type="button" data-remove-reference="${escapeHtml(id)}" aria-label="移除参考图">×</button></span>`;
+    return `<span class="reference-preview">${url ? `<img src="${escapeHtml(url)}" alt="参考图">` : ''}<span>${escapeHtml(url ? asset.fileName || '参考图' : '已缺失 · ' + (asset?.fileName || '参考图'))}</span><button type="button" data-remove-reference="${escapeHtml(id)}" aria-label="移除参考图">×</button></span>`;
   }).join('');
 }
 
@@ -309,13 +533,15 @@ async function selectModel(id) {
 }
 
 async function setMode(mode) {
-  if (ui.submitting) return false;
+  if (ui.submitting || ui.edit) return false;
   if (mode === ui.mode) return true;
+  if (chatHasFiles() && !await confirmAction('切换到图片生成？', '截图和文档只用于文字对话。切换后会移除本轮附件，保留输入文字。', '移除并切换')) return false;
   const next = enabledModels(mode)[0];
   if (ui.referenceAssetIds.length && !next?.referenceImages) {
     if (!await confirmAction('切换创作类型？', '当前参考图不适用于目标模型，切换后将从输入框移除。提示词会保留。', '切换')) return false;
     ui.referenceAssetIds = [];
   }
+  clearChatFiles();
   ui.mode = mode;
   ui.modelId = next?.id || '';
   ui.requireModelSelection = false;
@@ -329,12 +555,21 @@ function taskStatus(task) {
   return ({ queued: ['等待中', ''], running: ['生成中', ''], succeeded: ['已完成', 'success'], failed: ['失败', 'error'], cancelled: ['已取消', ''], uncertain: ['状态待确认', 'unknown'] })[task.status] || ['状态待确认', 'unknown'];
 }
 
-function assetCard(asset, selectable = false) {
+// Keep raw billing records, but do not navigate from an old picture to a
+// different request. Its immutable original snapshot stays in the gallery.
+function archivedStudioTaskIds() {
+  const ids = new Set();
+  for (const t of data.tasks) if (t.replaceTaskId) ids.add(t.status === 'succeeded' ? t.replaceTaskId : t.id);
+  return ids;
+}
+
+function assetCard(asset, selectable = false, archived = false) {
   const url = safeAssetUrl(asset);
   const task = byId('tasks', asset.taskId);
   const label = task?.snapshot?.prompt || asset.snapshot?.prompt || asset.fileName || '生成图片';
-  const savedSnapshot = !task && asset.snapshot ? `<details class="task-details asset-snapshot"><summary>查看创作快照</summary><pre>${escapeHtml(JSON.stringify({ '提示词': asset.snapshot.prompt, '供应商': asset.snapshot.providerName, '模型': asset.snapshot.modelName, '实际模型 ID': asset.snapshot.modelId, '参数': asset.snapshot.params, '参考图 ID': asset.snapshot.referenceAssetIds || [], '创建时间': asset.createdAt }, null, 2))}</pre></details>` : '';
-  return `<article class="asset-card">${selectable ? `<div class="asset-selection"><button type="button" class="text-button" data-select-asset="${escapeHtml(asset.id)}" aria-pressed="${ui.selectedAssetIds.has(asset.id)}" ${asset.missing ? 'disabled' : ''}>${ui.selectedAssetIds.has(asset.id) ? '☑ 已选择' : '☐ 选择'}</button><span class="muted">${asset.kind === 'reference' ? '导入素材' : '生成图片'}</span></div>` : ''}<button type="button" class="asset-preview" data-preview-asset="${escapeHtml(asset.id)}" ${url ? '' : 'disabled'} aria-label="预览图片">${url ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(label)}" loading="lazy">` : '<span class="missing-image">图片文件不可用</span>'}</button><div class="asset-footer"><span class="asset-label" title="${escapeHtml(label)}">${escapeHtml(label)}</span><button type="button" class="favorite-button ${asset.favorite ? 'active' : ''}" data-favorite="${escapeHtml(asset.id)}" aria-label="${asset.favorite ? '取消收藏' : '收藏图片'}" aria-pressed="${Boolean(asset.favorite)}">${asset.favorite ? '♥' : '♡'}</button><button type="button" class="text-button" data-export-asset="${escapeHtml(asset.id)}" ${asset.missing ? 'disabled' : ''}>导出</button>${task ? `<button type="button" class="text-button" data-open-task="${escapeHtml(task.id)}">记录</button>` : ''}</div>${selectable ? `<div class="asset-management"><button type="button" class="text-button" data-asset-reference="${escapeHtml(asset.id)}" ${!url ? 'disabled' : ''}>用作参考图</button><button type="button" class="text-button danger" data-delete-asset="${escapeHtml(asset.id)}">删除图片</button></div>` : ''}${savedSnapshot}</article>`;
+  const snapshot = archived ? task?.snapshot || asset.snapshot : !task && asset.snapshot;
+  const savedSnapshot = snapshot ? `<details class="task-details asset-snapshot"><summary>查看创作快照</summary><pre>${escapeHtml(JSON.stringify({ '提示词': snapshot.prompt, '供应商': snapshot.providerName, '模型': snapshot.modelName, '实际模型 ID': snapshot.modelId, '参数': snapshot.params, '参考图 ID': snapshot.referenceAssetIds || [], '创建时间': asset.createdAt }, null, 2))}</pre></details>` : '';
+  return `<article class="asset-card">${selectable ? `<div class="asset-selection"><button type="button" class="text-button" data-select-asset="${escapeHtml(asset.id)}" aria-pressed="${ui.selectedAssetIds.has(asset.id)}" ${asset.missing ? 'disabled' : ''}>${ui.selectedAssetIds.has(asset.id) ? '☑ 已选择' : '☐ 选择'}</button><span class="muted">${asset.kind === 'reference' ? '导入素材' : '生成图片'}</span></div>` : ''}<button type="button" class="asset-preview" data-preview-asset="${escapeHtml(asset.id)}" ${url ? '' : 'disabled'} aria-label="预览图片">${url ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(label)}" loading="lazy">` : '<span class="missing-image">图片文件不可用</span>'}</button><div class="asset-footer"><span class="asset-label" title="${escapeHtml(label)}">${escapeHtml(label)}</span><button type="button" class="favorite-button ${asset.favorite ? 'active' : ''}" data-favorite="${escapeHtml(asset.id)}" aria-label="${asset.favorite ? '取消收藏' : '收藏图片'}" aria-pressed="${Boolean(asset.favorite)}">${asset.favorite ? '♥' : '♡'}</button><button type="button" class="text-button" data-export-asset="${escapeHtml(asset.id)}" ${asset.missing ? 'disabled' : ''}>导出</button>${task && !archived ? `<button type="button" class="text-button" data-open-task="${escapeHtml(task.id)}">记录</button>` : ''}</div>${selectable ? `<div class="asset-management"><button type="button" class="text-button" data-asset-reference="${escapeHtml(asset.id)}" ${!url ? 'disabled' : ''}>用作参考图</button><button type="button" class="text-button danger" data-delete-asset="${escapeHtml(asset.id)}">删除图片</button></div>` : ''}${savedSnapshot}</article>`;
 }
 
 function renderTask(task, message) {
@@ -348,6 +583,25 @@ function renderTask(task, message) {
   return `<div class="task-card" data-task-card="${escapeHtml(task.id)}">${trace}<div class="task-meta"><span>${escapeHtml(snapshot.modelName || '模型')}</span><span>·</span><span>${escapeHtml(snapshot.providerName || '供应商')}</span><span class="status ${statusClass}">${isActive(task) ? '<span class="spinner"></span>' : ''}${status}</span></div>${text ? `<div class="task-response" data-task-response="${escapeHtml(task.id)}">${escapeHtml(text)}</div>` : `<div class="task-response" data-task-response="${escapeHtml(task.id)}"></div>`}${isActive(task) && !text ? '<p class="pending-text">请求正在处理中，请稍候。关闭应用不会自动重新提交。</p>' : ''}${assets.length ? `<div class="task-image-grid ${assets.length === 1 ? 'single' : ''}">${assets.map((asset) => assetCard(asset)).join('')}</div>` : ''}${task.error ? `<div class="task-error">${escapeHtml(task.error)}</div>` : ''}${task.status === 'uncertain' ? '<div class="task-error">请求可能已经在供应商处执行并计费，请先核对供应商记录。应用不会自动重试。</div>' : ''}${renderUsage(task.usage)}<div class="task-actions">${isActive(task) ? `<button type="button" class="text-button danger" data-cancel-task="${escapeHtml(task.id)}" ${task.cancelRequested || ui.cancellingTaskIds.has(task.id) ? 'disabled' : ''}>${task.cancelRequested || ui.cancellingTaskIds.has(task.id) ? '正在取消…' : task.status === 'queued' ? '取消排队' : '取消等待'}</button>` : ''}<button type="button" class="text-button" data-copy-prompt="${escapeHtml(task.id)}">复制提示词</button>${!isActive(task) && task.purpose !== 'batch' ? `<button type="button" class="text-button" data-reuse-task="${escapeHtml(task.id)}">${task.status === 'uncertain' ? '查看并复用参数' : '复用参数'}</button>` : ''}${text ? `<button type="button" class="text-button" data-copy-response="${escapeHtml(task.id)}">复制回复</button>` : ''}</div><details class="task-details"><summary>查看请求快照</summary><pre>${escapeHtml(JSON.stringify(details, null, 2))}</pre></details></div>`;
 }
 
+// Replacement attempts have task records but no extra bubbles. Keep the
+// original answer visible until core projects the successful pair.
+function resendStatus(attempt) {
+  if (!attempt || attempt.status === 'succeeded') return '';
+  const pending = isActive(attempt);
+  const uncertain = attempt.status === 'uncertain';
+  const cancelling = attempt.cancelRequested || ui.cancellingTaskIds.has(attempt.id);
+  const action = '<button type="button" class="text-button" data-action="refresh">刷新任务记录</button>';
+  const message = pending
+    ? '正在重发，成功后才会替换原回复。请勿重复发送。'
+    : '重发' + taskStatus(attempt)[0] + '，原回复已保留。' +
+      (uncertain || attempt.status === 'cancelled' ? '可能已计费，请先核对供应商记录。' : '可重新编辑后发送。') +
+      (attempt.error ? ' ' + escapeHtml(attempt.error) : '');
+  return '<div class="studio-resend-status' + (pending ? '' : ' warning') + '" role="status"><span>' + message +
+    '</span>' + action + (pending ? '<button type="button" class="text-button danger" data-cancel-task="' +
+      escapeHtml(attempt.id) + '"' + (cancelling ? ' disabled' : '') + '>' +
+      (cancelling ? '正在取消…' : attempt.status === 'queued' ? '取消排队' : '取消等待') + '</button>' : '') + '</div>';
+}
+
 function renderMessages(forceBottom = false) {
   const scroller = $('message-scroll');
   const keepAtBottom = forceBottom || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 90;
@@ -359,16 +613,50 @@ function renderMessages(forceBottom = false) {
   $('delete-conversation').disabled = Boolean(activeTask()) || Boolean(conversation?.projectId);
   $('source-project-button').hidden = !conversation || Boolean(conversation.projectId);
   $('delete-conversation').title = conversation?.projectId ? '项目对话请返回项目，使用“删除项目”' : '';
-  const messages = data.messages.filter((message) => message.conversationId === ui.conversationId).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  const messages = data.messages.filter(message => message.conversationId === ui.conversationId);
+  // state.get returns logical transcript order. Sorting by the new request
+  // timestamp would move an edited earlier message to the end.
+  const attempts = new Map();
+  for (const task of data.tasks) {
+    if (task.replaceTaskId && task.conversationId === ui.conversationId) attempts.set(task.replaceTaskId, task);
+  }
+  if (!attempts.size && !conversation?.editFromConversationId) messages.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  const blocked = Boolean(activeTask() || ui.edit || ui.submitting || ui.dataOperation || data.settings.maintenance || ui.loadingDraft);
   $('welcome').hidden = messages.length > 0;
-  $('messages').innerHTML = messages.map((message) => {
+  const markup = messages.map((message) => {
     const user = message.role === 'user';
     const task = byId('tasks', message.taskId);
     const references = (message.assetIds || []).map((id) => byId('assets', id)).filter(Boolean);
-    return `<article class="message ${user ? 'user' : 'assistant'}"><div class="message-header"><span class="message-avatar" aria-hidden="true">${user ? '我' : '✦'}</span><span>${user ? '你' : '绘境'}</span><time class="message-time">${escapeHtml(formatTime(message.createdAt))}</time></div>${!user && task ? renderTask(task, message) : `<div class="message-body">${escapeHtml(message.content)}</div>${references.length ? `<div class="reference-previews message-body">${references.map((asset) => safeAssetUrl(asset) ? `<button type="button" class="reference-preview" data-preview-asset="${escapeHtml(asset.id)}"><img src="${escapeHtml(safeAssetUrl(asset))}" alt="参考图"></button>` : '').join('')}</div>` : ''}`}</article>`;
+    const editing = user && ui.edit && task?.id === ui.edit.taskId;
+    const edit = user && !message.inherited && editableStudioTask(task) && task.userMessageId === message.id
+      ? '<button type="button" class="text-button studio-edit-link" data-edit-task="' + escapeHtml(task.id) + '" aria-controls="composer-form"' + (blocked ? ' disabled' : '') +
+        (editing ? ' aria-current="true">正在编辑' : '>重新编辑') + '</button>' : '';
+    const body = editing ? '<div class="studio-inline-editor"></div>' : !user && task ? renderTask(task, message)
+      : `<div class="message-body">${escapeHtml(message.content)}</div>${user && (message.inherited || task?.snapshot?.kind === 'chat') ? chatHistoryCards(message) : references.length ? `<div class="reference-previews message-body">${references.map((asset) => safeAssetUrl(asset) ? `<button type="button" class="reference-preview" data-preview-asset="${escapeHtml(asset.id)}"><img src="${escapeHtml(safeAssetUrl(asset))}" alt="参考图"></button>` : '').join('')}</div>` : ''}`;
+    return `<article class="message ${user ? 'user' : 'assistant'}"><div class="message-header"><span class="message-avatar" aria-hidden="true">${user ? '我' : '✦'}</span><span>${user ? '你' : '绘境'}</span>${message.inherited ? '<span>继承记录 · 只读</span>' : edit}<time class="message-time">${escapeHtml(formatTime(message.createdAt))}</time></div>${body}${user ? resendStatus(attempts.get(task?.id)) : ''}</article>`;
   }).join('');
+  // Leave the live form alone during unrelated refreshes (selection, IME,
+  // keyboard focus). Always reattach before replacing the old message DOM.
+  if (ui.edit && ui.edit.transcript === markup) return;
+  const form = $('composer-form'), focused = document.activeElement;
+  const restoreFocus = form.contains(focused);
+  if ($('messages').contains(form)) $('studio-view').append(form);
+  $('messages').innerHTML = markup;
+  const slot = $('messages').querySelector('.studio-inline-editor');
+  if (slot && ui.edit) {
+    slot.append(form);
+    ui.edit.transcript = markup;
+    if (restoreFocus) focused.focus({ preventScroll: true });
+  }
   for (const element of $('messages').querySelectorAll('[data-task-card]')) if (openDetails.has(element.dataset.taskCard)) element.querySelector('details').open = true;
-  scroller.scrollTop = keepAtBottom ? scroller.scrollHeight : previousScroll;
+  scroller.scrollTop = keepAtBottom && !ui.edit ? scroller.scrollHeight : previousScroll;
+  if (ui.returnToTask) {
+    const id = attempts.get(ui.returnToTask)?.status === 'succeeded' ? attempts.get(ui.returnToTask).id : ui.returnToTask;
+    const link = [...$('messages').querySelectorAll('[data-edit-task]')].find(el => el.dataset.editTask === id);
+    link?.scrollIntoView({ block: 'start' });
+    if (!ui.submitting && ui.view === 'studio') link?.focus({ preventScroll: true });
+    ui.returnToTask = null;
+  }
 }
 
 function modelReasoningSummary(model) {
@@ -379,12 +667,21 @@ function modelReasoningSummary(model) {
 }
 
 function renderProviders() {
+  const list = $('provider-list');
+  // Rebuilding cards after a refresh must keep each provider's own disclosure state.
+  const expanded = new Set([...list.querySelectorAll('[data-provider-model-details][open]')].map(el => el.dataset.providerModelDetails));
+  const focused = list.contains(document.activeElement) && document.activeElement.matches('.provider-scope')
+    ? document.activeElement.parentElement.dataset.providerModelDetails : null;
   const available = data.models.filter((model) => model.enabled && byId('providers', model.providerId)?.enabled).length;
   $('provider-stats').innerHTML = `<div class="stat"><small>已配置供应商</small><strong>${data.providers.length}</strong></div><div class="stat"><small>可选模型</small><strong>${available}</strong><span class="model-breakdown">对话 ${enabledModels('chat').length} · 生图 ${enabledModels('image').length}</span></div><div class="stat"><small>密钥保存方式</small><strong class="text">系统安全存储加密</strong></div>`;
-  $('provider-list').innerHTML = data.providers.map((provider) => {
+  list.innerHTML = data.providers.map((provider) => {
     const models = data.models.filter((model) => model.providerId === provider.id);
-    return `<article class="provider-card ${provider.enabled ? '' : 'disabled'}"><div class="provider-heading"><div class="provider-mark" aria-hidden="true">${escapeHtml(Array.from(provider.name || '◇')[0])}</div><div><h2>${escapeHtml(provider.name)}</h2><small>${escapeHtml((data.protocols || []).find(p => p.id === provider.protocol)?.label || (provider.protocol && provider.protocol !== 'openai' ? provider.protocol : 'OpenAI Chat Completions'))}</small></div><span class="status ${provider.enabled ? 'success' : ''}">${provider.enabled ? '已启用' : '已停用'}</span></div><code class="provider-url">${escapeHtml(provider.baseUrl)}</code><div class="provider-key">密钥：${provider.hasKey ? '已加密保存 · 不回显' : '尚未配置'}</div><div class="provider-scope">模型配置 · ${models.length}</div><div class="models-list">${models.map((model) => `<div class="model-row ${model.enabled ? '' : 'disabled'}"><div class="model-row-content"><b>${escapeHtml(model.name)}</b><small>${escapeHtml(model.modelId)}</small>${modelReasoningSummary(model)}</div><span class="model-kind">${model.kind === 'image' ? '生图' : '对话'}${model.enabled ? '' : ' · 停用'} · ${escapeHtml((data.protocols || []).find(p => p.id === model.protocol)?.label || (model.protocol && model.protocol !== 'openai' ? model.protocol : model.kind === 'image' ? 'OpenAI Images' : 'OpenAI Chat Completions'))}</span><button type="button" class="text-button" data-edit-model="${escapeHtml(model.id)}">编辑</button><button type="button" class="text-button danger" data-delete-model="${escapeHtml(model.id)}">删除</button></div>`).join('') || '<div class="provider-empty-badge">待配置模型</div>'}</div><button type="button" class="text-button add-model" data-add-model="${escapeHtml(provider.id)}">＋ 手动添加模型</button><div class="provider-actions"><button type="button" class="button" data-test-provider="${escapeHtml(provider.id)}">测试连接</button><button type="button" class="button" data-edit-provider="${escapeHtml(provider.id)}">编辑</button><button type="button" class="button" data-toggle-provider="${escapeHtml(provider.id)}">${provider.enabled ? '停用' : '启用'}</button><button type="button" class="button danger" data-delete-provider="${escapeHtml(provider.id)}">删除</button></div></article>`;
+    const id = escapeHtml(provider.id);
+    const chatCount = models.filter(model => model.kind === 'chat').length;
+    const imageCount = models.filter(model => model.kind === 'image').length;
+    return `<article class="provider-card ${provider.enabled ? '' : 'disabled'}" data-provider-card="${id}"><div class="provider-heading"><div class="provider-mark" aria-hidden="true">${escapeHtml(Array.from(provider.name || '◇')[0])}</div><div><h2>${escapeHtml(provider.name)}</h2><small>${escapeHtml((data.protocols || []).find(p => p.id === provider.protocol)?.label || (provider.protocol && provider.protocol !== 'openai' ? provider.protocol : 'OpenAI Chat Completions'))}</small></div><span class="status ${provider.enabled ? 'success' : ''}">${provider.enabled ? '已启用' : '已停用'}</span></div><code class="provider-url">${escapeHtml(provider.baseUrl)}</code><div class="provider-key">密钥：${provider.hasKey ? '已加密保存 · 不回显' : '尚未配置'}</div><details class="provider-model-fold" data-provider-model-details="${id}"${expanded.has(provider.id) ? ' open' : ''}><summary class="provider-scope"><span>模型配置 · ${models.length}</span><span class="provider-model-counts">对话 ${chatCount} · 生图 ${imageCount}</span><span class="provider-model-toggle"><span class="provider-model-expand">展开明细</span><span class="provider-model-collapse">收起明细</span></span></summary><div class="models-list">${models.map((model) => `<div class="model-row ${model.enabled ? '' : 'disabled'}"><div class="model-row-content"><b>${escapeHtml(model.name)}</b><small>${escapeHtml(model.modelId)}</small>${modelReasoningSummary(model)}</div><span class="model-kind">${model.kind === 'image' ? '生图' : '对话'}${model.enabled ? '' : ' · 停用'} · ${escapeHtml((data.protocols || []).find(p => p.id === model.protocol)?.label || (model.protocol && model.protocol !== 'openai' ? model.protocol : model.kind === 'image' ? 'OpenAI Images' : 'OpenAI Chat Completions'))}</span><button type="button" class="text-button" data-edit-model="${escapeHtml(model.id)}">编辑</button><button type="button" class="text-button danger" data-delete-model="${escapeHtml(model.id)}">删除</button></div>`).join('') || '<div class="provider-empty-badge">待配置模型</div>'}</div></details><button type="button" class="text-button add-model" data-add-model="${id}">＋ 手动添加模型</button><div class="provider-actions"><button type="button" class="button" data-test-provider="${id}">测试连接</button><button type="button" class="button" data-edit-provider="${id}">编辑</button><button type="button" class="button" data-toggle-provider="${id}">${provider.enabled ? '停用' : '启用'}</button><button type="button" class="button danger" data-delete-provider="${id}">删除</button></div></article>`;
   }).join('') || '<div class="empty-state"><h2>连接你的第一个供应商</h2><p>填写 API 地址与密钥，再添加你要使用的模型。</p><button type="button" class="button primary" data-action="add-provider">＋ 添加供应商</button></div>';
+  if (focused) list.querySelector(`[data-provider-model-details="${CSS.escape(focused)}"] > summary`)?.focus({ preventScroll: true });
 }
 
 const usageKeys = ['prompt_tokens', 'completion_tokens', 'total_tokens', 'input_tokens', 'output_tokens'];
@@ -398,12 +695,13 @@ function renderUsage(usage) {
 
 function renderHistory() {
   const query = $('history-search').value.trim().toLocaleLowerCase();
+  const archived = archivedStudioTaskIds();
   // Project names can change independently of the original conversation title.
   const projectsByConversation = new Map(data.projects.map(project => [project.conversationId, project]));
   const conversations = sortRecent(data.conversations).filter((conversation) => {
     if (!query) return true;
     const messages = data.messages.filter((message) => message.conversationId === conversation.id).map((message) => message.content || '');
-    const snapshots = data.tasks.filter((task) => task.conversationId === conversation.id).flatMap((task) => {
+    const snapshots = data.tasks.filter((task) => task.conversationId === conversation.id && !archived.has(task.id)).flatMap((task) => {
       const snapshot = task.snapshot || {};
       return [snapshot.providerName, snapshot.providerId, snapshot.modelName, snapshot.modelId, snapshot.modelBindingId, snapshot.prompt];
     });
@@ -445,11 +743,12 @@ function renderGallery() {
   $('export-selected-button').disabled = !ui.selectedAssetIds.size || Boolean(ui.dataOperation);
   $('select-all-assets').disabled = !selectable.length || Boolean(ui.dataOperation);
   $('select-all-assets').textContent = selectable.length && selectable.every((asset) => ui.selectedAssetIds.has(asset.id)) ? '取消本页全选' : '全选当前结果';
-  $('gallery-content').innerHTML = assets.map((asset) => assetCard(asset, true)).join('') || `<div class="empty-state"><h2>${$('gallery-search').value.trim() ? '没有匹配的图片' : favorites ? '收藏值得留住的画面' : $('gallery-kind').value === 'reference' ? '暂无导入素材' : '等待你的第一幅作品'}</h2><p>${favorites ? '点击图片下方的爱心，即可添加到这里。' : '可切换生成图片与导入素材，按提示词或文件名搜索。'}</p><button type="button" class="button" data-action="new-image">开始创作</button></div>`;
+  const archived = archivedStudioTaskIds();
+  $('gallery-content').innerHTML = assets.map((asset) => assetCard(asset, true, archived.has(asset.taskId))).join('') || `<div class="empty-state"><h2>${$('gallery-search').value.trim() ? '没有匹配的图片' : favorites ? '收藏值得留住的画面' : $('gallery-kind').value === 'reference' ? '暂无导入素材' : '等待你的第一幅作品'}</h2><p>${favorites ? '点击图片下方的爱心，即可添加到这里。' : '可切换生成图片与导入素材，按提示词或文件名搜索。'}</p><button type="button" class="button" data-action="new-image">开始创作</button></div>`;
 }
 
 async function newConversation(mode) {
-  if ($('prompt').value.trim() || ui.referenceAssetIds.length) {
+  if (hasStudioDraft()) {
     if (!await confirmAction('开始新对话？', '当前输入框中还有未发送的内容。开始新对话会清空这些草稿。', '新建对话')) return;
   }
   ui.conversationId = null;
@@ -457,6 +756,7 @@ async function newConversation(mode) {
   ui.imageReuse = null;
   ui.requireModelSelection = false;
   ui.referenceAssetIds = [];
+  clearChatFiles();
   ui.requestId = null;
   $('prompt').value = '';
   if (mode) await setMode(mode);
@@ -468,19 +768,21 @@ async function newConversation(mode) {
 async function openConversation(id) {
   const project = data.projects.find(p => p.conversationId === id);
   if (project) { await batchUI.open(project.id); return; }
-  if (id !== ui.conversationId && ($('prompt').value.trim() || ui.referenceAssetIds.length)) {
+  if (id === ui.conversationId && (ui.edit || hasStudioDraft())) { showView('studio'); return; }
+  if (id !== ui.conversationId && hasStudioDraft()) {
     if (!await confirmAction('切换对话？', '当前输入框中还有未发送的内容。切换对话会清空这些草稿。', '切换对话')) return;
     $('prompt').value = '';
     ui.referenceAssetIds = [];
   }
   if (ui.conversationId !== id) {
+    clearChatFiles();
     ui.requestId = null;
     ui.reasoningChoice = null;
     ui.imageReuse = null;
   }
   ui.conversationId = id;
-  const latest = sortRecent(data.tasks.filter((task) => task.conversationId === id))[0];
-  if (latest?.snapshot) {
+  const latest = sortRecent(data.tasks.filter((task) => task.conversationId === id && (!task.replaceTaskId || task.status === 'succeeded')))[0];
+  if (latest?.snapshot && !chatHasFiles() && !ui.chatImport) {
     ui.mode = latest.snapshot.kind;
     ui.modelId = latest.snapshot.modelBindingId;
     ui.requireModelSelection = false;
@@ -490,18 +792,81 @@ async function openConversation(id) {
   renderMessages(true);
 }
 
+// One-use review. Never carry consent from a historical parameter review to
+// a paid action, or re-use it for a changed target, set of files or prompt.
+function studioReview(model, review) {
+  const edit = ui.edit, image = ui.mode === 'image';
+  if (!edit && (image || (!byId('conversations', ui.conversationId)?.editFromConversationId && !hasChatReplacement()))) return null;
+  if (!model) return null;
+  const provider = byId('providers', model.providerId);
+  const destination = { id: provider.id, baseUrl: provider.baseUrl, modelId: model.modelId, protocol: model.protocol,
+    credentialRevision: provider.credentialRevision || null, modelUpdatedAt: model.updatedAt || null };
+  const prefix = image ? null : studioHistory();
+  const sources = [...(prefix?.providers || [])];
+  if (edit) sources.push(edit.original);
+  const changed = sources.some(s => s.providerId !== provider.id || s.baseUrl !== provider.baseUrl || Boolean(s.localOnly) !== Boolean(provider.localOnly));
+  const target = provider.name + ' · ' + model.name + '（' + model.modelId + '）\n服务地址：' + provider.baseUrl;
+  const warnings = [];
+  if (pendingStudioSend()) warnings.push('上次提交结果未确认，可能已计费。请先核对供应商记录；即使文字相同，配置或上下文变化也会产生新请求。');
+  if (edit && data.tasks.some(t => t.replaceTaskId === edit.taskId && ['uncertain', 'cancelled'].includes(t.status))) {
+    warnings.push('此条消息有未确认或取消的重发记录，可能已计费。请先核对供应商记录。');
+  }
+  if (changed) warnings.push('供应商或服务地址与原记录不同。请确认允许把下列内容发送到新的服务。');
+  const payload = { confirmedProvider: destination };
+  if (edit) {
+    payload.replaceTaskId = edit.taskId;
+    payload.editContextToken = edit.original.editContext.token;
+  }
+  const lines = [target];
+  const params = image ? imageParameters(model) : null;
+  if (image) {
+    lines.push('尺寸：' + params.size + '　画质：' + (params.quality || '默认') + '　张数：' + params.n,
+      '参考图 ' + ui.referenceAssetIds.length + ' 张' + (ui.referenceAssetIds.length ? '：' + ui.referenceAssetIds.map(id => byId('assets', id)?.fileName || '参考图').join('、') : ''));
+    if (review) lines.push('历史 → 当前：' + review.changes.join('；'));
+    lines.push('生成成功后将替换这条消息和原图，原图仍保留在“我的图片”。请求可能产生费用。', '提示词：\n' + $('prompt').value.trim());
+  } else {
+    if (edit) {
+      if (edit.original.modelId !== model.modelId || edit.original.protocol !== model.protocol ||
+          (edit.original.reasoningEffort || '') !== (ui.reasoningChoice?.value ?? model.reasoningEffort ?? '')) {
+        warnings.push('模型、协议或思考程度与原记录不同。请检查当前设置。');
+      }
+    }
+    lines.push('思考程度：' + ((ui.reasoningChoice?.value ?? model.reasoningEffort) || '供应商默认'),
+      (edit ? '成功后替换这条消息和回复，只带入前 ' + prefix.turnCount + ' 轮已完成对话' : '继续发送本对话的历史消息') +
+      '（截图 ' + prefix.attachmentAssetIds.length + ' 张、文档 ' + prefix.documentIds.length + ' 份）。',
+      '本轮：当前消息、截图 ' + ui.attachmentAssetIds.length + ' 张、文档 ' + ui.documentIds.length + ' 份。文档以提取的文字发送。请求可能产生费用。');
+  }
+  const files = [...ui.referenceAssetIds, ...ui.attachmentAssetIds, ...(prefix?.attachmentAssetIds || [])].map(id => {
+    const asset = byId('assets', id);
+    return [id, asset?.fileName, asset?.sha256, asset?.bytes, asset?.missing];
+  });
+  const docs = [...ui.documentIds, ...(prefix?.documentIds || [])].map(id => byId('documents', id));
+  const signature = JSON.stringify([ui.dataEpoch, ui.conversationId, ui.mode, model, provider, params, ui.reasoningChoice,
+    $('prompt').value, ui.referenceAssetIds, ui.attachmentAssetIds, ui.documentIds, files, docs, payload, warnings, lines]);
+  return { payload, signature, confirm: image || warnings.length > 0,
+    title: image ? '确认重新生成图片？' : changed ? '确认发送给不同的服务？' : '核对后发送？',
+    label: image ? '生成 ' + params.n + ' 张' : '确认发送',
+    message: [...warnings, ...lines].join('\n') };
+}
+
 async function submitTask(event) {
   event.preventDefault();
+  if (ui.submitting || ui.loadingDraft || ui.reviewPending || ui.referenceImport || confirmResolve) return;
+  const edit = ui.edit;
+  if (edit && (ui.view !== 'studio' || edit.original.kind !== ui.mode || !edit.original.editContext?.token ||
+    !editableStudioTask(byId('tasks', edit.taskId)) || !data.messages.some(m => m.role === 'user' && m.taskId === edit.taskId))) return;
   if (ui.imageReuse && ui.mode === 'image') renderComposer();
   const model = selectedModel();
-  const prompt = $('prompt').value.trim();
-  if (!model || !prompt || ui.submitting || ui.dataOperation || data.settings.maintenance || activeTask() || [...ui.acceptedTasks.values()].some((task) => task.conversationId === ui.conversationId)) return;
+  const prompt = $('prompt').value.trim() || (ui.mode === 'chat' && chatHasFiles() ? '请分析所附资料，概括主要内容。' : '');
+  if (ui.chatImport || chatContext(model).issue || (ui.mode !== 'chat' && chatHasFiles())) return;
+  if (!model || !byId('providers', model.providerId)?.hasKey || !prompt || ui.submitting || ui.dataOperation || data.settings.maintenance || activeTask() || [...ui.acceptedTasks.values()].some((task) => task.conversationId === ui.conversationId)) return;
+  if (ui.referenceAssetIds.some(id => !safeAssetUrl(byId('assets', id)))) { toast('参考图已缺失，请移除或重新添加。'); return; }
   if (ui.referenceAssetIds.length && !model.referenceImages) {
     toast('当前模型不支持参考图，请先移除参考图或选择兼容模型。');
     return;
   }
   const review = imageReuseReview(model);
-  if (review) {
+  if (review && !edit) {
     const reuse = ui.imageReuse;
     const message = '历史 → 当前\n' + review.changes.join('\n') + '\n\n确认仅保留当前参数，不会发送请求。另点“开始生成”才会提交，可能产生费用。';
     if (await confirmAction('核对图片生成参数', message, '确认参数')) {
@@ -510,6 +875,18 @@ async function submitTask(event) {
     }
     renderComposer();
     return;
+  }
+  const approval = studioReview(model, review);
+  if (approval?.confirm) {
+    ui.reviewPending = approval;
+    try {
+      if (!await confirmAction(approval.title, approval.message, approval.label)) return;
+      renderComposer();
+      if (approval.stale || edit !== ui.edit || ui.view !== 'studio') {
+        toast('内容或配置已变化。未发送，请重新核对。');
+        return;
+      }
+    } finally { ui.reviewPending = null; }
   }
   ui.submitting = true;
   renderComposer();
@@ -525,30 +902,62 @@ async function submitTask(event) {
     }
     const params = ui.mode === 'image' ? imageParameters(model) : {};
     const payload = { conversationId: ui.conversationId, providerId: model.providerId, modelBindingId: model.id, kind: ui.mode, prompt, params, referenceAssetIds: [...ui.referenceAssetIds] };
+    if (ui.mode === 'chat' && chatHasFiles()) {
+      payload.attachmentAssetIds = [...ui.attachmentAssetIds];
+      payload.documentIds = [...ui.documentIds];
+    }
     if (ui.mode === 'chat' && effort !== undefined) payload.reasoningEffort = effort;
+    if (approval) Object.assign(payload, approval.payload);
     const fingerprint = JSON.stringify(payload);
-    if (!ui.requestId || ui.requestPayload !== fingerprint) ui.requestId = crypto.randomUUID();
+    const key = JSON.stringify([edit?.taskId, fingerprint]);
+    const unresolved = pendingStudioSends.get(key);
+    if (unresolved) ui.requestId = unresolved.id;
+    else if (!ui.requestId || ui.requestPayload !== fingerprint) ui.requestId = crypto.randomUUID();
     ui.requestPayload = fingerprint;
+    if (edit) edit.requestId = ui.requestId;
     submitted = true;
-    const task = await api('task.submit', { requestId: ui.requestId, ...payload });
+    if (approval) pendingStudioSends.set(key, { id: ui.requestId, conversationId: payload.conversationId, sourceTaskId: edit?.taskId });
+    const observed = unresolved && data.tasks.find(t => t.requestId === unresolved.id);
+    const task = observed || await api('task.submit', { requestId: ui.requestId, ...payload });
     if (!task?.id) throw new Error('未收到有效任务记录。');
+    if (edit && (task.conversationId !== payload.conversationId || task.replaceTaskId !== edit.taskId)) {
+      throw new Error('重发回执与原消息不匹配，请先刷新任务记录。');
+    }
     accepted = true;
-    ui.acceptedTasks.set(task.id, task);
-    data.tasks = [...data.tasks.filter((item) => item.id !== task.id), task];
-    ui.conversationId = task.conversationId || payload.conversationId;
+    if (approval) clearToast();
+    pendingStudioSends.delete(key);
+    const known = byId('tasks', task.id);
+    if (!known) {
+      ui.acceptedTasks.set(task.id, task);
+      data.tasks.push(task);
+    }
     ui.submissionNotice = '任务已受理，可能产生费用，请勿重复发送。可刷新查看任务记录。';
-    $('prompt').value = '';
-    ui.referenceAssetIds = [];
-    ui.imageReuse = null;
-    ui.requestId = null;
-    ui.requestPayload = null;
-    renderComposer();
-    try { await refresh(); renderMessages(true); }
+    if (edit) {
+      if (ui.edit === edit) renderAll(leaveInlineEdit());
+    } else {
+      ui.conversationId = task.conversationId || payload.conversationId;
+      $('prompt').value = '';
+      ui.referenceAssetIds = [];
+      clearChatFiles();
+      ui.imageReuse = null;
+      ui.requestId = null;
+      ui.requestPayload = null;
+      renderComposer();
+    }
+    try { await refresh(); if (!edit) renderMessages(true); }
     catch { toast('任务已受理，可能已执行并计费，请勿重发。记录刷新失败，请点击“刷新任务记录”。'); }
   } catch (error) {
     if (accepted) toast('任务已受理，可能已执行并计费，请勿重发。请刷新任务记录。');
-    else toast(submitted ? `提交结果未确认：${error.message || '连接中断'}。草稿已保留；未修改内容时重试会使用同一请求标识，请勿另建重复请求。` : error.message || '创建对话失败，请重试。');
-  } finally { ui.submitting = false; renderComposer(); renderDataOperations(); }
+    else {
+      const observed = edit && data.tasks.some(t => t.replaceTaskId === edit.taskId && t.requestId === edit.requestId);
+      if (observed) {
+        if (ui.edit === edit) renderAll(leaveInlineEdit());
+        toast('已在记录中找到本次重发，请查看任务状态，不要重复发送。');
+      } else {
+        toast(submitted ? `提交结果未确认：${error.message || '连接中断'}。草稿已保留；请先刷新任务记录并核对供应商记录，避免重复计费。` : error.message || '创建对话失败，请重试。');
+      }
+    }
+  } finally { ui.submitting = false; renderComposer(); renderDataOperations(); renderMessages(); }
 }
 
 function openEditor(title, content) {
@@ -667,43 +1076,92 @@ async function deleteConversation(id) {
   if (data.tasks.some((task) => task.conversationId === id && isActive(task))) { toast('请等待当前任务结束后再删除对话。'); return; }
   if (!await confirmAction('删除这段对话？', '该对话及其任务记录将被删除，已保存的图片仍保留在“我的图片”中。此操作无法撤销。', '删除对话')) return;
   await api('conversation.delete', { id });
-  if (ui.conversationId === id) { ui.conversationId = null; ui.reasoningChoice = null; ui.referenceAssetIds = []; }
+  for (const [key, row] of pendingStudioSends) if (row.conversationId === id) pendingStudioSends.delete(key);
+  if (ui.conversationId === id) { ui.conversationId = null; ui.reasoningChoice = null; ui.referenceAssetIds = []; clearChatFiles(); }
   await refresh();
   toast('对话已删除。');
 }
 
-async function reuseTask(id) {
+async function reuseTask(id, forEdit = false) {
   const task = byId('tasks', id);
-  if (!task || isActive(task)) return;
+  if (!task || isActive(task) || ui.edit || ui.loadingDraft || ui.chatImport || ui.referenceImport || ui.submitting) return;
+  if (forEdit && (ui.view !== 'studio' || !editableStudioTask(task) || activeTask())) return;
+  ui.loadingDraft = true;
+  renderComposer();
+  try {
+    // A lost acknowledgement and a missed state event can coincide. Check
+    // persisted attempts before requesting a new edit token for this slot.
+    if (forEdit && pendingStudioSend(id)) {
+      await refresh();
+      if (activeTask() || !data.messages.some(row => row.taskId === id && row.role === 'user')) {
+        toast('已找到任务更新，请查看当前记录，不要重复发送。');
+        return;
+      }
+    }
+    await fillStudioDraft(task, forEdit);
+  }
+  finally {
+    ui.loadingDraft = false;
+    renderComposer();
+    renderMessages();
+    if (ui.edit) {
+      $('messages').querySelector('.studio-inline-editor')?.scrollIntoView({ block: 'center' });
+      $('prompt').focus({ preventScroll: true });
+      $('prompt').setSelectionRange($('prompt').value.length, $('prompt').value.length);
+    } else if (!forEdit) $('prompt').focus();
+  }
+}
+
+async function fillStudioDraft(task, forEdit) {
+  const id = task.id;
   if (task.status === 'uncertain' && !await confirmAction('先检查供应商执行记录', '该任务可能已经执行并计费。请先到供应商处核对状态。继续后只会把参数填入输入框，再次发送会创建新任务并可能再次计费。', '我已了解，填入参数')) return;
-  if (($('prompt').value.trim() || ui.referenceAssetIds.length) && !await confirmAction('替换当前草稿？', '复用参数会替换当前输入框中的提示词和参考图。', '替换草稿')) return;
-  const draft = await api('task.reuse', { id });
+  if (!forEdit && hasStudioDraft() && !await confirmAction('替换当前草稿？', '复用参数会替换当前输入框中的提示词、参考图和附件。', '替换草稿')) return;
+  const draft = await api('task.reuse', forEdit ? { id, forEdit: true, replace: true, conversationId: ui.conversationId, userMessageId: task.userMessageId } : { id });
+  if (forEdit && (draft.conversationId !== ui.conversationId || draft.kind !== task.snapshot.kind ||
+      !draft.editContext?.token)) throw new Error('无法确认原消息上下文，请先刷新任务记录。');
   const missingReferences = draft.missingReferenceAssetIds || [];
   if (missingReferences.length && !await confirmAction('原参考图已缺失', `有 ${missingReferences.length} 张参考图已删除或文件缺失。继续会将其移出草稿，历史快照不变；请补充参考图并检查参数后再发送。`, '了解并填入草稿')) return;
+  const missingImages = draft.missingAttachmentAssetIds || [], missingDocs = draft.missingDocumentIds || [];
+  if ((missingImages.length || missingDocs.length) && !await confirmAction('部分附件已缺失', '有 ' + missingImages.length + ' 张截图、' + missingDocs.length + ' 份文档不可用。仅填入可用附件，请核对并补充后再发送。', '填入草稿')) return;
+  if (forEdit) {
+    if (!editableStudioTask(byId('tasks', id)) || activeTask() || !data.messages.some(m => m.id === task.userMessageId && m.taskId === id)) return;
+    clearToast();
+    ui.edit = { taskId: id, original: draft, previous: captureStudioDraft() };
+  }
+  clearChatFiles();
   ui.conversationId = draft.conversationId || task.conversationId;
   ui.mode = draft.kind || task.snapshot.kind;
+  if (ui.mode === 'chat') {
+    ui.attachmentAssetIds = (draft.attachmentAssetIds || []).filter(id => !missingImages.includes(id));
+    ui.documentIds = (draft.documentIds || []).filter(id => !missingDocs.includes(id));
+  }
   ui.imageReuse = ui.mode === 'image' ? { original: draft, approved: null } : null;
   ui.modelId = draft.modelBindingId || '';
   ui.referenceAssetIds = (draft.referenceAssetIds || []).filter((id) => !missingReferences.includes(id));
   ui.requestId = null;
+  ui.requestPayload = null;
   $('prompt').value = draft.prompt || '';
   const requested = byId('models', ui.modelId);
-  const missing = Boolean(draft.configurationMissing) || !selectedModel() || Boolean(draft.providerId && draft.providerId !== requested?.providerId);
+  const missing = Boolean(draft.configurationMissing) || !selectedModel() || Boolean(draft.providerId && draft.providerId !== requested?.providerId) ||
+    (forEdit && (draft.modelId !== requested.modelId || draft.baseUrl !== byId('providers', requested.providerId)?.baseUrl ||
+      (draft.protocol || 'openai') !== (requested.protocol || 'openai')));
   ui.requireModelSelection = missing;
   if (missing) ui.modelId = '';
   const restored = restoreStudioEffort(draft, selectedModel());
+  if (forEdit) ui.edit.expanded = missing || !restored || Boolean(missingReferences.length || missingImages.length || missingDocs.length);
   showView('studio');
   renderAll(ui.imageReuse ? draft.params || {} : undefined);
   if (missing) {
     // Preserve the prompt but require a deliberate model choice after a binding
     // disappeared. Do not silently route a historical request to a new provider.
-    toast('原供应商或模型已删除、停用，请重新选择模型并检查参数。');
+    toast('原供应商或模型已变更、删除或停用，请重新选择模型并检查参数。');
+  } else if (forEdit) {
+    if (!restored) toast('原思考程度已不可用，发送前请核对当前思考程度。');
   } else if (imageReuseReview(selectedModel())) {
     toast('历史图片参数与当前配置不同，请核对差异。尚未发送请求。');
   } else if (!restored) {
     toast('原思考档位已不可用，已恢复模型设置。请检查思考程度后再发送。');
   } else toast('参数已填入。点击发送会创建新的请求，并可能产生费用。');
-  $('prompt').focus();
 }
 
 async function cancelTask(id) {
@@ -751,6 +1209,8 @@ async function runDataOperation(operation) {
     if (restored) {
       // Invalidate snapshots that were already in flight before restoration.
       ui.dataEpoch++;
+      pendingStudioSends.clear();
+      ui.edit = null;
       batchUI.reset();
       ui.galleryProjectId = '';
       for (const key of ['providers', 'models', 'conversations', 'messages', 'tasks', 'assets', 'documents', 'projects', 'planVersions', 'batchRuns', 'batchOutputs']) data[key] = [];
@@ -761,6 +1221,7 @@ async function runDataOperation(operation) {
       ui.modelId = '';
       ui.requireModelSelection = true;
       ui.referenceAssetIds = [];
+      clearChatFiles();
       ui.selectedAssetIds.clear();
       ui.acceptedTasks.clear();
       ui.cancellingTaskIds.clear();
@@ -803,7 +1264,16 @@ async function handleClick(event) {
   if (d.conversation || d.batchProject) $('recents').hidePopover?.();
   try {
     if ((ui.dataOperation || data.settings.maintenance) && !d.view && !['close-editor', 'close-image', 'refresh'].includes(d.action)) return;
-    if (ui.submitting && (d.mode || d.assetReference || d.conversation || d.prompt || d.removeReference || d.reuseTask || d.openTask || ['new-conversation', 'new-image', 'import-reference'].includes(d.action))) return;
+    if (ui.loadingDraft || ui.reviewPending) return;
+    if (ui.edit && !ui.submitting && (d.mode || d.prompt || d.reuseTask || d.editTask ||
+        (d.assetReference && ui.mode !== 'image') || (d.conversation && d.conversation !== ui.conversationId) ||
+        (d.openTask && byId('tasks', d.openTask)?.conversationId !== ui.conversationId) || d.deleteConversation === ui.conversationId ||
+        ['new-conversation', 'new-image', 'delete-conversation', 'restore'].includes(d.action))) {
+      showView('studio');
+      toast('当前正在重新编辑。请先发送或取消编辑，原草稿会保留。');
+      return;
+    }
+    if (ui.submitting && (d.editTask || d.deleteConversation || d.mode || d.assetReference || d.conversation || d.prompt || d.removeReference || d.reuseTask || d.openTask || ['new-conversation', 'new-image', 'import-reference', 'cancel-edit', 'edit-settings', 'delete-conversation'].includes(d.action))) return;
     if (d.batchAction || d.batchProject) { await batchUI.click(d); return; }
     if (d.view) { showView(d.view); return; }
     if (d.mode) { await setMode(d.mode); return; }
@@ -824,7 +1294,12 @@ async function handleClick(event) {
     }
     if (d.toggleProvider) {
       const provider = byId('providers', d.toggleProvider);
-      await api('provider.save', { id: provider.id, name: provider.name, baseUrl: provider.baseUrl, protocol: provider.protocol, enabled: !provider.enabled });
+      if (provider.localOnly === true && !provider.enabled && !provider.hasKey) {
+        toast('请在编辑供应商中填写本机服务密钥，再启用。');
+        providerEditor(provider.id);
+        return;
+      }
+      await api('provider.save', { id: provider.id, name: provider.name, baseUrl: provider.baseUrl, protocol: provider.protocol, enabled: !provider.enabled, ...(provider.localOnly === true ? { localOnly: true } : {}) });
       await refresh();
       return;
     }
@@ -837,6 +1312,13 @@ async function handleClick(event) {
     }
     if (d.deleteConversation) { await deleteConversation(d.deleteConversation); return; }
     if (d.removeReference) { ui.referenceAssetIds = ui.referenceAssetIds.filter((id) => id !== d.removeReference); ui.requestId = null; renderComposer(); return; }
+    if (d.removeChatImage || d.removeChatDocument) {
+      if (ui.mode !== 'chat' || ui.submitting) return;
+      if (d.removeChatImage) ui.attachmentAssetIds = ui.attachmentAssetIds.filter(id => id !== d.removeChatImage);
+      if (d.removeChatDocument) ui.documentIds = ui.documentIds.filter(id => id !== d.removeChatDocument);
+      ui.requestId = null; renderComposer(); return;
+    }
+    if (d.previewChatDocument) { await previewChatDocument(d.previewChatDocument); return; }
     if (d.previewAsset) {
       const asset = byId('assets', d.previewAsset);
       const url = safeAssetUrl(asset);
@@ -872,9 +1354,18 @@ async function handleClick(event) {
     if (d.openTask) { const task = byId('tasks', d.openTask); if (task) await openConversation(task.conversationId); return; }
     if (d.copyPrompt) { await copyText(byId('tasks', d.copyPrompt)?.snapshot?.prompt); return; }
     if (d.copyResponse) { await copyText(ui.streams.get(d.copyResponse) || data.messages.find((message) => message.taskId === d.copyResponse && message.role === 'assistant')?.content); return; }
+    if (d.editTask) { await reuseTask(d.editTask, true); return; }
     if (d.reuseTask) { await reuseTask(d.reuseTask); return; }
     switch (d.action) {
       case 'new-conversation': if (ui.view === 'batch') await batchUI.create(); else await newConversation(); break;
+      case 'cancel-edit': cancelInlineEdit(); break;
+      case 'edit-settings':
+        if (ui.edit) {
+          ui.edit.expanded = !ui.edit.expanded;
+          renderComposer();
+          $('composer-form').scrollIntoView({ block: 'nearest' });
+        }
+        break;
       case 'source-project': await batchUI.create(ui.conversationId); break;
       case 'new-image': await newConversation('image'); break;
       case 'open-providers': showView('providers'); break;
@@ -908,9 +1399,18 @@ async function handleClick(event) {
         break;
       }
       case 'reload': window.location.reload(); break;
+      case 'import-chat-image': await importChatFiles(true); break;
+      case 'import-chat-document': await importChatFiles(false); break;
       case 'import-reference': {
         if (ui.referenceAssetIds.length >= 4) { toast('每次请求最多支持 4 张参考图，请先移除部分图片。'); break; }
-        const assets = await api('asset.import');
+        if (ui.referenceImport) return;
+        const { conversationId, dataEpoch, edit, mode } = ui;
+        ui.referenceImport = true;
+        renderComposer();
+        let assets;
+        try { assets = await api('asset.import'); }
+        finally { ui.referenceImport = false; renderComposer(); }
+        if (conversationId !== ui.conversationId || dataEpoch !== ui.dataEpoch || edit !== ui.edit || mode !== ui.mode) break;
         if (Array.isArray(assets) && assets.length) {
           const combined = [...new Set([...ui.referenceAssetIds, ...assets.map((asset) => asset.id)])];
           ui.referenceAssetIds = combined.slice(0, 4);
@@ -956,15 +1456,30 @@ $('reasoning-select').addEventListener('change', event => {
   const context = studioEffortContext(selectedModel());
   const value = event.target.value;
   ui.reasoningChoice = context && (value === '' || context.enabled.includes(value)) ? { scope: context.scope, value } : null;
+  if (ui.edit) renderComposer();
 });
 $('prompt').addEventListener('input', () => { ui.requestId = null; renderComposer(); });
-$('prompt').addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!$('send-button').disabled) $('composer-form').requestSubmit(); } });
+$('prompt').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    if (!event.repeat && !$('send-button').disabled) $('composer-form').requestSubmit();
+  }
+});
+$('composer-form').addEventListener('keydown', event => {
+  if (ui.edit && event.key === 'Escape' && !event.isComposing && !event.repeat && !confirmResolve) {
+    event.preventDefault();
+    cancelInlineEdit();
+  }
+});
 $('history-search').addEventListener('input', renderHistory);
 $('gallery-search').addEventListener('input', renderGallery);
 $('gallery-kind').addEventListener('change', renderGallery);
 for (const id of ['image-size', 'image-count', 'image-quality']) {
   $(id).addEventListener('change', () => { ui.requestId = null; if (ui.imageReuse) renderComposer(); });
 }
+$('confirm-dialog').addEventListener('keydown', event => {
+  if (event.repeat && ['Enter', ' '].includes(event.key)) event.preventDefault();
+});
 $('confirm-ok').addEventListener('click', () => finishConfirm(true));
 $('confirm-cancel').addEventListener('click', () => finishConfirm(false));
 $('confirm-dialog').addEventListener('cancel', (event) => { event.preventDefault(); finishConfirm(false); });

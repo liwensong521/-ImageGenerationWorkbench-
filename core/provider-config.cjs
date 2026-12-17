@@ -1,6 +1,6 @@
 'use strict';
 const crypto = require('node:crypto');
-const { validateBaseUrl } = require('./network.cjs');
+const { validateProviderBaseUrl } = require('./network.cjs');
 const { normalizeProtocol, modelProtocol, validateModelProtocol, validateReasoningEffort, imageOptions, imageQualities, isImageSize } = require('./protocols.cjs');
 const now = () => new Date().toISOString();
 const uid = () => crypto.randomUUID();
@@ -10,15 +10,21 @@ function text(value, label, max) {
   return value.trim();
 }
 function identifier(value) { if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(value)) fail('配置 ID 无效。'); return value; }
-function baseUrl(value) { try { return validateBaseUrl(text(value, 'API 地址', 2048)); } catch { fail('API 地址必须是公开 HTTPS 基础地址，不能含凭证、查询参数或内部网络地址。'); } }
+function baseUrl(value, localOnly, allowLocalProviders) {
+  try { return validateProviderBaseUrl({ baseUrl: text(value, 'API 地址', 2048), localOnly }, allowLocalProviders); }
+  catch (error) {
+    if (localOnly && error.safe) throw error;
+    fail('API 地址必须是公开 HTTPS 基础地址。如需本机 HTTP，请确认本机服务选项；禁止凭证、查询参数或内部网络地址。');
+  }
+}
 function keyInput(value) {
   if (value === undefined || value === '') return null;
   if (typeof value !== 'string' || !value.trim() || value.length > 8192 || /[\r\n]/.test(value)) fail('API 密钥格式无效。');
   return value.trim();
 }
-function createProviderConfig({ store, vault, adapter, changed, apiKeyFor }) {
+function createProviderConfig({ store, vault, adapter, changed, apiKeyFor, allowLocalProviders = false }) {
   const get = (table, value) => { const record = store.get(table, identifier(value)); if (!record) fail('配置已不存在，请刷新后重试。'); return record; };
-  const safeProvider = provider => ({ ...provider, protocol: normalizeProtocol(provider.protocol), hasKey: vault.has(provider.id) });
+  const safeProvider = provider => ({ ...provider, protocol: normalizeProtocol(provider.protocol), hasKey: !provider.localAuthorizationRequired && vault.has(provider.id) });
   function confirmTarget(old, target, input, key) {
     if (old && !key && vault.has(old.id) && new URL(old.baseUrl).origin !== new URL(target).origin && input.credentialTargetConfirmed !== new URL(target).origin) {
       fail(`将向 ${new URL(target).origin} 发送已保存的密钥，请确认此站点可信。`, 'CREDENTIAL_TARGET_CONFIRMATION_REQUIRED');
@@ -26,10 +32,18 @@ function createProviderConfig({ store, vault, adapter, changed, apiKeyFor }) {
   }
   function draftProvider(input, requireName = true) {
     const old = input.id ? store.get('providers', identifier(input.id)) : null;
-    const key = keyInput(input.apiKey), target = baseUrl(input.baseUrl);
+    const localOnly = input.localOnly === true;
+    const key = keyInput(input.apiKey), target = baseUrl(input.baseUrl, localOnly, allowLocalProviders);
+    // An origin confirmation for HTTPS is NOT permission to transfer a key
+    // across trust modes, between local services, or from a restored backup.
+    if (!key && (localOnly || old?.localOnly) &&
+        (!old || old.localOnly !== localOnly || old.baseUrl !== target || old.localAuthorizationRequired || !vault.has(old.id))) {
+      fail('请核对本机服务地址，并重新填写目标服务的专用密钥。不会沿用其他地址或备份中的密钥。', 'LOCAL_KEY_REQUIRED');
+    }
+    if (!old && !key && input.id && vault.has(input.id)) fail('请重新填写目标供应商的密钥。', 'MISSING_API_KEY');
     confirmTarget(old, target, input, key);
     const provider = { id: old?.id || input.id || uid(), name: requireName ? text(input.name, '供应商名称', 80) : old?.name || '未保存供应商', baseUrl: target,
-      protocol: normalizeProtocol(input.protocol ?? old?.protocol), enabled: input.enabled !== false,
+      ...(localOnly ? { localOnly: true } : {}), protocol: normalizeProtocol(input.protocol ?? old?.protocol), enabled: input.enabled !== false,
       credentialRevision: key ? uid() : old?.credentialRevision || null, createdAt: old?.createdAt || now(), updatedAt: now() };
     return { old, provider, key };
   }
@@ -63,14 +77,16 @@ function createProviderConfig({ store, vault, adapter, changed, apiKeyFor }) {
       qualities: [...new Set(qualities)], referenceImages: input.kind === 'image' && input.referenceImages === true, sizes: [...new Set(sizes)], maxImages,
       enabled: input.enabled !== false, createdAt: old?.createdAt || now(), updatedAt: now() };
   }
-  function withKey(providerId, key, operation) {
+  function withKey(provider, key, operation) {
     if (!key) return operation();
+    const providerId = provider.id, localAddress = provider.localOnly ? provider.baseUrl : undefined;
     if (!vault.available()) fail('系统安全存储不可用，无法保存 API 密钥。');
-    if (vault.withKeyUpdate) return vault.withKeyUpdate(providerId, key, operation);
+    if (vault.withKeyUpdate) return vault.withKeyUpdate(providerId, key, operation, localAddress);
     // Injectable vaults can supply the same transaction hook; preserve their old value on failure.
-    const previous = vault.has(providerId) ? vault.get(providerId) : null;
-    try { vault.set(providerId, key); return operation(); }
-    catch (error) { if (previous === null) vault.delete(providerId); else vault.set(providerId, previous); throw error; }
+    const old = store.get('providers', providerId), previousAddress = old?.localOnly ? old.baseUrl : undefined;
+    const previous = vault.has(providerId) ? vault.get(providerId, previousAddress) : null;
+    try { vault.set(providerId, key, localAddress); return operation(); }
+    catch (error) { if (previous === null) vault.delete(providerId); else vault.set(providerId, previous, previousAddress); throw error; }
   }
   function persist(input, bundle) {
     const { provider, key } = draftProvider(input);
@@ -90,7 +106,7 @@ function createProviderConfig({ store, vault, adapter, changed, apiKeyFor }) {
     for (const [identity, group] of identities) {
       if (group.length > 1 && group.some(row => originalIdentities.get(row.id) !== identity)) fail('相同模型、用途和协议的配置重复，请编辑已添加的模型。');
     }
-    withKey(provider.id, key, () => store.transaction(() => {
+    withKey(provider, key, () => store.transaction(() => {
       store.put('providers', provider);
       for (const old of existing) if (!old.protocol || old.protocol === 'openai') store.put('models', { ...old, protocol: modelProtocol(old) });
       for (const removeId of removals) store.delete('models', removeId);

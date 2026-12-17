@@ -3,6 +3,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { PROTOCOLS, normalizeProtocol, modelProtocol, validateReasoningEffort, imageQualities } = require('./protocols.cjs');
 const { createProviderConfig } = require('./provider-config.cjs');
+const studioBranch = require('./studio-branch.cjs');
 const { usageNumbers } = require('./openai.cjs');
 const { parsePlanReply, validatePlan, buildFinalPrompt, stripCommonPrefix, planChecksum, planToMarkdown } = require('./plan.cjs');
 const { createBatch } = require('./batch.cjs');
@@ -41,7 +42,7 @@ function imageType(bytes) {
   fail('仅支持 PNG、JPEG 和 WebP 图片。');
 }
 
-function createService({ store, vault, adapter, native = {}, emit = () => {} }) {
+function createService({ store, vault, adapter, allowLocalProviders = false, native = {}, emit = () => {} }) {
   let closed = false;
   let queue = Promise.resolve();
   const running = new Map();
@@ -70,7 +71,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     if (!record) fail('记录已不存在，请刷新后重新选择。');
     return record;
   };
-  const safeProvider = provider => ({ ...provider, protocol: normalizeProtocol(provider.protocol), hasKey: vault.has(provider.id) });
+  const safeProvider = provider => ({ ...provider, protocol: normalizeProtocol(provider.protocol), hasKey: !provider.localAuthorizationRequired && vault.has(provider.id) });
   const safeAsset = asset => ({ ...asset, url: `asset://local/${asset.id}`, missing: !fs.existsSync(assetPath(asset)) });
   const documentMetadata = ({ text, ...metadata }) => metadata;
   function validateDocument(document) {
@@ -87,10 +88,18 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     if (typeof asset.fileName !== 'string' || !/^[a-zA-Z0-9_-]+\.(png|jpg|webp)$/.test(asset.fileName)) fail('本地素材路径无效。');
     return path.join(store.assetsDirectory, asset.fileName);
   }
-  function apiKeyFor(providerId) {
+  function localTargetChanged(current, target) {
+    return (current?.localOnly || target?.localOnly) && (allowLocalProviders !== true ||
+      current?.localAuthorizationRequired || target?.localAuthorizationRequired ||
+      current?.localOnly !== target?.localOnly || current?.baseUrl !== target?.baseUrl ||
+      current?.credentialRevision !== target?.credentialRevision);
+  }
+  function apiKeyFor(providerId, target) {
+    const current = store.get('providers', providerId);
+    if (localTargetChanged(current, target || current)) fail('本机服务已变化或来自备份。请核对地址并重新填写专用密钥。', 'LOCAL_KEY_REQUIRED');
     if (!vault.available()) fail('系统安全存储不可用，请检查系统账户后重试。');
     let key;
-    try { key = vault.get(providerId); } catch { fail('密钥无法解密，请在供应商设置中重新填写。'); }
+    try { key = vault.get(providerId, current?.localOnly ? current.baseUrl : undefined); } catch { fail('密钥无法解密，请在供应商设置中重新填写。'); }
     if (!key) fail('请先为此供应商填写 API 密钥。');
     return key;
   }
@@ -158,17 +167,24 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     const scope = { ...owner, id: project.id, materialBatchId: owner.id };
     return revisionMatches(scope, version, materials, store) ? { ...version, materialsRevisionAligned: true } : version;
   }
+  function visibleMessages(tasks = store.list('tasks'), conversationId) {
+    const rows = store.list('messages');
+    if (!conversationId) return studioBranch.visibleMessages(tasks, rows, fail);
+    return studioBranch.visibleMessages(tasks.filter(task => task.conversationId === conversationId),
+      rows.filter(row => row.conversationId === conversationId), fail);
+  }
   function state() {
+    const tasks = store.list('tasks');
     const projects = store.list('projects').map(materials.ensure);
     const byId = new Map(projects.map(p => [p.id, p]));
     return { protocols: PROTOCOLS, providers: store.list('providers').map(safeProvider), models: store.list('models').map(model => ({ ...model, protocol: modelProtocol(model) })),
       conversations: store.list('conversations').sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
-      messages: store.list('messages'), tasks: store.list('tasks'), assets: store.list('assets').map(safeAsset), documents: store.list('documents').map(documentMetadata),
+      messages: visibleMessages(tasks), tasks, assets: store.list('assets').map(safeAsset), documents: store.list('documents').map(documentMetadata),
       projects, planVersions: store.list('planVersions').map(v => displayVersion(byId.get(v.projectId), v)), batchRuns: store.list('batchRuns'), batchOutputs: store.list('batchOutputs'),
       settings: { dataDirectory: store.directory, credentialStorageAvailable: vault.available(), maintenance } };
   }
 
-  const providerConfig = createProviderConfig({ store, vault, adapter, changed, apiKeyFor });
+  const providerConfig = createProviderConfig({ store, vault, adapter, changed, apiKeyFor, allowLocalProviders });
   const { saveProvider, saveModel } = providerConfig;
 
   function createConversation(input) {
@@ -202,7 +218,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     let sourceConversationId = null, sourceSnapshot = [], sourceChecksum = null;
     if (input.sourceConversationId) {
       sourceConversationId = get('conversations', input.sourceConversationId).id;
-      sourceSnapshot = store.list('messages').filter(message => message.conversationId === sourceConversationId && ['user', 'assistant', 'system'].includes(message.role) && typeof message.content === 'string' && message.content.trim())
+      sourceSnapshot = visibleMessages(undefined, sourceConversationId).filter(message => ['user', 'assistant', 'system'].includes(message.role) && typeof message.content === 'string' && message.content.trim())
         .map(message => ({ role: message.role, content: message.content }));
       sourceChecksum = crypto.createHash('sha256').update(JSON.stringify(sourceSnapshot)).digest('hex');
       const previous = store.list('projects').find(project => project.sourceConversationId === sourceConversationId && project.sourceChecksum === sourceChecksum);
@@ -630,13 +646,18 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       reasoningEffort: input.reasoningEffort },
       { purpose: 'planning-chat', projectId: project.id, materialBatchId: project.materialBatchId, requestedMaterialBatchId: input.materialBatchId, messages: prepared.messages, planContext: { ...prepared.context, ...preparedAnswer.guard }, attachmentAssetIds: attachments, documentIds: documents, materialsRevision: project.materialsRevision || 0 });
   }
-  function hydrateMessages(messages, model) {
+  function verifyStudioImage(asset, bytes) {
+    if (!asset.sha256 || crypto.createHash('sha256').update(bytes).digest('hex') !== asset.sha256) {
+      fail('图片内容已变化，请恢复原图或重新导入，未发送。');
+    }
+  }
+  function hydrateMessages(messages, model, verifyImages = false) {
     const attachedDocumentIds = [...new Set(messages.flatMap(message => message.role === 'user' ? message.documentIds || [] : []))];
     let documentChars = 0;
     const documents = new Map(attachedDocumentIds.map(documentId => {
       const document = get('documents', documentId); validateDocument(document);
       documentChars += document.charCount;
-      if (documentChars > MAX_DOCUMENT_CONTEXT_CHARS) fail('当前对话的文档累计超过 200000 字符，请缩减文档或另建项目；未自动截断。');
+      if (documentChars > MAX_DOCUMENT_CONTEXT_CHARS) fail('当前对话的文档累计超过 200000 字符，请缩减文档或新建对话或项目；未自动截断。');
       return [documentId, document];
     }));
     const sentDocuments = new Set();
@@ -651,16 +672,19 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     const ids = [...new Set(messages.flatMap(message => message.role === 'user' ? message.assetIds || [] : []))];
     if (!ids.length) return { messages: messages.map(({ role, content }) => ({ role, content })), assetIds: [], documentIds: attachedDocumentIds };
     if (!model.vision) fail('当前对话含有截图，请选择已启用图片理解能力的聊天模型。');
-    if (ids.length > 48) fail('当前对话超过 48 张截图，请另建项目以控制图片上下文。');
+    if (ids.length > 48) fail('当前对话超过 48 张截图，请新建对话或项目以控制图片上下文。');
     let total = 0;
     const images = new Map(ids.map(assetId => {
-      const asset = get('assets', assetId), target = assetPath(asset);
+      const asset = store.get('assets', id(assetId));
+      if (!asset) fail('对话中的截图已删除，请新建对话或项目，重新添加可用截图。');
+      const target = assetPath(asset);
       let stat;
-      try { stat = fs.statSync(target); } catch { fail('对话中的截图文件已丢失，请恢复图片或另建项目。'); }
+      try { stat = verifyImages ? fs.lstatSync(target) : fs.statSync(target); } catch { fail('对话中的截图文件已丢失，请恢复图片或新建对话或项目。'); }
       total += stat.size;
-      if (!stat.isFile() || stat.size > MAX_IMAGE_BYTES || total > MAX_CONTEXT_IMAGE_BYTES) fail('对话截图累计超过 40 MB，请压缩截图后另建项目。');
+      if (!stat.isFile() || stat.size > MAX_IMAGE_BYTES || total > MAX_CONTEXT_IMAGE_BYTES) fail('对话截图累计超过 40 MB，请压缩截图后新建对话或项目。');
       const bytes = fs.readFileSync(target), format = imageType(bytes);
       if (bytes.length !== stat.size) fail('图片读取期间发生变化，请重试。');
+      if (verifyImages) verifyStudioImage(asset, bytes);
       return [assetId, `data:${format.mimeType};base64,${bytes.toString('base64')}`];
     }));
     const sent = new Set();
@@ -956,17 +980,48 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
 
   function submit(input, internal = {}) {
     const requestId = id(input.requestId, '请求标识');
-    const previous = store.list('tasks').find(task => task.requestId === requestId);
+    const editing = Object.hasOwn(input, 'editFromTaskId'), replacing = Object.hasOwn(input, 'replaceTaskId');
+    if (replacing && (editing || !['chat', 'image'].includes(input.kind) || internal.purpose || input.projectId ||
+        input.materialBatchId || input.functionBatchId || input.runId || input.purpose || input.planVersionId || input.itemId ||
+        input.kind === 'chat' && input.referenceAssetIds?.length)) fail('只能原位重发当前创作工作台的普通对话消息。');
+    if (editing && (input.kind !== 'chat' || internal.purpose || input.projectId || input.materialBatchId ||
+        input.functionBatchId || input.runId || input.purpose || input.referenceAssetIds?.length)) fail('只能从普通文字对话创建编辑分支。');
+    if (!editing && !replacing && Object.hasOwn(input, 'editContextToken')) fail('缺少重新编辑的原任务。');
+    const tasks = store.list('tasks');
+    const previous = tasks.find(task => task.requestId === requestId);
     if (previous) {
+      if ((replacing || previous.replaceTaskId) && (!replacing || previous.replaceTaskId !== input.replaceTaskId ||
+          previous.conversationId !== input.conversationId || previous.replaceRequestHash !== studioBranch.replacementHash(input))) {
+        fail('请求标识已用于其他任务或不同的重发内容，请刷新记录。');
+      }
+      if ((editing || previous.editFromTaskId) && (!editing || !previous.editFromTaskId ||
+          previous.editFromTaskId !== input.editFromTaskId || previous.editFromConversationId !== input.conversationId ||
+          previous.editRequestHash !== studioBranch.requestHash(input))) fail('请求标识已用于其他任务或不同的编辑内容，请刷新记录。');
       if (previous.purpose === 'material-refine' && (internal.purpose !== 'material-refine' || previous.projectId !== internal.projectId || previous.materialBatchId !== internal.materialBatchId || previous.itemId !== internal.itemId)) fail('请求标识已被其他素材修改任务使用。');
       return previous;
     }
-    const conversation = get('conversations', input.conversationId);
+    let conversation = get('conversations', input.conversationId);
+    const source = (editing || replacing) && get('tasks', replacing ? input.replaceTaskId : input.editFromTaskId);
+    const preparedEdit = source && studioBranch.prepareEdit({ store, assetPath, fail }, conversation, source, replacing);
+    if (replacing && (source.snapshot.kind !== input.kind || input.editContextToken !== preparedEdit.editContext.token)) {
+      fail('原消息、上下文或附件已变化，请重新编辑并核对后再发送。');
+    }
+    if (editing && !preparedEdit.editContext) fail('只能从普通文字对话创建编辑分支。');
     const targetProject = conversation.projectId ? materials.scoped(conversation.projectId, internal.materialBatchId || input.materialBatchId, ['batch', 'material-refine'].includes(internal.purpose)) : null;
     const projectDiscussion = Boolean(conversation.projectId) && input.kind === 'chat' && internal.purpose !== 'batch';
-    if (store.list('tasks').some(task => task.conversationId === conversation.id && (!targetProject || materials.sameFunction(targetProject, task)) && ACTIVE.has(task.status) && !(projectDiscussion && task.purpose === 'batch'))) fail('这段对话已有任务进行中，请等待完成。');
+    if (tasks.some(task => task.conversationId === conversation.id && (!targetProject || materials.sameFunction(targetProject, task)) && ACTIVE.has(task.status) && !(projectDiscussion && task.purpose === 'batch'))) fail('这段对话已有任务进行中，请等待完成。');
     const currentProvider = get('providers', input.providerId);
     const currentModel = get('models', input.modelBindingId);
+    if (editing || replacing || Object.hasOwn(input, 'confirmedProvider')) {
+      const target = input.confirmedProvider;
+      if (target?.id !== currentProvider.id || target.baseUrl !== currentProvider.baseUrl ||
+          replacing && (!Object.hasOwn(target, 'credentialRevision') || !Object.hasOwn(target, 'modelUpdatedAt')) ||
+          target.modelId !== currentModel.modelId || target.protocol !== modelProtocol(currentModel) ||
+          Object.hasOwn(target, 'credentialRevision') && target.credentialRevision !== (currentProvider.credentialRevision || null) ||
+          Object.hasOwn(target, 'modelUpdatedAt') && target.modelUpdatedAt !== (currentModel.updatedAt || null)) {
+        fail('供应商、凭证、服务地址或模型已变化，请重新核对发送目标。');
+      }
+    }
     if (!currentProvider.enabled || !currentModel.enabled || currentModel.providerId !== currentProvider.id) fail('供应商或模型已停用，或模型归属不匹配，请重新选择。');
     const provider = internal.provider || currentProvider;
     const sourceModel = internal.model || currentModel;
@@ -979,7 +1034,15 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     if (!reasoningEffort) delete model.reasoningEffort;
     if (internal.purpose === 'batch' && (provider.credentialRevision || null) !== (currentProvider.credentialRevision || null)) fail('供应商凭证已更换，请使用当前配置创建新的批次，旧批次不会改用新密钥。');
     if (input.kind !== model.kind) fail('所选模型不支持当前创作类型。');
-    const prompt = text(input.prompt, '提示词', 32000);
+    // Studio chat uses analysis attachments, not image-generation references.
+    // Project and refinement paths supply their own scoped messages internally.
+    const screenshots = attachmentIds(input.attachmentAssetIds);
+    const documents = documentIds(input.documentIds);
+    const withAttachments = Boolean(screenshots.length || documents.length);
+    if (withAttachments && (model.kind !== 'chat' || internal.purpose)) fail('截图和文档仅可作为文字对话附件，请不要与生图参考图混用。');
+    if (withAttachments && conversation.projectId) fail('项目对话请在「素材助手」中上传截图或文档。');
+    const prompt = text(withAttachments && (input.prompt === undefined || typeof input.prompt === 'string' && input.prompt.length <= 32000 && !input.prompt.trim())
+      ? '请分析所附资料，概括主要内容。' : input.prompt, '提示词', 32000);
     const params = {};
     if (model.kind === 'image') {
       params.size = input.params?.size || model.sizes[0];
@@ -1000,15 +1063,18 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       let bytes;
       try { bytes = fs.readFileSync(assetPath(asset)); } catch { fail('参考图文件已丢失，请重新导入。'); }
       imageType(bytes);
+      if (input.confirmedProvider) verifyStudioImage(asset, bytes);
       return { bytes, mimeType: asset.mimeType, fileName: asset.fileName };
     });
-    const apiKey = apiKeyFor(provider.id);
+    const apiKey = apiKeyFor(provider.id, provider);
     const taskId = uid();
     const userMessageId = uid();
     const assistantMessageId = uid();
     const createdAt = now();
+    const branch = editing && studioBranch.newBranch(input, preparedEdit, taskId, prompt, createdAt, fail);
+    if (branch) conversation = branch.conversation;
     const projectChat = conversation.projectId && model.kind === 'chat' && !internal.purpose ? projectMessages(getProject(conversation.projectId, input.materialBatchId), prompt) : null;
-    const snapshot = { providerId: provider.id, providerName: provider.name, baseUrl: provider.baseUrl,
+    const snapshot = { providerId: provider.id, providerName: provider.name, baseUrl: provider.baseUrl, ...(provider.localOnly ? { localOnly: true } : {}),
       modelBindingId: model.id, modelName: model.name, modelId: model.modelId, protocol: model.protocol, kind: model.kind,
       ...(reasoningEffort ? { reasoningEffort } : {}),
       prompt, params, referenceAssetIds: [...referenceIds], ...(internal.planContext ? { planContext: internal.planContext } : {}),
@@ -1022,20 +1088,32 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
       ...(internal.purpose ? { purpose: internal.purpose, projectId: internal.projectId } : {}),
       ...(internal.refinement ? { itemId: internal.itemId } : {}),
       ...(internal.runId ? { runId: internal.runId, itemId: internal.itemId, attemptId: internal.attemptId, planVersionId: internal.planVersionId, planVersion: internal.planVersion } : {}),
-      status: 'queued', snapshot, createdAt, updatedAt: createdAt };
+      ...(branch && branch.taskFields), status: 'queued', snapshot, createdAt, updatedAt: createdAt };
     // Completed turns only; failed and partially streamed answers are not facts.
-    const completedChatTasks = new Set(store.list('tasks').filter(t => t.conversationId === conversation.id && t.status === 'succeeded' && t.snapshot.kind === 'chat' && (!t.purpose || t.purpose === 'planning-chat')).map(t => t.id));
-    const messageRecords = internal.messages || projectChat?.messages || [...store.list('messages').filter(m => m.conversationId === conversation.id && completedChatTasks.has(m.taskId))
-      .map(m => ({ role: m.role, content: m.content, ...(m.role === 'user' && m.assetIds?.length ? { assetIds: m.assetIds } : {}), ...(m.role === 'user' && m.documentIds?.length ? { documentIds: m.documentIds } : {}) })), { role: 'user', content: prompt }];
-    const hydrated = model.kind === 'chat' ? hydrateMessages(messageRecords, model) : { messages: messageRecords, assetIds: [] };
+    const completedChatTasks = new Set(tasks.filter(t => t.conversationId === conversation.id && t.status === 'succeeded' && t.snapshot.kind === 'chat' && (!t.purpose || t.purpose === 'planning-chat')).map(t => t.id));
+    const rows = internal.messages || projectChat || branch || replacing ? [] : visibleMessages(tasks, conversation.id);
+    const prefix = replacing ? preparedEdit.prefix : branch ? branch.inherited : conversation.editFromTaskId ? studioBranch.inheritedRows(conversation, rows, fail) : [];
+    const messageRecords = internal.messages || projectChat?.messages || [...prefix, ...rows.filter(m => completedChatTasks.has(m.taskId))
+      .map(m => ({ role: m.role, content: m.content, ...(m.role === 'user' && m.assetIds?.length ? { assetIds: m.assetIds } : {}), ...(m.role === 'user' && m.documentIds?.length ? { documentIds: m.documentIds } : {}) })),
+      { role: 'user', content: prompt, ...(screenshots.length ? { assetIds: screenshots } : {}), ...(documents.length ? { documentIds: documents } : {}) }];
+    const hydrated = model.kind === 'chat' ? hydrateMessages(messageRecords, model, replacing || Boolean(conversation.editFromTaskId) || tasks.some(t => t.conversationId === conversation.id && t.replaceTaskId)) : { messages: messageRecords, assetIds: [] };
     const messages = hydrated.messages;
     if (hydrated.assetIds.length) snapshot.analysisAssetIds = hydrated.assetIds;
     if (hydrated.documentIds?.length) snapshot.documentIds = hydrated.documentIds;
     if (internal.materialsRevision !== undefined) task.materialsRevision = internal.materialsRevision;
     if (internal.autoApply) task.autoApply = true;
+    const turnImages = internal.attachmentAssetIds || (screenshots.length ? screenshots : referenceIds);
+    const turnDocuments = internal.documentIds || documents;
+    if (replacing) {
+      task.replaceTaskId = source.id;
+      task.replaceRequestHash = studioBranch.replacementHash(input);
+      task.replaceLinkHash = studioBranch.replacementLink(task, { assetIds: turnImages, documentIds: turnDocuments });
+    }
     store.transaction(() => {
+      if (branch) for (const row of branch.inherited) store.put('messages', row);
       store.put('messages', { id: userMessageId, ...(materialBatchId ? { materialBatchId, functionBatchId: targetProject.functionBatchId } : {}), conversationId: conversation.id, role: 'user', content: prompt,
-        taskId, ...(internal.refinement ? { refinementItemId: internal.itemId } : {}), assetIds: [...(internal.attachmentAssetIds || referenceIds)], ...(internal.documentIds?.length ? { documentIds: [...internal.documentIds] } : {}), status: 'succeeded', createdAt });
+        taskId, ...(internal.refinement ? { refinementItemId: internal.itemId } : {}), assetIds: [...turnImages],
+        ...(turnDocuments.length ? { documentIds: [...turnDocuments] } : {}), status: 'succeeded', createdAt });
       store.put('messages', { id: assistantMessageId, ...(materialBatchId ? { materialBatchId, functionBatchId: targetProject.functionBatchId } : {}), conversationId: conversation.id, role: 'assistant', content: '',
         taskId, ...(internal.refinement ? { refinementItemId: internal.itemId } : {}), assetIds: [], status: 'queued', createdAt });
       store.put('tasks', task);
@@ -1043,7 +1121,7 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     });
     changed();
     queue = queue.then(async () => {
-      await execute(task.id, { provider, model, apiKey, messages, referenceImages });
+      await execute(task.id, { provider, model, apiKey, messages, referenceImages }, replacing ? currentModel : null);
       await batch?.settle(task.id);
       if (!closed) await batch?.wake();
     }).catch(() => {
@@ -1052,14 +1130,18 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     return task;
   }
 
-  async function execute(taskId, request) {
+  async function execute(taskId, request, replacementModel) {
     if (closed) return;
     let task = store.get('tasks', taskId);
     if (!task || task.status !== 'queued') return;
     let reply = get('messages', task.assistantMessageId);
     const currentProvider = store.get('providers', task.snapshot.providerId);
     const currentModel = store.get('models', task.snapshot.modelBindingId);
-    const credentialChanged = task.purpose === 'batch' && (request.provider.credentialRevision || null) !== (currentProvider?.credentialRevision || null);
+    const credentialChanged = localTargetChanged(currentProvider, request.provider) ||
+      (task.purpose === 'batch' || replacementModel) && (request.provider.credentialRevision || null) !== (currentProvider?.credentialRevision || null);
+    // A queued replacement must never run against a changed target.
+    const targetChanged = replacementModel && (currentProvider?.baseUrl !== request.provider.baseUrl ||
+      JSON.stringify(currentModel) !== JSON.stringify(replacementModel));
     if (task.purpose === 'material-refine') {
       try { refinement.validateTask(task); }
       catch (error) {
@@ -1070,8 +1152,9 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
         changed(); return;
       }
     }
-    if (!currentProvider?.enabled || !currentModel?.enabled || currentModel.providerId !== currentProvider.id || credentialChanged) {
-      const error = credentialChanged ? '等待期间供应商凭证被更换，此任务未发送。' : '等待期间供应商或模型被停用或删除，此任务未发送。';
+    if (!currentProvider?.enabled || !currentModel?.enabled || currentModel.providerId !== currentProvider.id || credentialChanged || targetChanged) {
+      const error = credentialChanged ? '等待期间供应商凭证被更换，此任务未发送。' : targetChanged
+        ? '等待期间供应商地址或模型已变化，此任务未发送。' : '等待期间供应商或模型被停用或删除，此任务未发送。';
       store.transaction(() => {
         store.put('tasks', { ...task, status: 'failed', error, updatedAt: now() });
         store.put('messages', { ...reply, status: 'failed' });
@@ -1087,8 +1170,8 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     const controller = new AbortController();
     running.set(taskId, controller);
     request = { ...request, signal: controller.signal };
+    let result;
     try {
-      let result;
       if (task.snapshot.kind === 'chat') {
         const structuredReply = ['planning-chat', 'material-refine'].includes(task.purpose) || task.autoApply;
         result = await adapter.chat({ ...request, onDelta: value => {
@@ -1098,10 +1181,13 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
           // an incomplete JSON document as a completed conversational answer.
           if (structuredReply) reply.rawReply = reply.content;
           store.put('messages', { ...reply, content: structuredReply ? '' : reply.content, status: 'running' });
-          if (!structuredReply) emit({ type: 'task.delta', taskId, text: reply.content });
+          if (!structuredReply && !task.replaceTaskId) emit({ type: 'task.delta', taskId, text: reply.content });
         } });
         if (closed) return;
         if (controller.signal.aborted) throw cancellation();
+        if (task.replaceTaskId && (typeof result?.text !== 'string' || !result.text.trim())) {
+          throw Object.assign(new Error('未收到完整回复，已保留原回答。请核对供应商记录和费用。'), { safe: true, uncertain: true });
+        }
         reply.content = result.text;
         delete reply.rawReply;
       } else {
@@ -1147,7 +1233,8 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
         ? error.message : '请求未完成。请核对供应商任务记录和费用，再决定是否重新提交。';
       if (['planning-chat', 'material-refine'].includes(task.purpose) && reply.rawReply) reply.content = incompleteReply(task);
       store.transaction(() => {
-        store.put('tasks', { ...task, status, error: errorMessage, updatedAt: now() });
+        const reported = task.replaceTaskId && result?.usage ? usageNumbers(result.usage) : null;
+        store.put('tasks', { ...task, status, error: errorMessage, ...(reported ? { usage: reported } : {}), updatedAt: now() });
         store.put('messages', { ...reply, assetIds: savedAssets.map(asset => asset.id), status });
         recordCandidate(task, reply.content, errorMessage);
       });
@@ -1250,11 +1337,27 @@ function createService({ store, vault, adapter, native = {}, emit = () => {} }) 
     'task.reuse': input => {
       const task = get('tasks', input.id);
       const { snapshot } = task;
+      if (input.replace === true && (input.forEdit !== true || input.conversationId !== task.conversationId ||
+          input.userMessageId !== task.userMessageId)) fail('原位重发需要核对当前对话和原消息。');
+      if (input.forEdit === true && (Object.hasOwn(input, 'conversationId') && input.conversationId !== task.conversationId ||
+          Object.hasOwn(input, 'userMessageId') && input.userMessageId !== task.userMessageId)) fail('原任务与当前对话消息不匹配，请刷新后重新选择。');
+      const edit = input.forEdit === true
+        ? studioBranch.prepareEdit({ store, assetPath, fail }, get('conversations', task.conversationId), task, input.replace === true) : null;
       const provider = store.get('providers', snapshot.providerId);
       const model = store.get('models', snapshot.modelBindingId);
+      // snapshot.analysisAssetIds / documentIds include the entire hydrated
+      // context. Reuse only the attachments the user added on this turn.
+      const turn = snapshot.kind === 'chat' && !task.purpose && !task.materialBatchId && task.userMessageId
+        ? store.get('messages', task.userMessageId) : null;
+      const studio = turn?.role === 'user' && turn.taskId === task.id && turn.conversationId === task.conversationId;
+      const missingImage = id => { const asset = store.get('assets', id); return !asset || !fs.existsSync(assetPath(asset)); };
       return { ...snapshot, conversationId: task.conversationId,
+        ...(edit?.editContext ? { editContext: edit.editContext } : {}),
         configurationMissing: !provider?.enabled || !model?.enabled || model.providerId !== provider.id,
-        missingReferenceAssetIds: (snapshot.referenceAssetIds || []).filter(id => { const asset = store.get('assets', id); return !asset || !fs.existsSync(assetPath(asset)); }),
+        missingReferenceAssetIds: (snapshot.referenceAssetIds || []).filter(missingImage),
+        ...(studio ? { attachmentAssetIds: turn.assetIds || [], documentIds: turn.documentIds || [],
+          missingAttachmentAssetIds: (turn.assetIds || []).filter(missingImage),
+          missingDocumentIds: (turn.documentIds || []).filter(id => !store.get('documents', id)) } : {}),
         requiresConfirmation: task.status === 'uncertain',
         warning: task.status === 'uncertain' ? '此请求可能已经计费，请先核对供应商记录；再次发送会创建新的计费任务。' : '' };
     },

@@ -65,6 +65,109 @@ const deferred = () => { let resolve; const promise = new Promise(r => { resolve
 const next = () => new Promise(r => setImmediate(r));
 function fill(h) { h.input('name', 'Draft provider'); h.input('baseUrl', 'https://new.example/v1'); h.input('apiKey', 'temporary-test-key'); }
 
+test('the local setup hint matches the desktop validator, not a normalized or partial hostname', () => {
+  const { validateProviderBaseUrl } = require('../core/network.cjs');
+  const { isLocalProviderAddress } = harness().context;
+  const local = 'http://localhost:3000/v1';
+  for (const raw of [local, ' HTTP://LOCALHOST:3000/v1/ ', 'http://127.0.0.1:65535/proxy/v1/', 'http://localhost:80',
+    'https://localhost:3000/v1', 'http://localhost/v1', 'http://localhost:0', 'http://localhost:65536',
+    local + '/..', local + '/%2e%2e', local + '?', local + '#', local + '?key=anything', local + '/x'.repeat(1024),
+    ...['127.1', '127.0.0.2', '127.000.0.1', '0x7f000001', '2130706433', '[::1]', 'localhost.', 'x.localhost',
+      'localhost.example.com', 'localhost@127.0.0.1', 'user:pass@localhost', 'local%68ost', '127。0。0。1',
+      '192.168.1.2', '10.0.0.1', '169.254.169.254', '0.0.0.0', 'example.com'].map(h => 'http://' + h + ':3000/v1')]) {
+    let accepted = false;
+    try { accepted = Boolean(validateProviderBaseUrl({ localOnly: true, baseUrl: raw.trim() }, true)); }
+    catch (error) { assert.equal(error.code, 'INVALID_LOCAL_URL'); }
+    assert.equal(isLocalProviderAddress(raw), accepted, raw);
+  }
+});
+
+test('both actions stop before IPC for a pasted local address and preserve non-secret drafts across opt-in', async () => {
+  const h = harness();
+  h.editor.open(); fill(h);
+  await h.action('manual');
+  const row = h.editor.current().rows[0];
+  h.change(row.key, 'name', 'Manual text');
+  h.input('baseUrl', 'http://localhost:3000/v1');
+  assert.match(h.$('provider-base-help').textContent, /检测到本机地址/);
+  assert.match(h.$('provider-local-help').textContent, /将清空/);
+  for (const action of ['fetch', 'save']) {
+    await h.action(action);
+    assert.match(h.$('provider-error').textContent, /勾选「连接本机供应商/);
+    assert.equal(h.editor.current().connection.localOnly, undefined);
+    assert.equal(h.editor.current().picker, undefined);
+  }
+  h.input('localOnly', true);
+  assert.equal(h.$('provider-error').hidden, true);
+  assert.equal(h.editor.current().connection.apiKey, '');
+  assert.equal(h.editor.current().connection.name, 'Draft provider');
+  assert.equal(h.editor.current().rows[0].model.name, 'Manual text');
+  assert.equal(h.calls.length, 0);
+});
+
+test('checkbox-first flow requires a valid address and never submits to LAN or reuses a different local key', async () => {
+  const h = harness();
+  h.editor.open();
+  h.input('name', 'Desktop');
+  h.input('localOnly', true);
+  for (const address of ['https://public.example/v1', 'http://192.168.0.2:3000/v1', 'http://localhost:3000/v1?key=x']) {
+    h.input('baseUrl', address);
+    await h.action('fetch'); await h.action('save');
+    assert.match(h.$('provider-error').textContent, /本机 HTTP 地址/);
+  }
+  h.input('baseUrl', 'http://127.0.0.1:3000/v1');
+  h.input('apiKey', 'temporary-test-key');
+  h.input('baseUrl', 'http://127.0.0.1:3001/v1');
+  await h.action('save');
+  assert.equal(h.calls.length, 0);
+  h.input('apiKey', 'new-temporary-test-key');
+  await h.action('save');
+  assert.equal(h.calls[0].payload.localOnly, true);
+  assert.equal(h.calls[0].payload.baseUrl, 'http://127.0.0.1:3001/v1');
+});
+
+test('local provider is opt-in and discovery and save use its explicit scope', async () => {
+  const h = harness({ api: async method => method === 'provider.models' ? { models: [] } : {} });
+  h.editor.open();
+  assert.match(h.$('editor-content').innerHTML, /连接本机供应商/);
+  assert.equal(h.editor.current().connection.localOnly, undefined);
+  h.input('name', '本机模型');
+  h.input('baseUrl', 'http://localhost:3000/v1');
+  h.input('apiKey', 'old-synthetic-draft');
+  h.input('localOnly', true);
+  assert.equal(h.editor.current().connection.apiKey, '');
+  await h.action('fetch');
+  assert.equal(h.calls.length, 0);
+  h.input('protocol', 'openai-responses');
+  h.input('apiKey', 'new-local-fixture-key');
+  await h.action('fetch');
+  assert.deepEqual(h.calls[0].payload, { baseUrl:'http://localhost:3000/v1', protocol:'openai-responses', localOnly:true, apiKey:'new-local-fixture-key' });
+  await h.action('picker-cancel');
+  await h.action('save');
+  assert.equal(h.calls[1].method, 'provider.saveBundle');
+  assert.equal(h.calls[1].payload.localOnly, true);
+  assert.equal(h.confirmations.length, 0);
+});
+
+test('changing a local target or crossing from public to local cannot reuse a saved key', async () => {
+  const h = harness();
+  h.editor.open('p');
+  h.input('localOnly', true);
+  h.input('baseUrl', 'http://localhost:3000/v1');
+  await h.action('fetch');
+  await h.action('save');
+  assert.equal(h.calls.length, 0);
+  assert.match(h.$('provider-error').textContent, /当前服务的密钥/);
+  const b = harness({ data: { providers:[{...provider, baseUrl:'http://localhost:3000/v1', localOnly:true}] } });
+  b.editor.open('p');
+  assert.equal(b.editor.current().connection.localOnly, true);
+  b.input('apiKey', 'fixture-key');
+  b.input('baseUrl', 'http://localhost:3000/v2');
+  assert.equal(b.editor.current().connection.apiKey, '');
+  await b.action('fetch');
+  assert.equal(b.calls.length, 0);
+});
+
 // Catch accidental early persistence, unfiltered selection and guesses treated as confirmed capabilities.
 test('fetch is draft-only; filtering and select-visible only select matching candidates; unknown kind blocks save', async () => {
   const h = harness({ api: async method => method === 'provider.models' ? { models: [{ modelId: 'chat-one', name: 'Chat', kind: 'chat' }, { modelId: 'mystery', name: 'Unknown' }, { modelId: 'image-one', kind: 'image', protocol: 'openai-images' }] } : {} });

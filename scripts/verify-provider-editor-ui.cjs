@@ -14,13 +14,16 @@ const temporary = fs.mkdtempSync(path.join(output, '.isolated-'));
 app.setPath('userData', path.join(temporary, 'electron'));
 app.disableHardwareAcceleration();
 let window, store, service, rejectSave = false;
-const checks = [], errors = [], calls = [];
+const checks = [], errors = [], calls = [], discoveryTargets = [];
 const renderer = path.resolve(__dirname, '../app/renderer/index.html');
 async function run() {
   store = createStore({ directory: path.join(temporary, 'data') });
   const keys = new Map();
-  service = createService({ store, vault: { available: () => true, has: id => keys.has(id), get: id => keys.get(id), set: (id, key) => keys.set(id, key), delete: id => keys.delete(id) }, adapter: {
-    testConnection: async () => ({ message: 'Synthetic catalog', models: [{ modelId: 'chat-test', name: 'Text model', kind: 'chat', protocol: 'openai-chat' }, { modelId: 'unknown-test', name: 'Unknown model' }, { modelId: 'native-image', name: 'Native image', kind: 'image', protocol: 'gemini' }] }),
+  service = createService({ store, allowLocalProviders: true, vault: { available: () => true, has: id => keys.has(id), get: id => keys.get(id), set: (id, key) => keys.set(id, key), delete: id => keys.delete(id) }, adapter: {
+    testConnection: async ({ provider }) => {
+      discoveryTargets.push({ url: provider.baseUrl, localOnly: provider.localOnly === true, protocol: provider.protocol });
+      return { message: 'Synthetic catalog', models: [{ modelId: 'chat-test', name: 'Text model', kind: 'chat', protocol: 'openai-chat' }, { modelId: 'unknown-test', name: 'Unknown model' }, { modelId: 'native-image', name: 'Native image', kind: 'image', protocol: 'gemini' }] };
+    },
   } });
   session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => { errors.push(`unexpected network ${details.url}`); callback({ cancel: true }); });
   ipcMain.handle('workbench:invoke', async (event, method, payload) => {
@@ -104,8 +107,103 @@ async function run() {
   await click(`[data-edit-provider="${providerId}"]`); await click('[data-provider-action="remove"]'); await waitFor('document.getElementById("confirm-dialog").open', 'explicit remove'); await click('#confirm-ok');
   await waitFor('providerUI.current().removedModelIds.length===1', 'removal staged'); await click('#editor-dialog [data-action="close-editor"]');
   assert.equal(store.list('models').length, 2); checks.push('cancel discards staged existing model removal');
+  window.setContentSize(1440, 900); await waitFor('innerWidth===1440', 'wide provider viewport');
+  const primary = `[data-provider-model-details="${providerId}"]`;
+  const card = `[data-provider-card="${providerId}"]`;
+  const js = selector => 'document.querySelector(' + JSON.stringify(selector) + ')';
+  const from = calls.length;
+  await check(`${js(primary)}.open === false && ${js(primary + ' .models-list')}.getClientRects().length === 0`, 'saved provider model details start closed and model rows are hidden');
+  for (const attr of ['add-model', 'test-provider', 'edit-provider', 'toggle-provider', 'delete-provider']) {
+    const selector = `[data-${attr}="${providerId}"]`;
+    await check(`Boolean(${js(card + ' ' + selector)}?.getClientRects().length)`, 'collapsed card keeps ' + attr + ' visible');
+  }
+  await check(`${js(card)}.textContent.includes("已加密保存") && !${js(card)}.textContent.includes("synthetic-only-test-key")`, 'collapsed card keeps key status without exposing the key');
+  await evaluate(`${js(primary + ' > summary')}.focus(); true`);
+  await check(`document.activeElement===${js(primary + ' > summary')}`, 'summary can receive keyboard focus');
+  await click(primary + ' > summary');
+  await check(`${js(primary)}.open && ${js(primary + ' .models-list')}.getClientRects().length>0`, 'opening details exposes existing model controls');
+  assert.equal(calls.length, from, 'opening presentation details makes no backend call');
+
+  await click('[data-action="add-provider"]');
+  await input('[data-provider-field="name"]', 'Synthetic empty provider');
+  await input('[data-provider-field="baseUrl"]', 'https://empty-provider.example/v1');
+  await input('[data-provider-field="apiKey"]', 'synthetic-empty-only');
+  await click('#provider-save');
+  await waitFor('!document.getElementById("editor-dialog").open', 'second provider saved');
+  const emptyId = store.list('providers').find(p => p.name === 'Synthetic empty provider')?.id;
+  assert.ok(emptyId, 'second fixture provider');
+  const secondary = `[data-provider-model-details="${emptyId}"]`;
+  await check(`${js(primary)}.open && ${js(secondary)}.open === false`, 'a provider re-render preserves the opened card but a new card starts closed');
+  await click(secondary + ' > summary');
+  await check(`${js(primary)}.open && ${js(secondary)}.open`, 'multiple model groups expand independently, including an empty group');
+  await click(primary + ' > summary');
+  await check(`!${js(primary)}.open && ${js(secondary)}.open`, 'collapsing one group leaves the other group open');
+  await click('[data-view="studio"]'); await click('[data-view="providers"]');
+  await check(`!${js(primary)}.open && ${js(secondary)}.open`, 'fold state survives switching pages within the session');
+  window.setContentSize(900, 680); await waitFor('innerWidth===900', 'compact provider viewport');
+  await click(primary + ' > summary');
+  await check(`document.querySelectorAll("#provider-list .provider-card").length===2 && document.getElementById("provider-list").scrollWidth<=document.getElementById("provider-list").clientWidth+1`, 'expanded supplier cards fit at 900px without horizontal overflow');
+  await screenshot('compact-provider-folds');
   await click(`[data-edit-model="${image.id}"]`);
   await check('document.getElementById("model-protocol").value==="gemini" && document.getElementById("model-sizes").value==="1:1"', 'standalone model editor preserves native image protocol');
+  await click('#editor-dialog [data-action="close-editor"]');
+  await click('[data-action="add-provider"]');
+  await input('[data-provider-field="name"]', '本机模拟 Responses');
+  await input('[data-provider-field="protocol"]', 'openai-responses');
+  await input('[data-provider-field="apiKey"]', 'synthetic-preferences-not-a-real-key');
+  const beforeDiscovery = discoveryTargets.length, beforeLocal = calls.length;
+  // Chromium text insertion, without reading or overwriting the user's clipboard.
+  await evaluate('document.getElementById("provider-base-url").select()');
+  await window.webContents.insertText('http://localhost:3000/v1');
+  await waitFor('providerUI.current().connection.baseUrl==="http://localhost:3000/v1"', 'pasted local address');
+  const keyField = 'document.querySelector("[data-provider-field=apiKey]")';
+  await check(`document.querySelector("#provider-local-scope.needs-opt-in") && !document.getElementById("provider-local-only").checked && ${keyField}.disabled && document.getElementById("provider-local-help").textContent.includes("将清空")`, 'local address highlights explicit opt-in and warns before discarding the draft key');
+  for (const button of ['#provider-fetch', '#provider-save']) {
+    await click(button);
+    await check('!providerUI.current().picker && document.getElementById("provider-error").textContent.includes("勾选「连接本机供应商") && document.activeElement.id==="provider-local-only"', button + ' directs focus to local approval without contacting the service');
+  }
+  const visibleAtCenter = field => `((el)=>{const r=el.getBoundingClientRect();return document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)===el})(${field})`;
+  await check(visibleAtCenter('document.getElementById("provider-local-only")'), '900x680 opt-in is unobscured');
+  await screenshot('compact-local-consent');
+  await click('#provider-local-only');
+  await check(`!${keyField}.value && !${keyField}.disabled && ${keyField}.required && document.getElementById("provider-local-only").checked && document.getElementById("provider-error").hidden`, 'local opt-in clears the old key and error and unlocks dedicated key entry');
+  await check(visibleAtCenter(keyField), '900x680 dedicated key input is in view after consent');
+  await check('providerUI.current().connection.protocol==="openai-responses" && providerUI.current().connection.name==="本机模拟 Responses"', 'opt-in preserves the chosen protocol and name');
+  await screenshot('compact-local-dedicated-key');
+  assert.equal(calls.length, beforeLocal);
+  assert.equal(discoveryTargets.length, beforeDiscovery);
+  checks.push('paste, blocked fetch/save and explicit local opt-in issued no IPC or network requests');
+  await input('[data-provider-field="apiKey"]', 'synthetic-local-token');
+  await click('[data-provider-action="fetch"]');
+  await waitFor('providerUI.current().picker?.rows.length===3 && !providerUI.current().fetching', 'local synthetic catalog');
+  assert.deepEqual(discoveryTargets.at(-1), { url: 'http://localhost:3000/v1', localOnly: true, protocol: 'openai-responses' });
+  await click('[data-provider-action="picker-cancel"]');
+  await click('#provider-save');
+  await waitFor('!document.getElementById("editor-dialog").open', 'local provider saved');
+  const local = store.list('providers').find(p => p.localOnly === true);
+  assert.equal(local?.baseUrl, 'http://localhost:3000/v1');
+  await click(`[data-toggle-provider="${local.id}"]`);
+  await waitFor(`data.providers.find(p=>p.id===${JSON.stringify(local.id)})?.enabled===false`, 'local provider disabled without losing scope');
+  await click(`[data-edit-provider="${local.id}"]`);
+  await check('document.querySelector("[data-provider-field=localOnly]").checked && !document.querySelector("[data-provider-field=apiKey]").value', 'reopening a local provider restores opt-in without echoing its key');
+  const beforeEdit = calls.length;
+  await input('#provider-base-url', 'http://localhost:3001/v1');
+  await check(`${keyField}.required && !${keyField}.placeholder.includes("沿用") && document.getElementById("provider-key-state").textContent==="待配置密钥"`, 'changing a saved port cannot silently use its key or suggest leaving the key blank');
+  await click('#provider-fetch');
+  await check('document.getElementById("provider-error").textContent.includes("当前服务的密钥")', 'new service requires a new key');
+  await input('#provider-base-url', 'http://localhost:3000/v1');
+  await check(`!${keyField}.required && !${keyField}.value && ${keyField}.placeholder.includes("沿用") && !document.getElementById("provider-fetch-notice").textContent.includes("请填写")`, 'returning to the unchanged saved target restores key reuse without disclosure or contradictory instructions');
+  await click('#editor-dialog [data-action="close-editor"]');
+  await click('[data-action="add-provider"]');
+  await input('[data-provider-field="name"]', '本机确认优先');
+  await click('#provider-local-only');
+  await check(`${keyField}.disabled`, 'checkbox first: wait for a valid local address before accepting a key');
+  await input('#provider-base-url', 'http://192.168.0.2:3000/v1');
+  await click('#provider-save');
+  await check('document.activeElement.id==="provider-base-url" && !providerUI.current().saving', 'invalid LAN target focuses address, never saves');
+  await input('#provider-base-url', 'http://127.0.0.1:3000/v1');
+  await check(`!${keyField}.disabled && !${keyField}.value && document.getElementById("provider-error").hidden`, 'valid address enables dedicated key entry after checkbox-first flow');
+  assert.equal(calls.length, beforeEdit);
   assert.deepEqual(errors, []);
   fs.writeFileSync(path.join(output, 'report.json'), JSON.stringify({ passed: true, checks, errors, calls, sandbox: window.webContents.getLastWebPreferences().sandbox }, null, 2));
   console.log(`Provider editor Electron PASS (${checks.length} checks): ${output}`);

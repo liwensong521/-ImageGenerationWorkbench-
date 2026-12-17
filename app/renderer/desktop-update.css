@@ -1,0 +1,61 @@
+.desktop-update {
+  grid-column: 1 / -1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  background: linear-gradient(115deg, #fff8f4, white 47%);
+}
+.desktop-update .update-row, .desktop-update .update-brand, .desktop-update .update-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px 14px;
+  min-width: 0;
+}
+.desktop-update .update-row { justify-content: space-between; flex-wrap: wrap }
+.desktop-update .update-actions { flex-wrap: wrap }
+.desktop-update .update-row > div { min-width: 0 }
+.desktop-update .update-brand { flex: 1 1 290px }
+.desktop-update .update-brand svg { flex: none }
+.desktop-update h2 { margin: 0; font-size: 17px }
+.desktop-update h3 { margin: 0; font-size: 14px; font-weight: 600 }
+.desktop-update .update-meta { color: var(--muted); font-size: 12px }
+#update-version { margin-left: 4px; color: var(--ink); font-variant-numeric: tabular-nums }
+#update-check .glyph { width: 17px; height: 17px }
+#update-check[aria-busy="true"] .glyph { animation: spin 1s linear infinite }
+.desktop-update .update-divider, .desktop-update .update-help {
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding-top: 14px;
+}
+.desktop-update .update-message { margin: 10px 0 0; line-height: 1.65; white-space: pre-line }
+.desktop-update .update-message:empty { margin: 0 }
+.desktop-update [data-tone="ok"] { color: var(--green) }
+.desktop-update [data-tone="error"] { color: #a33022 }
+.desktop-update summary { font-size: 13px; color: var(--accent-dark); font-weight: 500 }
+.desktop-update summary:hover { text-decoration: underline; text-underline-offset: 3px }
+.desktop-update .update-notes { margin-top: 8px }
+#update-notes-text {
+  white-space: pre-wrap;
+  max-height: 180px;
+  overflow: auto;
+  color: var(--ink);
+  padding: 10px 13px;
+  margin-top: 8px;
+  font-size: 13px;
+  border-radius: 8px;
+  background: var(--paper);
+}
+.desktop-update .update-help ol { padding-left: 22px; font-size: 13px; line-height: 1.8 }
+.desktop-update .update-help li + li { margin-top: 4px }
+.desktop-update .update-help label { display: block; margin-bottom: 5px; font-size: 13px }
+#update-expected {
+  flex: 1 1 285px;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid #c9cdc6;
+  background: white;
+  font-size: 13px;
+}
+@media (prefers-reduced-motion: reduce) {
+  #update-check[aria-busy="true"] .glyph { animation: none }
+}

@@ -25,6 +25,9 @@ test('packager publishes worktree code in main output and refuses an existing re
   assert.equal(first.status, 0, first.stderr);
   const target = path.join(repository, 'ImagineWorkbench-builds', 'trial');
   assert.equal(fs.readFileSync(path.join(target, 'ImagineWorkbench.exe'), 'utf8'), 'fixture runtime');
+  const info = JSON.parse(fs.readFileSync(path.join(target, 'resources', 'build-info.json'), 'utf8'));
+  assert.equal(info.build, 'trial');
+  assert.equal(new Date(info.timestamp).toISOString(), info.timestamp);
   assert.equal(fs.readFileSync(path.join(target, 'resources', 'app', 'app', 'main.cjs'), 'utf8'), '// feature source');
   assert.equal(fs.existsSync(path.join(source, 'ImagineWorkbench-builds')), false);
   fs.writeFileSync(path.join(target, 'keep.txt'), 'preserve existing release');

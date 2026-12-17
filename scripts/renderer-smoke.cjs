@@ -436,6 +436,9 @@ async function runRendererSmoke(window, store) {
   await assert("(await window.workbench.invoke('state.get')).tasks.length === 0", 'batch smoke creates no billable task');
 
   await click('[data-view="providers"]');
+  if (!await evaluate(`document.querySelector('[data-provider-model-details="${providerB.id}"]').open`)) {
+    await click(`[data-provider-model-details="${providerB.id}"] > summary`);
+  }
   await click(`[data-delete-model="${modelB.id}"]`);
   await waitFor("document.getElementById('confirm-dialog').open", 'model deletion requires explicit confirmation');
   await click('#confirm-cancel');

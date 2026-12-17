@@ -1,0 +1,107 @@
+/* Local, non-destructive project help. Keep the project header and editor mounted. */
+#batch-project-header [data-project-guide] { margin-right:94px; color:var(--accent-dark) }
+.batch-page .guide-link { font-size:12px; white-space:nowrap }
+.batch-history-body .guide-link + .guide-link { margin-left:14px }
+
+#projectGuide {
+  --guide-edge:clamp(16px,2.3vw,28px);
+  width:min(994px,calc(100vw - 32px)); height:min(746px,calc(100dvh - 32px));
+  max-width:none; max-height:none; box-sizing:border-box; padding:0; overflow:hidden;
+  border:1px solid #dfdfd7; border-radius:18px; background:#fffefa;
+  color:var(--ink,#232724); font:14px/1.7 "Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  box-shadow:0 22px 68px #17221e30,0 3px 12px #17221e12;
+}
+#projectGuide::backdrop { background:rgb(24 32 28 / 38%); backdrop-filter:blur(3px) }
+#projectGuide[open] { display:grid; grid-template-rows:auto auto minmax(0,1fr) }
+#projectGuide * { box-sizing:border-box; min-width:0; overflow-wrap:anywhere }
+#projectGuide [hidden] { display:none !important }
+#projectGuide :is(button,input,select) { color:inherit; font:inherit }
+#projectGuide button { display:inline-flex; align-items:center; border:0; background:none; cursor:pointer; padding:0 }
+#projectGuide :focus-visible { outline:2px solid var(--accent,#c34421); outline-offset:-2px }
+#projectGuide :is(h2,h3,h4,p) { margin:0 }
+#projectGuide header { display:flex; align-items:center; gap:14px; padding:18px var(--guide-edge) 5px }
+#projectGuide h2 { font-size:21px; font-weight:650; letter-spacing:.02em }
+#projectGuide .guide-case { font-size:13px; color:#60695f; border-left:1px solid #dadfd5; padding-left:14px }
+#projectGuide [data-guide-close] {
+  margin-left:auto; flex:none; width:34px; height:34px; justify-content:center;
+  font-size:23px; line-height:1; color:#626b63; border-radius:9px;
+}
+#projectGuide [data-guide-close]:hover { background:var(--soft,#f1f2ed) }
+#projectGuide .guide-tabs {
+  display:flex; gap:24px; padding:0 var(--guide-edge); border-bottom:1px solid #e3e5dc;
+}
+#projectGuide [role=tab] { padding:9px 2px; border-bottom:3px solid transparent; color:#62685f }
+#projectGuide [role=tab]:hover { color:var(--ink,#232724) }
+#projectGuide [role=tab][aria-selected=true] { color:var(--accent-dark,#a53716); border-color:var(--accent,#c34421); font-weight:650 }
+#projectGuide [role=tabpanel] { display:grid; min-height:0 }
+#projectGuide .guide-flow { grid-template-columns:clamp(202px,24vw,230px) minmax(0,1fr) }
+#projectGuide :is(.guide-steps,.guide-reading,.guide-questions) {
+  min-height:0; position:relative; overflow:auto; overscroll-behavior:contain; scrollbar-color:#c9cfc5 transparent;
+}
+#projectGuide .guide-steps { padding:16px 10px; background:#f7f7f2; border-right:1px solid #e8e9e2 }
+#projectGuide .guide-steps button {
+  width:100%; gap:10px; padding:11px 10px; border-radius:9px; font-size:13px; color:#50594f; text-align:left; line-height:1.55;
+}
+#projectGuide .guide-steps button + button { margin-top:4px }
+#projectGuide .guide-steps button:hover { background:#edeee7 }
+#projectGuide .guide-steps span { font:600 12px/1.6 "Consolas",monospace; color:#70796e; flex:none }
+#projectGuide .guide-steps [aria-current=step] { color:var(--guide-active,#923416); font-weight:650; background:var(--guide-tint,#ffece1) }
+#projectGuide .guide-steps [aria-current=step] span { color:inherit }
+#projectGuide .guide-jump { display:none }
+#projectGuide .guide-reading { padding-inline:var(--guide-edge); background:white; user-select:text }
+#projectGuide article { padding:22px 0 }
+#projectGuide article + article { border-top:1px solid #e5e8e1 }
+#projectGuide h3 { display:flex; gap:12px; align-items:baseline; font-size:17px; line-height:1.55 }
+#projectGuide .guide-count { font:600 15px/1.6 "Consolas",monospace; color:var(--accent-dark,#a53716); flex:none }
+#projectGuide p { line-height:1.78; color:#404a42 }
+#projectGuide article > p { margin-top:10px }
+#projectGuide .guide-example + .guide-after { margin-top:14px }
+#projectGuide :is(.guide-check,.guide-caution) {
+  padding:9px 13px; border-radius:8px; font-size:13px; margin-top:14px;
+}
+#projectGuide .guide-caution { color:#784320; background:#fff5e9 }
+#projectGuide .guide-check { color:#30584c; background:#eef5ef }
+#projectGuide .guide-caution + .guide-check { margin-top:6px }
+#projectGuide :is(.guide-check,.guide-caution) strong { margin-right:10px; white-space:nowrap }
+#projectGuide .guide-example { margin-top:14px; background:#fbfaf6; padding:13px 16px; border:1px solid #e8e6db; border-radius:12px }
+#projectGuide .guide-example-title { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; margin-bottom:7px }
+#projectGuide .guide-prompt { white-space:pre-wrap; user-select:text }
+#projectGuide h4 { margin-right:auto; font-size:14px }
+#projectGuide .guide-feedback { font-size:12px; color:#31584c }
+#projectGuide .guide-feedback:empty { display:none }
+#projectGuide [data-guide-copy] {
+  color:var(--accent-dark,#a53716); font-weight:600; font-size:12px; padding:4px 11px;
+  background:#fff; border:1px solid var(--accent-edge,#e9caba); border-radius:8px;
+}
+#projectGuide [data-guide-copy]:hover { background:var(--tint,#fff0e9) }
+#projectGuide .guide-faq { grid-template-rows:auto minmax(0,1fr); background:white }
+#projectGuide .guide-filters { display:flex; align-items:center; gap:14px; padding:16px var(--guide-edge) 10px }
+#projectGuide .guide-filters span { flex:none; color:#676c65; font-size:13px }
+#projectGuide :is(.guide-jump,input) { padding:8px 12px; border:1px solid #d5d9cf; border-radius:9px; background:#fff }
+#projectGuide input { flex:1 }
+#projectGuide .guide-questions { padding:0 var(--guide-edge) 20px; user-select:text }
+#projectGuide details { border-bottom:1px solid #e6e8e1; padding:0 12px }
+#projectGuide summary { display:flex; align-items:center; gap:10px; cursor:pointer; padding:14px 0; font-weight:600 }
+#projectGuide summary::after { content:'+'; margin-left:auto; font-size:18px; line-height:1; color:#677166 }
+#projectGuide details[open] summary::after { content:'−' }
+#projectGuide details[open] { background:#fbfaf6; padding-bottom:14px }
+#projectGuide :is(summary:hover,details[open] summary) { color:var(--accent-dark,#a53716) }
+#projectGuide details p + p { margin-top:8px }
+#projectGuide .guide-empty { padding:30px 0; text-align:center; color:#676c65 }
+
+@media(max-width:760px) {
+  #projectGuide { width:calc(100vw - 18px); height:calc(100dvh - 18px) }
+  #projectGuide .guide-flow { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr) }
+  #projectGuide .guide-steps { display:none }
+  #projectGuide .guide-jump { display:block; margin:10px var(--guide-edge); font-size:13px }
+  #projectGuide header { padding-top:12px; gap:9px }
+  #projectGuide h2 { font-size:18px }
+  #projectGuide .guide-case { padding-left:9px; font-size:12px }
+  #projectGuide .guide-example { padding:12px }
+  #projectGuide .guide-filters { gap:8px }
+}
+@media(max-width:420px) {
+  #projectGuide .guide-case { display:none }
+  #projectGuide h4 { flex-basis:100% }
+  #projectGuide .guide-filters span { display:none }
+}

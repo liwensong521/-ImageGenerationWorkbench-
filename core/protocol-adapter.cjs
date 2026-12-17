@@ -1,6 +1,6 @@
 'use strict';
 
-const { createPublicRequester, validateBaseUrl } = require('./network.cjs');
+const { createProviderRequester, providerEndpoint } = require('./network.cjs');
 const { createOpenAIAdapter, imageMimeType } = require('./openai.cjs');
 const { normalizeProtocol, modelProtocol, validateModelProtocol, validateReasoningEffort, isImageSize, imageQualities } = require('./protocols.cjs');
 const { failure, scrub, safeError, parseJson, checkResponse, normalizeUsage, decodeImage, preparedMessages, textCollector } = require('./protocol-common.cjs');
@@ -14,11 +14,6 @@ function auth(protocol, apiKey) {
   if (protocol === 'anthropic') return { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' };
   if (protocol === 'gemini') return { 'x-goog-api-key': apiKey };
   return { Authorization: `Bearer ${apiKey}` };
-}
-function endpoint(provider, route, apiKey) {
-  const base = validateBaseUrl(provider.baseUrl);
-  if (apiKey && (base.includes(apiKey) || route.includes(apiKey) || base.includes(encodeURIComponent(apiKey)) || route.includes(encodeURIComponent(apiKey)))) throw failure('API 地址或模型 ID 不能包含密钥。', 'INVALID_URL');
-  return `${base}/${route}`;
 }
 function geminiRoute(model, action) {
   const name = typeof model.modelId === 'string' ? model.modelId.replace(/^models\//, '') : '';
@@ -71,8 +66,13 @@ function safeCandidate(item, protocol, apiKey) {
   return { modelId, name, protocol, ...(protocol === 'anthropic' ? { kind: 'chat' } : {}) };
 }
 
-function createProtocolAdapter({ request = createPublicRequester() } = {}) {
-  const openaiForKey = apiKey => createOpenAIAdapter({ request: async options => {
+function createProtocolAdapter({ allowLocalProviders = false, request = createProviderRequester({ allowLocalProviders }) } = {}) {
+  function endpoint(provider, route, apiKey) {
+    const target = providerEndpoint(provider, route, allowLocalProviders);
+    if (apiKey && (target.url.includes(apiKey) || target.url.includes(encodeURIComponent(apiKey)))) throw failure('API 地址或模型 ID 不能包含密钥。', 'INVALID_URL');
+    return target;
+  }
+  const openaiForKey = apiKey => createOpenAIAdapter({ allowLocalProviders, request: async options => {
     const url = String(options.url);
     let decodedUrl = url;
     try { decodedUrl = decodeURIComponent(url); } catch { /* Malformed escapes are checked by the requester. */ }
@@ -91,11 +91,11 @@ function createProtocolAdapter({ request = createPublicRequester() } = {}) {
         let cursor, truncated = false;
         for (let page = 0; page < MAX_PAGES; page++) {
           abort(signal);
-          const url = new URL(base);
+          const url = new URL(base.url);
           if (protocol === 'anthropic') url.searchParams.set('limit', '100');
           if (protocol === 'gemini') url.searchParams.set('pageSize', '100');
           if (cursor) url.searchParams.set(protocol === 'gemini' ? 'pageToken' : protocol === 'anthropic' ? 'after_id' : 'after', cursor);
-          const response = await request({ url: url.href, method: 'GET', headers, signal, timeoutMs: 20000, maxBytes: 4 * 1024 * 1024 });
+          const response = await request({ ...base, url: url.href, method: 'GET', headers, signal, timeoutMs: 20000, maxBytes: 4 * 1024 * 1024 });
           const data = parseJson(response, false, apiKey);
           const entries = protocol === 'gemini' ? data.models : data.data;
           if (!Array.isArray(entries)) throw failure('模型列表响应不符合所选协议；仍可手动添加模型。', 'INVALID_MODEL_LIST');
@@ -138,7 +138,7 @@ function createProtocolAdapter({ request = createPublicRequester() } = {}) {
           : geminiRoute(model, model.stream ? 'streamGenerateContent?alt=sse' : 'generateContent');
         if (model.stream) parser = createProtocolStream({ protocol, apiKey, onDelta });
         const response = await request({
-          url: endpoint(provider, route, apiKey), method: 'POST', headers: { ...headers, 'Content-Type': 'application/json', Accept: model.stream ? 'text/event-stream' : 'application/json' },
+          ...endpoint(provider, route, apiKey), method: 'POST', headers: { ...headers, 'Content-Type': 'application/json', Accept: model.stream ? 'text/event-stream' : 'application/json' },
           body: Buffer.from(JSON.stringify(body)), signal, timeoutMs: 1800000, idleTimeoutMs: 180000, maxBytes: 16 * 1024 * 1024,
           onChunk: parser ? chunk => parser.push(chunk) : undefined,
         });
@@ -178,7 +178,7 @@ function createProtocolAdapter({ request = createPublicRequester() } = {}) {
         }
         const imageConfig = { ...(params.size && params.size !== 'auto' ? { aspectRatio: params.size } : {}), ...(params.quality ? { imageSize: params.quality } : {}) };
         const body = { contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'], ...(Object.keys(imageConfig).length ? { imageConfig } : {}) } };
-        const response = await request({ url: endpoint(provider, geminiRoute(model, 'generateContent'), apiKey), method: 'POST',
+        const response = await request({ ...endpoint(provider, geminiRoute(model, 'generateContent'), apiKey), method: 'POST',
           headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json' }, body: Buffer.from(JSON.stringify(body)), signal,
           timeoutMs: 300000, maxBytes: 100 * 1024 * 1024 });
         const data = parseJson(response, true, apiKey);

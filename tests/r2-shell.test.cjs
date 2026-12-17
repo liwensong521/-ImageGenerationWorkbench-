@@ -14,7 +14,8 @@ async function shell() {
   function element(dataset = {}) {
     const classes = new Set();
     return {
-      dataset, value: '', firstChild: {}, querySelectorAll: () => [], addEventListener() {}, focus() {},
+      dataset, value: '', firstChild: {}, querySelectorAll: () => [], querySelector: () => null,
+      contains(node) { return node === this; }, addEventListener() {}, focus() {},
       setAttribute(name, value) { this[name] = value; }, removeAttribute(name) { delete this[name]; },
       classList: {
         add: name => classes.add(name), remove: name => classes.delete(name),

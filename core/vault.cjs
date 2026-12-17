@@ -3,6 +3,9 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 function createVault({ safeStorage, directory }) {
+  // Legacy keys cannot contain newlines. Bind a new local credential to its
+  // exact service inside the encrypted payload, not mutable database metadata.
+  const localPrefix = '\nlocal-provider-v1\n';
   const vaultDirectory = path.join(directory, 'credentials');
   fs.mkdirSync(vaultDirectory, { recursive: true });
   function available() {
@@ -19,22 +22,23 @@ function createVault({ safeStorage, directory }) {
   return {
     available,
     has(id) { return fs.existsSync(fileFor(id)); },
-    set(id, key) {
+    set(id, key, localAddress) {
       assertAvailable();
       if (typeof key !== 'string' || !key.trim() || key.length > 8192 || /[\r\n]/.test(key)) throw new Error('API 密钥格式无效。');
       const file = fileFor(id);
       const temporary = `${file}.${crypto.randomUUID()}.tmp`;
       try {
-        fs.writeFileSync(temporary, safeStorage.encryptString(key.trim()), { mode: 0o600, flag: 'wx' });
+        const value = localAddress === undefined ? key.trim() : localPrefix + JSON.stringify([id, localAddress, key.trim()]);
+        fs.writeFileSync(temporary, safeStorage.encryptString(value), { mode: 0o600, flag: 'wx' });
         fs.renameSync(temporary, file);
       } catch {
         throw new Error('API 密钥安全保存失败。');
       } finally { fs.rmSync(temporary, { force: true }); }
     },
-    withKeyUpdate(id, key, operation) {
+    withKeyUpdate(id, key, operation, localAddress) {
       const file = fileFor(id);
       const previous = fs.existsSync(file) ? fs.readFileSync(file) : null;
-      this.set(id, key);
+      this.set(id, key, localAddress);
       try {
         const result = operation();
         if (result && typeof result.then === 'function') throw new Error('密钥与配置保存必须同步完成。');
@@ -49,11 +53,20 @@ function createVault({ safeStorage, directory }) {
         throw error;
       }
     },
-    get(id) {
+    get(id, localAddress) {
       assertAvailable();
       const file = fileFor(id);
       if (!fs.existsSync(file)) return null;
-      try { return safeStorage.decryptString(fs.readFileSync(file)); }
+      try {
+        const value = safeStorage.decryptString(fs.readFileSync(file));
+        if (!value.startsWith(localPrefix)) {
+          if (localAddress !== undefined) throw new Error();
+          return value;
+        }
+        const [owner, address, key] = JSON.parse(value.slice(localPrefix.length));
+        if (localAddress === undefined || owner !== id || address !== localAddress) throw new Error();
+        return key;
+      }
       catch { throw new Error('无法解密此供应商的密钥，请重新填写。'); }
     },
     delete(id) { fs.rmSync(fileFor(id), { force: true }); },
