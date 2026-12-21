@@ -136,60 +136,96 @@
             </div>
           </section>
           <section class="settings-card desktop-update" id="desktop-update" aria-labelledby="update-title">
-            <header class="update-row">
+            <header class="update-header">
               <div class="update-brand">
                 <svg aria-hidden="true" width="43" height="43" viewBox="0 0 36 36"><rect width="36" height="36" rx="11" fill="#e85d39"/><g fill="white"><path d="M5 24 16 7l4 7-7 10zm11 1 7-11 8 13h-8l-2-4-2 4h-5Z"/><circle cx="25" cy="9" r="3"/></g></svg>
-                <div>
-                  <h2 id="update-title">关于与更新</h2>
-                  <div class="update-meta">绘境 <span id="update-version">正在读取版本…</span></div>
+                <div class="update-brand-copy">
+                  <div class="update-eyebrow">绘境桌面版</div>
+                  <h2 id="update-title">应用更新</h2>
+                  <div class="update-meta"><span id="update-version">正在读取版本…</span></div>
                   <div class="update-meta" id="update-build"></div>
                 </div>
               </div>
-              <div class="update-actions">
-                <button type="button" class="text-button" id="update-releases" title="在默认浏览器中查看项目发布页">GitHub 发布页 ↗</button>
+              <div class="update-actions update-header-actions">
+                <button type="button" class="text-button" id="update-releases" title="在默认浏览器中查看项目发布页">查看发布页 ↗</button>
                 <button type="button" class="button primary" id="update-check">
                   <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v6h6M20 20v-6h-6M4 10a8 8 0 0 1 14-3M20 14a8 8 0 0 1-14 3"/></svg>
                   <span id="update-check-label">检查更新</span>
                 </button>
               </div>
             </header>
-            <p class="update-message" id="update-status" role="status">手动检查 GitHub 正式版。不会自动下载、安装或重启。</p>
-            <div id="update-online" hidden>
+
+            <div class="update-status-panel">
+              <span class="update-status-caption">更新状态</span>
+              <p class="update-message" id="update-status" role="status">手动检查正式版。应用不会自动下载、安装或重启。</p>
+            </div>
+
+            <section class="update-proxy" aria-labelledby="update-proxy-title">
+              <div class="update-section-heading">
+                <div>
+                  <h3 id="update-proxy-title">下载代理</h3>
+                  <p class="update-meta" id="update-proxy-help">连接 GitHub 较慢时可填写 HTTP 代理；留空则直接连接。示例：http://127.0.0.1:7890</p>
+                </div>
+              </div>
+              <div class="update-proxy-controls">
+                <label class="sr-only" for="update-proxy-input">HTTP 代理地址</label>
+                <input id="update-proxy-input" type="text" inputmode="url" placeholder="http://127.0.0.1:7890" autocomplete="off" spellcheck="false" aria-describedby="update-proxy-help update-proxy-status">
+                <button type="button" class="button small" id="update-proxy-save">保存代理</button>
+              </div>
+              <p class="update-message" id="update-proxy-status" role="status"></p>
+            </section>
+
+            <div id="update-online" class="update-online" hidden>
               <details class="update-notes" id="update-notes">
                 <summary id="update-notes-title">更新说明</summary>
                 <div id="update-notes-text" tabindex="0"></div>
               </details>
-              <div id="update-package" hidden>
-                <p id="update-filename"></p>
-                <div class="update-actions">
-                  <button type="button" class="button small" id="update-download">在浏览器下载 ZIP ↗</button>
-                  <button type="button" class="text-button" id="update-checksum" hidden>下载校验文件 ↗</button>
-                  <button type="button" class="button small" id="update-verify-online" hidden>校验已下载的 ZIP</button>
+              <section id="update-package" class="update-package" aria-label="新版本下载" hidden>
+                <div class="update-package-heading">
+                  <div class="update-meta">Windows 便携版</div>
+                  <p id="update-filename"></p>
+                </div>
+                <div class="update-actions update-package-actions">
+                  <button type="button" class="button primary small" id="update-download">应用内下载 ZIP</button>
+                  <button type="button" class="text-button" id="update-checksum" hidden>读取 SHA-256</button>
+                  <button type="button" class="button small" id="update-verify-online" hidden>校验本地 ZIP</button>
+                </div>
+                <div id="update-download-progress" class="update-download-progress" aria-live="polite" hidden>
+                  <div class="update-progress-heading">
+                    <p id="update-download-label">准备下载…</p>
+                    <button type="button" class="text-button" id="update-download-cancel">取消下载</button>
+                  </div>
+                  <progress id="update-download-bar" max="100" value="0" aria-label="更新包下载进度" aria-describedby="update-download-label"></progress>
                 </div>
                 <p class="update-message" id="update-online-verified" role="status"></p>
-              </div>
+              </section>
             </div>
-            <p class="update-message" id="update-browser" role="status"></p>
-            <div class="update-divider">
-              <div class="update-row">
-                <div><h3>本地更新包</h3><div class="update-meta">选择 ImagineWorkbench-builds 或单个版本目录，在本机校验 ZIP。</div></div>
-                <button type="button" class="button" id="update-local">检查本地发布目录</button>
+            <p class="update-message update-browser-status" id="update-browser" role="status"></p>
+
+            <section class="update-divider update-local" aria-labelledby="update-local-title">
+              <div class="update-section-heading">
+                <div>
+                  <h3 id="update-local-title">本地更新包</h3>
+                  <p class="update-meta">选择发布目录或版本文件夹，在本机校验 ZIP。</p>
+                </div>
+                <button type="button" class="button small" id="update-local">选择本地包</button>
               </div>
               <p class="update-message" id="update-local-status" role="status"></p>
               <button type="button" class="text-button" id="update-reveal" hidden>在文件夹中显示 ZIP</button>
-            </div>
+            </section>
+
             <details class="update-help" id="update-help">
-              <summary>如何升级便携版？也可以单独校验 ZIP</summary>
+              <summary>升级说明与手动校验</summary>
               <ol>
-                <li>等当前任务结束，保存草稿，在本页「备份与恢复」中点击「备份工作空间」。</li>
-                <li>从可信渠道获取完整 ZIP。选择本地发布目录时，按目录名取版本号最高、同版本日期时间最近的包，与同目录的校验文件比对。校验一致不代表来源可信。</li>
-                <li>确认要使用这个构建后，选择「退出应用」，不要只隐藏到托盘。将 ZIP 完整解压到新目录，保留旧目录，不要只替换 EXE。</li>
-                <li>打开新目录的 ImagineWorkbench.exe，回到这里核对版本和构建标识。</li>
+                <li>等当前任务结束并保存草稿，再到「备份与恢复」中备份工作空间。</li>
+                <li>从可信渠道获取完整 ZIP。选择本地发布目录时，会将版本最新的 ZIP 与同目录校验文件比对；校验一致不代表来源可信。</li>
+                <li>确认构建后退出应用，不要只隐藏到托盘。将 ZIP 完整解压到新目录并保留旧目录，不要只替换 EXE。</li>
+                <li>从新目录启动 ImagineWorkbench.exe，再核对版本和构建标识。</li>
               </ol>
               <label for="update-expected">预期 SHA-256（可选）</label>
-              <div class="update-row">
-                <input id="update-expected" type="text" placeholder="粘贴可信来源的 64 位校验值，留空只计算" autocomplete="off" spellcheck="false">
-                <button type="button" class="button small" id="update-verify">选择 ZIP</button>
+              <div class="update-verify-controls">
+                <input id="update-expected" type="text" placeholder="粘贴 64 位校验值；留空只计算" autocomplete="off" spellcheck="false">
+                <button type="button" class="button small" id="update-verify">选择 ZIP 校验</button>
               </div>
               <p class="update-message" id="update-verified" role="status"></p>
             </details>

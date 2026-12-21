@@ -5,7 +5,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
-const { createPublicRequester } = require('../core/network.cjs');
+const { validateProxy, parseReleaseVersion } = require('./update-network.cjs');
 const { version: current } = require('../package.json');
 
 const repo = 'liwensong521/-ImageGenerationWorkbench-';
@@ -15,21 +15,20 @@ const zipName = 'ImagineWorkbench.zip';
 const maxZip = 1024 ** 3;
 const hex = /^[a-fA-F0-9]{64}$/;
 const safe = message => Object.assign(new Error(message), { safe: true });
-const stable = v => typeof v === 'string' && /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/.test(v);
 function compare(a, b) {
   const left = a.split('.'), right = b.split('.');
   return left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
 }
 const assetRoot = version => releases + '/download/v' + version + '/';
 
-async function checkRelease(request) {
+async function checkRelease(request, proxy, currentBuildTimestamp) {
   let response;
   try {
     response = await request({ method: 'GET', url: latestApi,
       headers: { 'User-Agent': 'ImagineWorkbench', Accept: 'application/vnd.github+json' },
-      timeoutMs: 12000, maxBytes: 256 * 1024 });
+      timeoutMs: 12000, maxBytes: 256 * 1024, ...(proxy ? { proxy } : {}) });
   } catch {
-    throw safe('无法连接 GitHub 检查更新。请稍后重试，或检查本地发布目录。');
+    throw safe(proxy ? '无法通过代理连接 GitHub，请检查代理地址和端口。' : '无法直连 GitHub，请设置下载代理后重试。');
   }
   const { statusCode, body } = response;
   if (statusCode === 404) throw safe('未找到公开正式版，或仓库不公开。无法判断是否有更新，请检查本地发布目录。');
@@ -38,11 +37,17 @@ async function checkRelease(request) {
   let release;
   try { release = JSON.parse(body.toString('utf8')); } catch { /* invalid release below */ }
   const latest = typeof release?.tag_name === 'string' && release.tag_name.startsWith('v') && release.tag_name.slice(1);
-  if (!stable(current) || !stable(latest) || release.draft !== false || release.prerelease !== false ||
-      release.html_url !== releases + '/tag/v' + latest || !Array.isArray(release.assets)) {
+  const parsed = parseReleaseVersion(latest);
+  const publishedAt = typeof release?.published_at === 'string' && Number.isFinite(Date.parse(release.published_at))
+    ? new Date(release.published_at).toISOString() : null;
+  if (parseReleaseVersion(current)?.version !== current || !parsed || release.draft !== false || release.prerelease !== false ||
+      release.html_url !== releases + '/tag/v' + latest || !publishedAt || !Array.isArray(release.assets)) {
     throw safe('无法确认此正式版的发布信息，请在 GitHub 发布页核对。');
   }
-  const delta = compare(latest, current);
+  const buildDelta = currentBuildTimestamp
+    ? Date.parse(publishedAt) - Date.parse(currentBuildTimestamp)
+    : 0;
+  const delta = compare(parsed.version, current) || buildDelta;
   const name = 'ImagineWorkbench-' + latest + '-win-x64.zip';
   function asset(file, limit) {
     const matches = release.assets.filter(item => item?.name === file);
@@ -59,21 +64,16 @@ async function checkRelease(request) {
   return {
     current, latest, relation: delta > 0 ? 'newer' : delta === 0 ? 'same' : 'older',
     notes: notes.length > 4000 ? notes.slice(0, 4000) + '…' : notes,
-    publishedAt: typeof release.published_at === 'string' && Number.isFinite(Date.parse(release.published_at))
-      ? new Date(release.published_at).toISOString() : null,
+    publishedAt,
     filename: available ? name : null, bytes: available ? zip.size : null,
     sha256: available ? sha256 : null, checksumAvailable: Boolean(available && checksum),
   };
 }
 
 function folderLabel(release) {
-  const match = /^([\d.]+)-[A-Za-z0-9][A-Za-z0-9_-]{0,99}-(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)$/.exec(release);
-  if (!match || !stable(match[1])) return null;
-  const [, version, y, m, d, hh, mm] = match;
-  const stamp = [y, m, d].join('-') + 'T' + hh + ':' + mm + ':00.000Z';
-  // Compare folder labels as wall-clock times, not machine timestamps.
-  if (!Number.isFinite(Date.parse(stamp)) || new Date(stamp).toISOString() !== stamp) return null;
-  return { release, version, stamp };
+  const match = /^([\d.]+)-[A-Za-z0-9][A-Za-z0-9_-]{0,99}-(\d{8}-\d{4})$/.exec(release);
+  const parsed = match && parseReleaseVersion(match[1] + '-' + match[2]);
+  return parsed ? { release, ...parsed } : null;
 }
 
 async function releaseDirectory(root) {
@@ -152,14 +152,26 @@ async function buildInfo(resourcesPath) {
     const { build, timestamp } = JSON.parse(await fs.readFile(file, 'utf8'));
     if (typeof build === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(build) &&
         typeof timestamp === 'string' && new Date(timestamp).toISOString() === timestamp) {
-      return build + ' · ' + new Date(timestamp).toLocaleString('zh-CN', { hour12: false });
+      return {
+        label: build + ' · ' + new Date(timestamp).toLocaleString('zh-CN', { hour12: false }),
+        timestamp: new Date(timestamp).toISOString(),
+      };
     }
   } catch { /* No valid marker on older portable builds. */ }
   return null;
 }
 
-function createDesktopUpdate({ dialog, shell, getWindow, request = createPublicRequester(), packaged = false, resourcesPath }) {
-  let checked, local, busy = false;
+function createDesktopUpdate({ dialog, shell, getWindow, store, request, downloadFile, packaged = false, resourcesPath }) {
+  let checked, local, busy = false, downloadAbort = null, downloadCompletion = null;
+  let proxy = '';
+  try { proxy = validateProxy(store?.getSetting('desktopUpdate', { proxy: '' })?.proxy ?? ''); } catch { proxy = ''; }
+  async function cancelDownloadAndWait() {
+    const completion = downloadCompletion;
+    if (!completion) return false;
+    downloadAbort?.abort();
+    await completion;
+    return true;
+  }
   async function select(directory) {
     const result = await dialog.showOpenDialog(getWindow(), directory ? {
       title: '选择可信的 ImagineWorkbench-builds 或具体版本文件夹', properties: ['openDirectory', 'dontAddToRecent'],
@@ -174,15 +186,71 @@ function createDesktopUpdate({ dialog, shell, getWindow, request = createPublicR
     }
     return file;
   }
-  return async function update(method, payload = {}) {
-    if (method === 'update.info') return { version: current, packaged, build: packaged ? await buildInfo(resourcesPath) : null };
+  const update = async function update(method, payload = {}) {
+    if (method === 'update.info') {
+      const info = packaged ? await buildInfo(resourcesPath) : null;
+      return { version: current, packaged, build: info?.label ?? null };
+    }
+    if (method === 'update.proxy.get') return { proxy };
+    if (method === 'update.proxy.set') {
+      if (busy) throw safe('下载或校验正在进行，暂时不能更改代理。');
+      const next = validateProxy(payload?.proxy);
+      store?.setSetting('desktopUpdate', { proxy: next });
+      proxy = next;
+      checked = null;
+      return { proxy };
+    }
+    if (method === 'update.cancel') {
+      if (downloadAbort) { downloadAbort.abort(); return { canceled: true }; }
+      return { canceled: false };
+    }
     if (busy) throw safe('正在检查更新或校验文件，请稍候。');
     busy = true;
     try {
       if (method === 'update.check') {
         checked = null;
-        checked = await checkRelease(request);
+        const info = packaged ? await buildInfo(resourcesPath) : null;
+        checked = await checkRelease(request, proxy, info?.timestamp);
         return { ...checked };
+      }
+      if (method === 'update.download') {
+        if (!checked?.filename || checked.latest !== payload?.version) throw safe('尚未确认此版本的下载文件，请重新检查更新。');
+        if (typeof downloadFile !== 'function') throw safe('此版本未启用应用内下载，请稍后重试。');
+        const selected = await dialog.showSaveDialog(getWindow(), {
+          title: '保存 ImagineWorkbench 更新包', defaultPath: checked.filename,
+          filters: [{ name: 'Windows 便携版 ZIP', extensions: ['zip'] }],
+        });
+        if (selected.canceled || !selected.filePath) return { canceled: true };
+        if (!path.isAbsolute(selected.filePath) || /^[\\/]{2}/.test(selected.filePath) || path.extname(selected.filePath).toLowerCase() !== '.zip') {
+          throw safe('请选择本机磁盘上的 ZIP 文件路径。');
+        }
+        const controller = new AbortController();
+        downloadAbort = controller;
+        let resolveCompletion;
+        const completion = new Promise(resolve => { resolveCompletion = resolve; });
+        downloadCompletion = completion;
+        const sendProgress = progress => {
+          const window = getWindow();
+          if (window && !window.isDestroyed?.() && typeof window.webContents?.send === 'function') {
+            window.webContents.send('workbench:update-download-progress', progress);
+          }
+        };
+        try {
+          const url = assetRoot(checked.latest) + checked.filename;
+          const result = await downloadFile({
+            url, proxy, filePath: selected.filePath, expectedBytes: checked.bytes, expectedSha256: checked.sha256,
+            maxBytes: maxZip, signal: controller.signal, onProgress: sendProgress,
+            onCommit: () => { if (downloadAbort === controller) downloadAbort = null; },
+          });
+          return { canceled: false, filename: path.basename(selected.filePath), bytes: result.bytes, sha256: result.sha256, verified: Boolean(checked.sha256) };
+        } catch (error) {
+          if (controller.signal.aborted || error.message === 'DOWNLOAD_CANCELLED') return { canceled: true };
+          throw error.safe ? error : safe('下载失败，请检查代理、网络和目标文件夹。');
+        } finally {
+          downloadAbort = null;
+          if (downloadCompletion === completion) downloadCompletion = null;
+          resolveCompletion();
+        }
       }
       if (method === 'update.local') {
         local = null;
@@ -220,13 +288,18 @@ function createDesktopUpdate({ dialog, shell, getWindow, request = createPublicR
           source: official ? 'github' : value ? 'manual' : null };
       }
       let url = releases;
-      if (method === 'update.download' || method === 'update.checksum') {
-        const checksum = method === 'update.checksum';
-        if (!checked?.filename || checked.latest !== payload?.version || (checksum && !checked.checksumAvailable)) {
+      if (method === 'update.checksum') {
+        if (!checked?.filename || checked.latest !== payload?.version || !checked.checksumAvailable) {
           throw safe('尚未确认此版本的下载文件，请重新检查更新。');
         }
-        // Build the target here, never from renderer URLs or remote HTML.
-        url = assetRoot(checked.latest) + checked.filename + (checksum ? '.sha256' : '');
+        const response = await request({ method: 'GET', url: assetRoot(checked.latest) + checked.filename + '.sha256',
+          kind: 'sidecar', headers: { 'User-Agent': 'ImagineWorkbench' }, timeoutMs: 12000, maxBytes: 4096, ...(proxy ? { proxy } : {}) });
+        if (response.statusCode !== 200) throw safe('GitHub 未能提供校验文件，请稍后重试。');
+        const match = /^([a-fA-F0-9]{64})(?:[ \t]+\*?([A-Za-z0-9._-]+))?$/.exec(response.body.toString('utf8').trim());
+        if (!match || (match[2] && match[2] !== checked.filename)) throw safe('GitHub 校验文件格式或文件名无效，请在发布页核对。');
+        if (checked.sha256 && checked.sha256 !== match[1].toLowerCase()) throw safe('GitHub 校验文件与发布信息不一致，请在发布页核对。');
+        checked.sha256 = match[1].toLowerCase();
+        return { sha256: checked.sha256 };
       } else if (method !== 'update.releases') throw safe('未知的更新操作。');
       await shell.openExternal(url);
       return { opened: true };
@@ -235,9 +308,13 @@ function createDesktopUpdate({ dialog, shell, getWindow, request = createPublicR
       if (method === 'update.local') throw safe('无法读取本地发布包，请确认所选版本含 ImagineWorkbench.zip 和 ImagineWorkbench.zip.sha256。');
       if (method === 'update.verify') throw safe('无法读取 ZIP 文件，请检查文件是否完整。');
       if (method === 'update.reveal') throw safe('无法定位发布包，请重新检查本地发布目录。');
+      if (method === 'update.download') throw safe('下载失败，请检查代理、网络和目标文件夹。');
       throw safe('更新操作未完成，请稍后重试。');
     } finally { busy = false; }
   };
+  update.isDownloading = () => Boolean(downloadCompletion);
+  update.cancelDownload = cancelDownloadAndWait;
+  return update;
 }
 
 module.exports = { createDesktopUpdate };

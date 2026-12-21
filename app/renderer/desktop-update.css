@@ -2,59 +2,206 @@
   grid-column: 1 / -1;
   min-width: 0;
   overflow-wrap: anywhere;
-  background: linear-gradient(115deg, #fff8f4, white 47%);
+  background: linear-gradient(128deg, #fff9f6 0%, #fff 50%, #fbfbf8 100%);
 }
-.desktop-update .update-row, .desktop-update .update-brand, .desktop-update .update-actions {
+
+.desktop-update .update-header,
+.desktop-update .update-brand,
+.desktop-update .update-actions,
+.desktop-update .update-section-heading {
   display: flex;
   align-items: center;
-  gap: 10px 14px;
+  gap: 12px 16px;
   min-width: 0;
 }
-.desktop-update .update-row { justify-content: space-between; flex-wrap: wrap }
-.desktop-update .update-actions { flex-wrap: wrap }
-.desktop-update .update-row > div { min-width: 0 }
-.desktop-update .update-brand { flex: 1 1 290px }
-.desktop-update .update-brand svg { flex: none }
-.desktop-update h2 { margin: 0; font-size: 17px }
-.desktop-update h3 { margin: 0; font-size: 14px; font-weight: 600 }
-.desktop-update .update-meta { color: var(--muted); font-size: 12px }
-#update-version { margin-left: 4px; color: var(--ink); font-variant-numeric: tabular-nums }
+.desktop-update .update-header,
+.desktop-update .update-section-heading {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.desktop-update .update-header {
+  align-items: flex-start;
+  padding-bottom: 17px;
+  border-bottom: 1px solid var(--line);
+}
+.desktop-update .update-brand { flex: 1 1 280px; align-items: center; gap: 14px }
+.desktop-update .update-brand > svg { flex: none; filter: drop-shadow(0 4px 7px #a9432720) }
+.desktop-update .update-brand-copy { min-width: 0 }
+.desktop-update .update-eyebrow,
+.desktop-update .update-status-caption {
+  color: var(--accent-dark);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: .04em;
+}
+.desktop-update h2 { margin: 2px 0 5px; font-size: 20px; line-height: 1.3 }
+.desktop-update h3 { margin: 0; font-size: 14px; line-height: 1.45; font-weight: 650 }
+.desktop-update .update-meta { color: var(--muted); font-size: 12px; line-height: 1.55 }
+#update-version { color: var(--ink); font-variant-numeric: tabular-nums }
+#update-build:empty { display: none }
+.desktop-update .update-header-actions { flex: 0 1 auto; justify-content: flex-end; padding-top: 3px }
+#update-check { min-height: 38px }
 #update-check .glyph { width: 17px; height: 17px }
 #update-check[aria-busy="true"] .glyph { animation: spin 1s linear infinite }
-.desktop-update .update-divider, .desktop-update .update-help {
-  border-top: 1px solid var(--line);
-  margin-top: 14px;
-  padding-top: 14px;
+
+.desktop-update .update-status-panel {
+  margin-top: 16px;
+  padding: 13px 15px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 10px;
+  background: #fff;
 }
-.desktop-update .update-message { margin: 10px 0 0; line-height: 1.65; white-space: pre-line }
-.desktop-update .update-message:empty { margin: 0 }
+.desktop-update .update-message {
+  min-width: 0;
+  margin: 6px 0 0;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-line;
+}
+.desktop-update .update-message:empty { display: none; margin: 0 }
 .desktop-update [data-tone="ok"] { color: var(--green) }
 .desktop-update [data-tone="error"] { color: #a33022 }
-.desktop-update summary { font-size: 13px; color: var(--accent-dark); font-weight: 500 }
-.desktop-update summary:hover { text-decoration: underline; text-underline-offset: 3px }
-.desktop-update .update-notes { margin-top: 8px }
-#update-notes-text {
-  white-space: pre-wrap;
-  max-height: 180px;
-  overflow: auto;
-  color: var(--ink);
-  padding: 10px 13px;
-  margin-top: 8px;
-  font-size: 13px;
-  border-radius: 8px;
+
+.desktop-update .update-proxy {
+  min-width: 0;
+  margin-top: 12px;
+  padding: 14px 15px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
   background: var(--paper);
 }
-.desktop-update .update-help ol { padding-left: 22px; font-size: 13px; line-height: 1.8 }
-.desktop-update .update-help li + li { margin-top: 4px }
-.desktop-update .update-help label { display: block; margin-bottom: 5px; font-size: 13px }
+.desktop-update .update-section-heading { align-items: flex-start }
+.desktop-update .update-section-heading > div { min-width: 0; flex: 1 1 250px }
+.desktop-update .update-section-heading .update-meta { margin: 3px 0 0 }
+.desktop-update .update-proxy-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  margin-top: 11px;
+}
+#update-proxy-input,
 #update-expected {
-  flex: 1 1 285px;
+  width: 100%;
   min-width: 0;
-  padding: 7px 10px;
-  border-radius: 8px;
+  box-sizing: border-box;
+  padding: 9px 11px;
   border: 1px solid #c9cdc6;
+  border-radius: 8px;
+  outline: 0;
   background: white;
+  color: var(--ink);
+  font: inherit;
   font-size: 13px;
+}
+#update-proxy-input:focus-visible,
+#update-expected:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 3px var(--tint) }
+#update-proxy-save { min-height: 37px }
+#update-proxy-status { margin-top: 2px }
+
+.desktop-update .update-online { min-width: 0 }
+.desktop-update .update-notes { margin-top: 15px }
+.desktop-update summary {
+  color: var(--accent-dark);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.desktop-update summary:hover { text-decoration: underline; text-underline-offset: 3px }
+#update-notes-text {
+  max-height: 180px;
+  overflow: auto;
+  margin-top: 8px;
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+.desktop-update .update-package {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 11px 16px;
+  min-width: 0;
+  margin-top: 12px;
+  padding: 14px 15px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+}
+.desktop-update .update-package-heading { min-width: 0 }
+.desktop-update .update-package-heading p {
+  margin: 4px 0 0;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.desktop-update .update-package-actions { justify-content: flex-end }
+.desktop-update .update-download-progress,
+#update-online-verified { grid-column: 1 / -1 }
+.desktop-update .update-download-progress { min-width: 0; margin-top: 1px }
+.desktop-update .update-progress-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+#update-download-label { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5 }
+#update-download-bar {
+  display: block;
+  width: 100%;
+  height: 9px;
+  margin-top: 7px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 9px;
+  accent-color: var(--accent);
+  background: var(--soft);
+}
+#update-download-bar::-webkit-progress-bar { border-radius: 9px; background: var(--soft) }
+#update-download-bar::-webkit-progress-value { border-radius: 9px; background: var(--accent) }
+.desktop-update .update-browser-status { margin-top: 8px }
+
+.desktop-update .update-divider,
+.desktop-update .update-help {
+  margin-top: 16px;
+  padding-top: 15px;
+  border-top: 1px solid var(--line);
+}
+.desktop-update .update-local .update-section-heading { align-items: center }
+.desktop-update #update-local { flex: none }
+#update-reveal { margin-top: 6px }
+.desktop-update .update-help summary { display: inline-block }
+.desktop-update .update-help ol { padding-left: 21px; color: var(--muted); font-size: 12px; line-height: 1.75 }
+.desktop-update .update-help li + li { margin-top: 4px }
+.desktop-update .update-help label { display: block; margin: 13px 0 6px; color: var(--ink); font-size: 12px; font-weight: 600 }
+.desktop-update .update-verify-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+}
+#update-verify { min-height: 37px }
+
+@media (max-width: 680px) {
+  .desktop-update { padding: 17px }
+  .desktop-update .update-header { align-items: stretch; flex-direction: column }
+  .desktop-update .update-header-actions { justify-content: flex-start }
+  .desktop-update .update-proxy-controls,
+  .desktop-update .update-package,
+  .desktop-update .update-verify-controls { grid-template-columns: minmax(0, 1fr) }
+  .desktop-update .update-package-actions { justify-content: flex-start }
+  .desktop-update .update-package-actions > button,
+  .desktop-update .update-proxy-controls > button,
+  .desktop-update .update-verify-controls > button { justify-self: start }
 }
 @media (prefers-reduced-motion: reduce) {
   #update-check[aria-busy="true"] .glyph { animation: none }

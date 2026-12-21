@@ -1,6 +1,6 @@
 'use strict';
 
-// The only automatic call reads this build's local metadata, on first settings visit.
+// Only read local metadata and preferences on the first settings visit.
 // Main owns the release source, file paths and checked targets; the renderer never opens URLs.
 (() => {
   const panel = document.getElementById('desktop-update');
@@ -14,7 +14,9 @@
   const size = bytes => bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MB' : bytes.toLocaleString() + ' 字节';
   let latest = null;
   let localRelease = null;
+  let savedProxy = '';
   let busy = false;
+  let downloading = false;
 
   async function showInfo() {
     if (settings.hidden) return;
@@ -23,6 +25,10 @@
       const info = await invoke('info');
       get('version').textContent = '版本 ' + info.version + (info.packaged ? ' · Windows 便携版' : ' · 开发版');
       get('build').textContent = info.build ? '构建 ' + info.build : info.packaged ? '此包未记录构建标识' : '';
+      const proxy = await invoke('proxy.get');
+      savedProxy = proxy.proxy;
+      get('proxy-input').value = savedProxy;
+      message('proxy-status', proxy.proxy ? '已保存 HTTP 代理。' : '当前使用直连。');
     } catch {
       get('version').textContent = '暂时无法读取版本';
     }
@@ -54,50 +60,127 @@
     });
   }
 
-  bind('check', 'status', async () => {
+  function resetRelease() {
     latest = null;
     get('online').hidden = true;
     get('package').hidden = true;
+    get('download-progress').hidden = true;
     get('notes').open = false;
     get('notes-text').textContent = '';
-    get('check-label').textContent = '检查中…';
-    message('status', '正在检查 GitHub 正式版…');
     message('online-verified', '');
+  }
+
+  bind('check', 'status', async () => {
+    resetRelease();
+    get('check-label').textContent = '检查中…';
+    message('status', savedProxy ? '正在通过已保存的代理检查更新…' : '正在直连 GitHub 检查更新…');
     try {
       latest = await invoke('check');
     } catch (error) {
-      const detail = error.message || '无法检查更新。';
-      message('status', detail.includes('本地发布目录') ? detail : detail + ' 也可使用下方的「检查本地发布目录」。', 'error');
+      message('status', error.message || '无法检查更新，请稍后重试。', 'error');
       return;
     } finally {
       get('check-label').textContent = '检查更新';
     }
     const newer = latest.relation === 'newer';
     const status = newer ? '发现新版本 ' + latest.latest + (latest.filename ? '。' : '。未找到可校验的 Windows 便携包，请查看发布页。')
-      : '未发现更高正式版本。GitHub 正式版为 ' + latest.latest + '，不比较本地构建。';
+      : '未发现更新。GitHub 最新正式版为 ' + latest.latest + '。';
     message('status', status, newer && latest.filename ? 'ok' : '');
     get('notes-title').textContent = latest.latest + ' 更新说明' +
       (latest.publishedAt ? ' · ' + new Date(latest.publishedAt).toLocaleDateString('zh-CN') : '');
     get('notes-text').textContent = latest.notes || '该版本未提供更新说明。';
     get('online').hidden = false;
     if (!newer || !latest.filename) return;
-    get('filename').textContent = latest.filename + ' · ' + size(latest.bytes) +
-      (latest.sha256 ? '' : ' · 请下载校验文件，在下方粘贴 SHA-256 校验值后选择 ZIP。');
+    get('filename').textContent = latest.filename + ' · ' + size(latest.bytes);
     get('checksum').hidden = !latest.checksumAvailable;
     get('verify-online').hidden = !latest.sha256;
     get('package').hidden = false;
   });
 
-  for (const [id, hint] of [
-    ['releases', '请在浏览器中查看 GitHub 发布页。'],
-    ['download', '已交给浏览器下载，请在浏览器中查看进度。下载完成后请校验 ZIP。'],
-    ['checksum', '请在浏览器中查看校验文件。'],
-  ]) {
-    bind(id, 'browser', async () => {
-      await invoke(id, id === 'releases' ? undefined : { version: latest.latest });
-      message('browser', hint);
-    });
-  }
+  bind('releases', 'browser', async () => {
+    await invoke('releases');
+    message('browser', '已在浏览器打开 GitHub 发布页。');
+  });
+
+  bind('proxy-save', 'proxy-status', async () => {
+    const proxy = get('proxy-input').value.trim();
+    const saved = await invoke('proxy.set', { proxy });
+    savedProxy = saved.proxy;
+    get('proxy-input').value = saved.proxy;
+    resetRelease();
+    message('status', '代理设置已更新，请重新检查版本。');
+    message('proxy-status', saved.proxy ? '已保存，检查和下载均使用此代理。' : '已清除代理，当前使用直连。', 'ok');
+  });
+  get('proxy-input').addEventListener('input', () => {
+    const unchanged = get('proxy-input').value.trim() === savedProxy;
+    const mode = savedProxy ? '当前使用已保存的 HTTP 代理。' : '当前使用直连。';
+    message('proxy-status', unchanged ? mode : '地址尚未保存。' + mode);
+  });
+
+  bind('checksum', 'online-verified', async () => {
+    const result = await invoke('checksum', { version: latest.latest });
+    message('online-verified', 'GitHub SHA-256：' + result.sha256, 'ok');
+    latest.sha256 = result.sha256;
+    get('verify-online').hidden = false;
+    get('expected').value = result.sha256;
+    message('verified', '');
+  });
+
+  get('download').addEventListener('click', async () => {
+    if (busy || !latest?.filename) return;
+    busy = true;
+    downloading = true;
+    const controls = panel.querySelectorAll('button, input');
+    const hadFocus = document.activeElement === get('download');
+    for (const control of controls) control.disabled = true;
+    get('download-cancel').disabled = false;
+    get('download-cancel').hidden = false;
+    get('download-progress').hidden = false;
+    get('download-bar').max = latest.bytes;
+    get('download-bar').value = 0;
+    get('download-label').textContent = '正在准备下载…';
+    get('download').setAttribute('aria-busy', 'true');
+    message('online-verified', '');
+    try {
+      const result = await invoke('download', { version: latest.latest });
+      if (result.canceled) {
+        get('download-progress').hidden = true;
+        message('online-verified', '下载已取消。');
+      } else {
+        get('download-bar').max = result.bytes;
+        get('download-bar').value = result.bytes;
+        get('download-label').textContent = '已保存 ' + result.filename + ' · ' + size(result.bytes);
+        message('online-verified', result.verified
+          ? '下载完成，文件大小和 SHA-256 均与 GitHub 发布信息一致。'
+          : '下载完成。GitHub 未提供摘要，请使用上方「读取 SHA-256」或可信来源的校验值核对。', result.verified ? 'ok' : '');
+      }
+    } catch (error) {
+      message('online-verified', error.message || '下载未完成，请检查代理和网络。', 'error');
+      get('download-label').textContent = '下载未完成';
+    } finally {
+      downloading = false;
+      busy = false;
+      get('download').removeAttribute('aria-busy');
+      get('download-cancel').disabled = true;
+      get('download-cancel').hidden = true;
+      for (const control of controls) control.disabled = false;
+      if (hadFocus && !settings.hidden && document.activeElement === document.body) get('download').focus({ preventScroll: true });
+    }
+  });
+  get('download-cancel').addEventListener('click', async () => {
+    if (!downloading) return;
+    get('download-cancel').disabled = true;
+    get('download-label').textContent = '正在停止下载…';
+    try { await invoke('cancel'); } catch { /* The download result reports cancellation. */ }
+  });
+  window.workbench.subscribeDownloadProgress(progress => {
+    if (!downloading || !Number.isFinite(progress?.received) || !Number.isFinite(progress?.total)) return;
+    const total = Math.max(1, progress.total);
+    get('download-bar').max = total;
+    get('download-bar').value = Math.min(progress.received, total);
+    const received = Math.min(progress.received, total);
+    get('download-label').textContent = Math.floor(100 * received / total) + '% · ' + size(received) + ' / ' + size(total);
+  });
 
   bind('local', 'local-status', async () => {
     get('reveal').hidden = true;

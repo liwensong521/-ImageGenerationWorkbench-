@@ -6,22 +6,35 @@ const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../app/preload.cjs'), 'utf8');
 function bridge(reply) {
-  let workbench; const calls = [];
+  let workbench; const calls = []; const listeners = new Map();
   vm.runInNewContext(source, { require: name => {
     assert.equal(name, 'electron');
     return { contextBridge: { exposeInMainWorld: (name, value) => { assert.equal(name, 'workbench'); workbench = value; } },
-      ipcRenderer: { on: channel => assert.equal(channel, 'workbench:close-prompt'),
+      ipcRenderer: { on: (channel, handler) => listeners.set(channel, handler),
+        removeListener: (channel, handler) => { if (listeners.get(channel) === handler) listeners.delete(channel); },
         invoke: async (...args) => { calls.push(args); return reply(...args); } } };
   } });
-  return { workbench, calls };
+  return { workbench, calls, listeners };
 }
 
 test('preload default invocation remains data-or-throw for existing callers', async () => {
   const x = bridge((_channel, method) => method === 'state.get' ? { ok: true, data: { projects: [] } } : { ok: false, error: '本地校验未通过。' });
-  assert.deepEqual(Object.keys(x.workbench).sort(), ['invoke', 'subscribe']);
+  assert.deepEqual(Object.keys(x.workbench).sort(), ['invoke', 'subscribe', 'subscribeDownloadProgress']);
   assert.deepEqual(await x.workbench.invoke('state.get'), { projects: [] });
   await assert.rejects(x.workbench.invoke('project.chat', {}), /本地校验未通过/);
   assert.deepEqual(x.calls[1], ['workbench:invoke', 'project.chat', {}]);
+});
+
+test('preload download progress listener is type checked and can be removed', () => {
+  const x = bridge(() => ({ ok: true, data: null }));
+  assert.throws(() => x.workbench.subscribeDownloadProgress(null), /listener must be a function/);
+  const received = [];
+  const unsubscribe = x.workbench.subscribeDownloadProgress(value => received.push(value));
+  const progress = { received: 12, total: 34 };
+  x.listeners.get('workbench:update-download-progress')({}, progress);
+  assert.deepEqual(received, [progress]);
+  unsubscribe();
+  assert.equal(x.listeners.has('workbench:update-download-progress'), false);
 });
 
 test('preload envelope mode retains rejection code as ordinary data across the isolated bridge', async () => {

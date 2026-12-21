@@ -15,6 +15,12 @@ contextBridge.exposeInMainWorld('workbench', Object.freeze({
     ipcRenderer.on('workbench:update', handler);
     return () => ipcRenderer.removeListener('workbench:update', handler);
   },
+  subscribeDownloadProgress(listener) {
+    if (typeof listener !== 'function') throw new TypeError('listener must be a function');
+    const handler = (_event, progress) => listener(progress);
+    ipcRenderer.on('workbench:update-download-progress', handler);
+    return () => ipcRenderer.removeListener('workbench:update-download-progress', handler);
+  },
 }));
 
 // This ephemeral port belongs to a close request initiated by the main process.

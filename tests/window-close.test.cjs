@@ -20,6 +20,10 @@ function setup(options = {}) {
     setContextMenu(menu) { if (options.menuFails) throw Error('unavailable'); this.menu = menu; }
   }
   const service = { isMaintaining: () => x.maintenance, hasPendingWork: () => x.active };
+  const update = {
+    isDownloading: () => !!x.updateDownloading,
+    async cancelDownload() { x.updateCancels = (x.updateCancels || 0) + 1; x.updateDownloading = false; },
+  };
   const dialog = { showMessageBox: (_, opts) => new Promise(resolve => x.requests.push({ ...opts, resolve })) };
   const app = { quit: () => { x.quits++; x.controller.dispose(); } };
   x.ports = [];
@@ -39,7 +43,7 @@ function setup(options = {}) {
       x.ports.push({ port, prompt, reply: data => port.emit('message', { data }) });
     },
   });
-  x.controller = installWindowClose({ window, service, app, dialog, Tray, rendererUrl,
+  x.controller = installWindowClose({ window, service, update, app, dialog, Tray, rendererUrl,
     MessageChannelMain: options.custom ? Channel : undefined,
     nativeImage: { createFromBuffer: buffer => ({ isEmpty: () => buffer.length === 0 }) },
     Menu: { buildFromTemplate: items => items } });
@@ -101,6 +105,16 @@ test('exit rechecks active work and warns that requests may complete and incur f
   await x.answer(0); assert.equal(x.quits, 0);
   x.close(); await x.answer(2); await x.answer(1);
   assert.equal(x.quits, 1); assert.equal(x.close(), false);
+});
+
+test('exit warns about update downloads and waits for cancellation cleanup before quitting', async () => {
+  const x = setup(); x.updateDownloading = true;
+  x.close(); await x.answer(2);
+  assert.match(x.requests.at(-1).detail, /停止下载并清理临时文件/);
+  assert.equal(x.quits, 0);
+  await x.answer(1); await flush();
+  assert.equal(x.updateCancels, 1);
+  assert.equal(x.quits, 1);
 });
 
 test('tray exit cannot silently discard drafts or bypass the active-work warning', async () => {

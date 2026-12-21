@@ -79,7 +79,7 @@ function askInWorkbench(contents, rendererUrl, MessageChannelMain, prompt, signa
   });
 }
 
-function installWindowClose({ app, window, service, dialog, Tray, Menu, nativeImage, rendererUrl, MessageChannelMain }) {
+function installWindowClose({ app, window, service, update, dialog, Tray, Menu, nativeImage, rendererUrl, MessageChannelMain }) {
   let tray, pending, disposed = false;
   const canAct = () => !disposed && !window.isDestroyed() && !service.isMaintaining();
   const show = () => { if (!disposed) restoreWindow(window); };
@@ -138,19 +138,24 @@ function installWindowClose({ app, window, service, dialog, Tray, Menu, nativeIm
       }
 
       // Check after the choice: work can start/finish while the dialog is open.
-      const busy = service.hasPendingWork();
+      const serviceBusy = service.hasPendingWork();
+      const updateBusy = update?.isDownloading?.() === true;
+      const busy = serviceBusy || updateBusy;
       if (busy || fromTray) {
         const { response } = await ask(busy ? 'busy' : 'exit', {
           type: 'warning', buttons: ['取消', '确认退出'],
           message: busy ? '仍有操作进行中，确定退出？' : '退出绘境？',
           detail: busy
-            ? '退出会中断本地操作，未保存的修改将丢失。\n供应商仍可能完成已发送的请求并计费。重试前请先核对记录。'
+            ? (serviceBusy
+              ? '退出会中断本地操作，未保存的修改将丢失。\n供应商仍可能完成已发送的请求并计费。重试前请先核对记录。'
+              : '应用正在下载更新包。确认退出会停止下载并清理临时文件。')
             : '退出后，未保存的修改将丢失。点击取消可返回工作台。',
         });
         if (response !== 1 || !canAct()) return;
         // An idle tray prompt cannot authorize interrupting newly started work.
-        if (!busy && service.hasPendingWork()) return;
+        if (!busy && (service.hasPendingWork() || update?.isDownloading?.())) return;
       }
+      if (update?.isDownloading?.()) await update.cancelDownload?.();
       app.quit();
     } catch {
       // No error in the close flow may leave the user without a visible window.

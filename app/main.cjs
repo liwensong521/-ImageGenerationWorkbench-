@@ -1,6 +1,7 @@
-const { app, BrowserWindow, ipcMain, protocol, dialog, shell, safeStorage, nativeImage, session, Tray, Menu, MessageChannelMain } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, dialog, shell, safeStorage, nativeImage, session, net: electronNet, Tray, Menu, MessageChannelMain } = require('electron');
 const { installWindowClose, restoreWindow } = require('./window-close.cjs');
 const { createDesktopUpdate } = require('./desktop-update.cjs');
+const { createUpdateNetwork } = require('./update-network.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -28,7 +29,9 @@ if (smoke) app.setPath('userData', path.join(smokeDirectory, 'smoke-data'));
 let window;
 let store;
 let service;
+let update;
 let closing = false;
+let quitWaitingForUpdate = false;
 let windowClose;
 
 function resolveAsset(assetId) {
@@ -164,7 +167,10 @@ async function start() {
       } finally { await handle.close(); }
     } catch { return new Response(null, { status: 404 }); }
   });
-  const update = createDesktopUpdate({ dialog, shell, getWindow: () => window,
+  const updateSession = session.fromPartition('workbench-update-network', { cache: false });
+  const updateNetwork = createUpdateNetwork({ electronNet, updateSession });
+  update = createDesktopUpdate({ dialog, shell, store, getWindow: () => window,
+    request: updateNetwork.request, downloadFile: updateNetwork.download,
     packaged: app.isPackaged, resourcesPath: process.resourcesPath });
   ipcMain.handle('workbench:invoke', async (event, method, payload) => {
     if (closing || event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame || event.senderFrame.url !== rendererUrl) return { ok: false, error: '请求来源无效。' };
@@ -178,7 +184,7 @@ async function start() {
   });
   window = new BrowserWindow({ width: 1360, height: 900, minWidth: 900, minHeight: 680, show: !smoke, backgroundColor: '#f7f9fd', autoHideMenuBar: true, title: '绘境 · 个人 AI 创作工作台', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, offscreen: smoke, backgroundThrottling: !smoke } });
   if (process.platform === 'win32' && !smoke) {
-    windowClose = installWindowClose({ app, window, service, dialog, Tray, Menu, nativeImage, rendererUrl, MessageChannelMain });
+    windowClose = installWindowClose({ app, window, service, update, dialog, Tray, Menu, nativeImage, rendererUrl, MessageChannelMain });
   } else {
     window.on('close', event => { if (service?.isMaintaining()) event.preventDefault(); });
   }
@@ -208,6 +214,17 @@ app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
   if (closing) return;
   if (service?.isMaintaining()) { event.preventDefault(); return; }
+  if (update?.isDownloading?.()) {
+    event.preventDefault();
+    if (!quitWaitingForUpdate) {
+      quitWaitingForUpdate = true;
+      update.cancelDownload().catch(() => {}).finally(() => {
+        quitWaitingForUpdate = false;
+        app.quit();
+      });
+    }
+    return;
+  }
   closing = true;
   windowClose?.dispose();
   service?.close?.();

@@ -32,7 +32,7 @@ function release(v = version) {
 function setup(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workbench-update-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const state = { root, selected: null, opened: [], revealed: [], requests: [], picks: [], release: release(), code: 200 };
+  const state = { root, selected: null, savePath: path.join(root, 'downloaded.zip'), opened: [], revealed: [], requests: [], picks: [], downloads: [], settings: {}, release: release(), code: 200 };
   state.write = (name = label, hash = digest) => {
     const dir = path.join(root, name);
     fs.mkdirSync(dir, { recursive: true });
@@ -47,6 +47,10 @@ function setup(t, options = {}) {
       assert.equal(window, 123);
       state.picks.push(config);
       return state.selected ? { filePaths: [state.selected] } : { canceled: true, filePaths: [] };
+    }, showSaveDialog: async (window, config) => {
+      assert.equal(window, 123);
+      state.saveConfig = config;
+      return state.savePath ? { canceled: false, filePath: state.savePath } : { canceled: true };
     } },
     shell: {
       openExternal: async url => state.opened.push(url),
@@ -55,7 +59,19 @@ function setup(t, options = {}) {
     request: async args => {
       state.requests.push(args);
       if (state.fail) throw state.fail;
+      if (args.url.endsWith('.sha256')) return { statusCode: state.checksumCode ?? 200, body: Buffer.from(state.checksumBody ?? digest) };
       return { statusCode: state.code, body: Buffer.from(state.body ?? JSON.stringify(state.release)) };
+    },
+    downloadFile: async args => {
+      state.downloads.push(args);
+      if (state.downloadFail) throw state.downloadFail;
+      await fs.promises.writeFile(args.filePath, bytes);
+      args.onProgress?.({ received: bytes.length, total: bytes.length });
+      return { bytes: bytes.length, sha256: digest };
+    },
+    store: {
+      getSetting: (id, fallback) => state.settings[id] ?? fallback,
+      setSetting: (id, value) => { state.settings[id] = value; return value; },
     },
     ...options,
   });
@@ -78,7 +94,7 @@ test('About reads portable identity only from packaged metadata and never contac
   assert.deepEqual([...dev.requests, ...app.requests, ...app.opened, ...app.picks], []);
 });
 
-test('official check uses a single pinned bounded GET; browser destinations cannot come from IPC', async t => {
+test('official check and app download use main-generated GitHub targets; IPC URLs cannot redirect them', async t => {
   const x = setup(t);
   const abuse = { url: 'file:///do-not-open', headers: { Authorization: 'secret' }, version };
   await assert.rejects(x.call('update.download', abuse), /重新检查/);
@@ -95,9 +111,90 @@ test('official check uses a single pinned bounded GET; browser destinations cann
   assert.deepEqual(x.opened, []);
   result.filename = 'injected.exe';
   await assert.rejects(x.call('update.download', { version: current }), /重新检查/);
-  for (const method of ['update.releases', 'update.download', 'update.checksum']) await x.call(method, abuse);
+  await x.call('update.download', abuse);
+  x.checksumBody = 'a'.repeat(64);
+  await assert.rejects(x.call('update.checksum', abuse), /与发布信息不一致/);
+  x.checksumBody = digest;
+  const checksum = await x.call('update.checksum', abuse);
+  await x.call('update.releases', abuse);
   const download = repo + '/download/v' + version + '/' + asset(version);
-  assert.deepEqual(x.opened, [repo, download, download + '.sha256']);
+  assert.deepEqual(x.opened, [repo]);
+  assert.equal(x.downloads.length, 1);
+  assert.equal(x.downloads[0].url, download);
+  assert.equal(x.downloads[0].expectedBytes, bytes.length);
+  assert.equal(x.downloads[0].expectedSha256, digest);
+  assert.equal(checksum.sha256, digest);
+  assert.equal(x.requests.filter(item => item.url.endsWith('.sha256')).length, 2);
+});
+
+test('HTTP proxy settings are validated, persisted, used for checks and downloads, and invalidate prior release authorization', async t => {
+  const x = setup(t);
+  assert.deepEqual(await x.call('update.proxy.get'), { proxy: '' });
+  for (const proxy of ['https://127.0.0.1:7890', 'http://user:pass@127.0.0.1:7890', 'http://proxy.example:8080/path', 'http://proxy.example:8080?x=1', 'socks5://127.0.0.1:1080']) {
+    await assert.rejects(x.call('update.proxy.set', { proxy }), /代理/);
+  }
+  assert.deepEqual(await x.call('update.proxy.set', { proxy: 'http://127.0.0.1:7890' }), { proxy: 'http://127.0.0.1:7890' });
+  assert.deepEqual(x.settings.desktopUpdate, { proxy: 'http://127.0.0.1:7890' });
+  await x.call('update.check');
+  assert.equal(x.requests.at(-1).proxy, 'http://127.0.0.1:7890');
+  await x.call('update.download', { version });
+  assert.equal(x.downloads[0].proxy, 'http://127.0.0.1:7890');
+  await x.call('update.proxy.set', { proxy: '' });
+  await assert.rejects(x.call('update.download', { version }), /重新检查/);
+  assert.deepEqual(await x.call('update.proxy.get'), { proxy: '' });
+});
+
+test('app download honors a canceled save picker and can cancel an active transfer cleanly', async t => {
+  const x = setup(t);
+  await x.call('update.check');
+  x.savePath = null;
+  assert.deepEqual(await x.call('update.download', { version }), { canceled: true });
+  assert.equal(x.downloads.length, 0);
+  x.savePath = path.join(x.root, 'cancelled.zip');
+  x.call = createDesktopUpdate({
+    getWindow: () => 123, resourcesPath: x.root, store: { getSetting: (_id, fallback) => fallback, setSetting() {} },
+    dialog: { showSaveDialog: async () => ({ canceled: false, filePath: x.savePath }), showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+    shell: { openExternal() {}, showItemInFolder() {} },
+    request: async () => ({ statusCode: 200, body: Buffer.from(JSON.stringify(x.release)) }),
+    downloadFile: ({ signal }) => new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(Object.assign(new Error('DOWNLOAD_CANCELLED'), { safe: true })), { once: true });
+      x.cancelReady = true;
+    }),
+  });
+  await x.call('update.check');
+  const pending = x.call('update.download', { version });
+  while (!x.cancelReady) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(await x.call('update.cancel'), { canceled: true });
+  assert.deepEqual(await pending, { canceled: true });
+  assert.deepEqual(await x.call('update.cancel'), { canceled: false });
+});
+
+test('official dated releases compare publication time with the packaged build and keep exact asset names', async t => {
+  const x = setup(t, { packaged: true });
+    const buildTimestamp = '2026-12-17T07:35:51.315Z';
+  fs.writeFileSync(path.join(x.root, 'build-info.json'), JSON.stringify({
+      build: 'ImagineWorkbench-inline-resend-20261217-1532', timestamp: buildTimestamp,
+  }));
+    for (const [suffix, publishedAt, relation] of [
+      ['20261217-1529', '2026-12-17T07:32:00.000Z', 'older'],
+      ['20261217-1532', buildTimestamp, 'same'],
+      ['20261217-1533', '2026-12-17T07:36:00.000Z', 'newer'],
+    ]) {
+    const tag = current + '-' + suffix;
+    x.release = release(tag);
+      x.release.published_at = publishedAt;
+    const result = await x.call('update.check');
+    assert.equal(result.relation, relation);
+    assert.equal(result.filename, relation === 'newer' ? asset(tag) : null);
+    if (relation === 'newer') {
+      await x.call('update.download', { version: tag });
+      assert.equal(x.downloads[0].url, repo + '/download/v' + tag + '/' + asset(tag));
+    }
+  }
+  for (const suffix of ['20260229-0900', '20261217-2460', '20261217-1532-rc']) {
+    x.release = release(version + '-' + suffix);
+    await assert.rejects(x.call('update.check'), /无法确认/);
+  }
 });
 
 test('same or older semantic versions never offer a download or label a matching build', async t => {
@@ -177,6 +274,10 @@ test('a valid GitHub digest can support a ZIP without a sidecar; a sidecar alone
   assert.equal(legacy.sha256, null);
   assert.equal(legacy.filename, asset(version));
   await assert.rejects(x.call('update.verify', { version }), /没有此版本/);
+  x.checksumBody = digest + '  ImagineWorkbench-other.zip';
+  await assert.rejects(x.call('update.checksum', { version }), /文件名无效/);
+  x.checksumBody = digest + '  ' + asset(version);
+  assert.deepEqual(await x.call('update.checksum', { version }), { sha256: digest });
 });
 
 test('concurrent requests do not race network state or native dialogs', async t => {
